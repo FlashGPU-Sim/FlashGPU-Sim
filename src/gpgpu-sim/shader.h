@@ -2173,6 +2173,55 @@ class shader_core_config : public core_config {
 
   void apply_gpc_knob_aliases();
 
+  void parse_pipeline_widths() {
+    int ntok;
+    std::vector<int> parsed_pipe_widths;
+    char *toks = new char[strlen(pipeline_widths_string) + 1];
+    strcpy(toks, pipeline_widths_string);
+    for (char *token = strtok(toks, ","); token != NULL;
+         token = strtok(NULL, ",")) {
+      int width = 0;
+      ntok = sscanf(token, "%d", &width);
+      if (ntok != 1 || width < 0) {
+        printf("GPGPU-Sim uArch: invalid pipeline width '%s'\n", token);
+        abort();
+      }
+      parsed_pipe_widths.push_back(width);
+    }
+    delete[] toks;
+
+    const bool stage_enabled[N_PIPELINE_STAGES] = {
+        true, true, true, true, true, true, true, true, true, true,
+        true, static_cast<bool>(gpgpu_tensor_core_avail),
+        static_cast<bool>(gpgpu_tensor_core_avail),
+        gpgpu_num_tma_units > 0, gpgpu_num_tma_units > 0,
+        gpgpu_num_cp_async_units > 0, gpgpu_num_cp_async_units > 0,
+        gpgpu_num_tensormap_units > 0, gpgpu_num_tensormap_units > 0};
+
+    // A full-width list maps directly to pipeline stages. Shorter legacy lists
+    // omit the two widths for each disabled optional feature and are expanded
+    // back into the stage-indexed array here.
+    if (parsed_pipe_widths.size() == N_PIPELINE_STAGES) {
+      for (int i = 0; i < N_PIPELINE_STAGES; ++i)
+        pipe_widths[i] = parsed_pipe_widths[i];
+    } else {
+      unsigned compact_width_index = 0;
+      for (int i = 0; i < N_PIPELINE_STAGES; ++i) {
+        if (!stage_enabled[i]) {
+          pipe_widths[i] = 0;
+          continue;
+        }
+        if (compact_width_index >= parsed_pipe_widths.size()) {
+          printf("GPGPU-Sim uArch: pipeline widths specify %zu enabled stages; "
+                 "%u required\n",
+                 parsed_pipe_widths.size(), compact_width_index + 1);
+          abort();
+        }
+        pipe_widths[i] = parsed_pipe_widths[compact_width_index++];
+      }
+    }
+  }
+
   void init() {
     apply_gpc_knob_aliases();
     int ntok = sscanf(gpgpu_shader_core_pipeline_opt, "%d:%d",
@@ -2183,31 +2232,7 @@ class shader_core_config : public core_config {
           "gpgpu_shader_core_pipeline_opt\n");
       abort();
     }
-
-    char *toks = new char[100];
-    char *tokd = toks;
-    strcpy(toks, pipeline_widths_string);
-
-    toks = strtok(toks, ",");
-
-    /*	Removing the tensorcore pipeline while reading the config files if the
-       tensor core is not available. If we won't remove it, old regression will
-       be broken. So to support the legacy config files it's best to handle in
-       this way.
-     */
-    int num_config_to_read = N_PIPELINE_STAGES - 2 * (!gpgpu_tensor_core_avail) -
-                             2 * (!gpgpu_num_tma_units) -
-                             2 * (!gpgpu_num_cp_async_units) -
-                             2 * (!gpgpu_num_tensormap_units);
-
-    for (int i = 0; i < num_config_to_read; i++) {
-      assert(toks);
-      ntok = sscanf(toks, "%d", &pipe_widths[i]);
-      assert(ntok == 1);
-      toks = strtok(NULL, ",");
-    }
-
-    delete[] tokd;
+    parse_pipeline_widths();
 
     if (n_thread_per_shader > MAX_THREAD_PER_SM) {
       printf(
