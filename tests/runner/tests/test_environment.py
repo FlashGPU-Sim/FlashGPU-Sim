@@ -54,7 +54,7 @@ class FrontendEnvironmentTest(unittest.TestCase):
                 self.assertNotIn('LD_PRELOAD', run.call_args.kwargs['env'])
 
     def test_host_component_discovery_preserves_simulator_library(self):
-        for name in ("unit_tests", "core_tests", "blackwell_tests", "blackwell_tests.bin"):
+        for name in ("unit_tests", "host_checks_tests", "core_tests", "blackwell_tests", "blackwell_tests.bin"):
             with self.subTest(binary=name):
                 with tempfile.TemporaryDirectory() as directory:
                     root = Path(directory)
