@@ -397,3 +397,9 @@ cuda = "13.3"
 tests = [
   { name = "linear-bulk-descriptors-and-dual-launch", group = "unit", gtest_filter = "SassBulkDescriptor.*", post_check = "tests/ci/check_linear_bulk_dual.py" },
 ]
+
+[jobs.sm100-shared-fence-visibility]
+arch = "sm100"
+tests = [
+  { name = "shared-store-visibility", group = "integration", gtest_filter = "SharedFenceVisibility.*", post_check = "tests/ci/check_shared_fence_visibility.py" },
+]
