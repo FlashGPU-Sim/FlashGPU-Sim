@@ -43,6 +43,7 @@ tests = [
 arch = "sm120"
 tests = [
   { name = "unit", group = "unit" },
+  { name = "host-checks", group = "host_checks" },
   { name = "core-regressions", group = "core" },
   { name = "integration", group = "integration" },
   { name = "blackwell", group = "blackwell", gtest_filter = "BlackwellVectorLdstIntegrationTest.*", post_check = "tests/scripts/check_vector_v8_transactions.py" },
@@ -56,6 +57,7 @@ tests = [
 arch = "sm100"
 tests = [
   { name = "unit", group = "unit" },
+  { name = "host-checks", group = "host_checks" },
   { name = "integration", group = "integration" },
   { name = "barrier", group = "barrier" },
   { name = "tma", group = "tma" },
@@ -65,6 +67,7 @@ tests = [
 arch = "sm90"
 tests = [
   { name = "unit", group = "unit" },
+  { name = "host-checks", group = "host_checks" },
   { name = "integration", group = "integration", post_check = "tests/scripts/check_cp_async_size.py" },
   { name = "barrier", group = "barrier" },
   { name = "wgmma", group = "wgmma" },
