@@ -11,6 +11,8 @@ root = Path(__file__).resolve().parents[2]
 parent = root / "tests/logs/ci/shared-fence-visibility"
 parent.mkdir(parents=True, exist_ok=True)
 work = Path(tempfile.mkdtemp(prefix="visibility-", dir=parent))
+# Allow the host artifact uploader to traverse output created by root in CI.
+work.chmod(0o755)
 shutil.copytree(root / "configs/SM100_B200", work, dirs_exist_ok=True)
 with (work / "gpgpusim.config").open("a") as config:
     config.write("\n-gpgpu_execution_frontend ptx\n"
