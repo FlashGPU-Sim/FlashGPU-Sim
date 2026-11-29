@@ -4,6 +4,7 @@ config = "SM120_RTX5090"
 
 [workloads]
 sources = [
+  "host_checks/tensormap_diagnostic_test.cc",
   "host_checks/ptx_tensor_coords_test.cc",
   "host_checks/ptx_integer_literal_test.cc",
   "unit/bfloat_conversion_test.cc",

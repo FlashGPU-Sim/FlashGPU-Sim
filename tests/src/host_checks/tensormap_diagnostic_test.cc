@@ -1,3 +1,6 @@
+// Keep this pure host fixture outside CUDA-linked unit binaries: threadsafe
+// EXPECT_EXIT re-execs the binary, and CUDA constructors otherwise allocate a
+// second complete GPU model even though descriptor printing needs none.
 #include <gtest/gtest.h>
 #include <sys/mman.h>
 #include <unistd.h>
