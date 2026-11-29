@@ -1,0 +1,226 @@
+#include "../test_support.h"
+
+namespace {
+class SassYieldTest : public ::testing::Test {
+ protected:
+  frontend sass;
+  warp_state state;
+  execution_context context;
+  void load(std::vector<instruction> instructions) {
+    kernel image;
+    image.name = "yield";
+    image.arch = architecture::kSm120;
+    image.instruction_bytes = 16;
+    image.instructions = std::move(instructions);
+    sass.add_kernel(std::move(image));
+    register_sm120_functional_semantics(sass);
+    for (unsigned lane = 0; lane < 32; ++lane)
+      state.write_predicate(lane, 0, lane >= 16);
+  }
+  step_result step() { return sass.step("yield", state, context); }
+  void finish() {
+    for (unsigned n = 0; n < 64; ++n) {
+      auto r = step();
+      ASSERT_EQ(r.detail, "");
+      if (r.status == step_status::kExited) return;
+      ASSERT_EQ(r.status, step_status::kAdvanced);
+    }
+    FAIL() << "yield paths did not finish";
+  }
+};
+
+TEST_F(SassYieldTest, AlternatesLivePathsAndReconverges) {
+  load({official_instruction(0x00, "BSSY", "B0,0x90"),
+        official_instruction(0x10, "BRA", "0x50", "@P0"),
+        official_instruction(0x20, "YIELD"),
+        official_instruction(0x30, "MOV", "R1,0x11"),
+        official_instruction(0x40, "BRA", "0x80"),
+        official_instruction(0x50, "MOV", "R1,0x22"),
+        official_instruction(0x60, "YIELD"),
+        official_instruction(0x70, "BRA", "0x80"),
+        official_instruction(0x80, "BSYNC", "B0"),
+        official_instruction(0x90, "EXIT")});
+  step();
+  step();
+  step();
+  ASSERT_EQ(state.pc, 0x50u);
+  ASSERT_EQ(state.active_mask, 0xffff0000u);
+  EXPECT_EQ(state.read_register(0, 1), 0u);
+  step();
+  step();
+  ASSERT_EQ(state.pc, 0x30u);
+  ASSERT_EQ(state.active_mask, 0xffffu);
+  finish();
+  for (unsigned l = 0; l < 32; ++l)
+    EXPECT_EQ(state.read_register(l, 1), l < 16 ? 0x11u : 0x22u);
+  EXPECT_TRUE(state.reconvergence_stack.empty());
+}
+
+TEST_F(SassYieldTest, ResumesYieldedPathWhenSiblingArrivesAtBsync) {
+  load({official_instruction(0x00, "BSSY", "B0,0x80"),
+        official_instruction(0x10, "BRA", "0x50", "@P0"),
+        official_instruction(0x20, "YIELD"),
+        official_instruction(0x30, "MOV", "R1,0x11"),
+        official_instruction(0x40, "BRA", "0x70"),
+        official_instruction(0x50, "MOV", "R1,0x22"),
+        official_instruction(0x60, "BRA", "0x70"),
+        official_instruction(0x70, "BSYNC", "B0"),
+        official_instruction(0x80, "EXIT")});
+  step();
+  step();
+  step();
+  ASSERT_EQ(state.active_mask, 0xffff0000u);
+  finish();
+  for (unsigned l = 0; l < 32; ++l)
+    EXPECT_EQ(state.read_register(l, 1), l < 16 ? 0x11u : 0x22u);
+}
+
+TEST_F(SassYieldTest, SuspendsNestedFramesAcrossSiblingYield) {
+  load({official_instruction(0x20, "YIELD"),
+        official_instruction(0x80, "YIELD")});
+  state.pc = 0x20;
+  state.active_mask = 0xffff;
+  state.reconvergence_stack = {0, 1};
+  auto &outer = state.reconvergence[0];
+  outer.valid = true;
+  outer.target_pc = 0x100;
+  outer.participating_mask = 0xffffffff;
+  outer.pending_paths.push_back({0x80, 0xffff0000});
+  auto &inner = state.reconvergence[1];
+  inner.valid = true;
+  inner.target_pc = 0x70;
+  inner.participating_mask = 0xffff;
+  step();
+  ASSERT_EQ(state.pc, 0x80u);
+  EXPECT_EQ(state.reconvergence_stack, (std::vector<unsigned>{0}));
+  EXPECT_FALSE(state.reconvergence[1].valid);
+  step();
+  EXPECT_EQ(state.pc, 0x30u);
+  EXPECT_EQ(state.active_mask, 0xffffu);
+  EXPECT_EQ(state.reconvergence_stack, (std::vector<unsigned>{0, 1}));
+  EXPECT_TRUE(state.reconvergence[1].valid);
+  EXPECT_EQ(state.reconvergence[1].target_pc, 0x70u);
+}
+
+TEST_F(SassYieldTest, ExitingSiblingDoesNotLoseYieldedLanes) {
+  load({official_instruction(0x00, "BSSY", "B0,0x60"),
+        official_instruction(0x10, "BRA", "0x50", "@P0"),
+        official_instruction(0x20, "YIELD"),
+        official_instruction(0x30, "MOV", "R1,0x11"),
+        official_instruction(0x40, "BSYNC", "B0"),
+        official_instruction(0x50, "EXIT"),
+        official_instruction(0x60, "EXIT")});
+  step();
+  step();
+  step();
+  ASSERT_EQ(state.active_mask, 0xffff0000u);
+  finish();
+  EXPECT_EQ(state.read_register(0, 1), 0x11u);
+}
+
+TEST_F(SassYieldTest, UniformYieldAdvancesWithoutCreatingAnotherPath) {
+  load({official_instruction(0, "YIELD"), official_instruction(0x10, "EXIT")});
+  step();
+  EXPECT_EQ(state.pc, 0x10u);
+  EXPECT_EQ(state.active_mask, 0xffffffffu);
+  finish();
+}
+
+TEST_F(SassYieldTest, IndependentPathsYieldAndRetire) {
+  load({official_instruction(0, "YIELD"), official_instruction(0x10, "EXIT"),
+        official_instruction(0x20, "YIELD"),
+        official_instruction(0x30, "EXIT")});
+  state.active_mask = 0xffff;
+  state.independent_paths.push_back({0x20, 0xffff0000});
+  step();
+  ASSERT_EQ(state.pc, 0x20u);
+  step();
+  ASSERT_EQ(state.pc, 0x10u);
+  finish();
+}
+
+TEST_F(SassYieldTest, ImplicitWarpSyncPathsYield) {
+  load({official_instruction(0, "YIELD"), official_instruction(0x20, "YIELD")});
+  state.active_mask = 0xffff;
+  flash_gpgpu_sim::sass::reconvergence_state frame;
+  frame.valid = true;
+  frame.participating_mask = 0xffffffff;
+  frame.pending_paths.push_back({0x20, 0xffff0000});
+  state.warp_sync_stack.push_back(frame);
+  step();
+  ASSERT_EQ(state.pc, 0x20u);
+  step();
+  EXPECT_EQ(state.pc, 0x10u);
+  EXPECT_EQ(state.active_mask, 0xffffu);
+}
+
+TEST_F(SassYieldTest, FalseGuardDoesNotSwitchPaths) {
+  load({official_instruction(0, "YIELD", "", "@P0")});
+  state.active_mask = 0xffff;
+  state.independent_paths.push_back({0x20, 0xffff0000});
+  step();
+  EXPECT_EQ(state.pc, 0x10u);
+  EXPECT_EQ(state.active_mask, 0xffffu);
+}
+
+TEST_F(SassYieldTest, ThreeLiveArmsAllMakeProgress) {
+  load({official_instruction(0, "YIELD"), official_instruction(0x20, "YIELD"),
+        official_instruction(0x40, "YIELD")});
+  state.active_mask = 1;
+  state.reconvergence_stack = {0};
+  auto &frame = state.reconvergence[0];
+  frame.valid = true;
+  frame.participating_mask = 7;
+  frame.pending_paths = {{0x40, 4}, {0x20, 2}};
+  step();
+  EXPECT_EQ(state.active_mask, 2u);
+  step();
+  EXPECT_EQ(state.active_mask, 4u);
+  step();
+  EXPECT_EQ(state.active_mask, 1u);
+  EXPECT_EQ(state.pc, 0x10u);
+}
+
+TEST_F(SassYieldTest, SleepingArmYieldsInsteadOfStarvingSibling) {
+  load({official_instruction(0, "NANOSLEEP", "0x40"),
+        official_instruction(0x10, "EXIT"),
+        official_instruction(0x20, "NANOSLEEP.SYNCS", "R2"),
+        official_instruction(0x30, "EXIT")});
+  state.active_mask = 0xffff;
+  state.independent_paths.push_back({0x20, 0xffff0000});
+  step();
+  ASSERT_EQ(state.pc, 0x20u);
+  step();
+  EXPECT_EQ(state.pc, 0x10u);
+  finish();
+}
+
+TEST_F(SassYieldTest, BreakResumesYieldedInnerArmBeforeEscaping) {
+  load({official_instruction(0, "YIELD"),
+        official_instruction(0x10, "BSYNC", "B1"),
+        official_instruction(0x20, "BREAK", "B1"),
+        official_instruction(0x30, "BSYNC", "B0"),
+        official_instruction(0x40, "EXIT")});
+  state.active_mask = 0xff;
+  state.reconvergence_stack = {0, 1};
+  auto &outer = state.reconvergence[0];
+  outer.valid = true;
+  outer.target_pc = 0x40;
+  outer.participating_mask = 0xffffffff;
+  outer.pending_paths = {{0x30, 0xffff0000}};
+  auto &inner = state.reconvergence[1];
+  inner.valid = true;
+  inner.target_pc = 0x30;
+  inner.participating_mask = 0xffff;
+  inner.pending_paths = {{0x20, 0xff00}};
+  step();
+  ASSERT_EQ(state.pc, 0x20u);
+  step();
+  ASSERT_EQ(state.pc, 0x10u);
+  ASSERT_EQ(state.active_mask, 0xffu);
+  finish();
+  EXPECT_TRUE(state.reconvergence_stack.empty());
+  EXPECT_TRUE(state.yielded_paths.empty());
+}
+
+}  // namespace
