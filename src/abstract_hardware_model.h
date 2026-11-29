@@ -1274,18 +1274,24 @@ public:
     flash_gpgpu_sim::tcgen05_mma_metadata mma;
   };
   void set_tcgen05_dyn_info(int laneid, const tcgen05_dyn_info_t &info) {
+    assert(laneid >= 0 && laneid < MAX_WARP_SIZE);
+    if (tcgen05_dyn_info.empty()) tcgen05_dyn_info.resize(MAX_WARP_SIZE);
     tcgen05_dyn_info[laneid] = info;
   }
   const tcgen05_dyn_info_t &get_tcgen05_dyn_info(int laneid) const {
-    return tcgen05_dyn_info[laneid];
+    assert(laneid >= 0 && laneid < MAX_WARP_SIZE);
+    static const tcgen05_dyn_info_t empty;
+    return tcgen05_dyn_info.empty() ? empty : tcgen05_dyn_info[laneid];
   }
   void reset_tcgen05_dyn_info() {
-    for (unsigned i = 0; i < MAX_WARP_SIZE; ++i)
-      tcgen05_dyn_info[i] = tcgen05_dyn_info_t();
+    tcgen05_dyn_info.clear();
   }
 
 private:
-  tcgen05_dyn_info_t tcgen05_dyn_info[MAX_WARP_SIZE];
+  // Most instructions (and their mem_fetch copies) never carry MMA metadata.
+  // Allocate only on first use. vector preserves deep value-copy semantics for
+  // decoded instructions and independent in-flight dynamic instances.
+  std::vector<tcgen05_dyn_info_t> tcgen05_dyn_info;
 
 public:
   types_of_operands oprnd_type;  // code (uarch visible) identify if the
