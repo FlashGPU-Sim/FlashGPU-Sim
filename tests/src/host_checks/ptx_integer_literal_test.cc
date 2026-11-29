@@ -1,20 +1,16 @@
-// This pure host binary has no CUDA registration constructors. GoogleTest runs
-// *DeathTest suites before ordinary parsing initializes the parent GPU context,
-// so threadsafe re-exec keeps at most one complete GPU model resident.
+// Exercise production parsing/predecode without allocating a timing GPU.
 #include <gtest/gtest.h>
 #include <cstdio>
 #include <fstream>
 #include <string>
 #include <vector>
-#include "../../../libcuda/gpgpu_context.h"
+#include "parser_context.h"
 #include "cuda-sim/opcodes.h"
 
-CUctx_st *GPGPUSim_Context(gpgpu_context *ctx);
 namespace {
 void check_literals(const std::vector<std::pair<std::string, unsigned long long>> &values,
                     const char *name) {
-  auto *ctx = GPGPU_Context();
-  GPGPUSim_Context(ctx);
+  auto *ctx = host_parser_test::context();
   // Exercise our lexer, including invalid input, before any external assembler.
   const bool reorder = ctx->ptx_reorder_enabled;
   const bool guided = ctx->ptx_reorder_sass_guided;

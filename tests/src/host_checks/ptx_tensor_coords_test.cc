@@ -1,16 +1,13 @@
-// Keep parser rejection tests before positive tests initialize the parent GPU
-// context. The separate host_checks binary has no CUDA registration objects.
+// Exercise production parsing/predecode without allocating a timing GPU.
 #include <gtest/gtest.h>
 #include <cstdio>
 #include <fstream>
 #include <unistd.h>
-#include "../../../libcuda/gpgpu_context.h"
+#include "parser_context.h"
 #include "cuda-sim/ptx_ir.h"
-CUctx_st *GPGPUSim_Context(gpgpu_context *ctx);
 namespace {
 function_info *parse_coords(const char *name, const std::string &body) {
-  auto *ctx = GPGPU_Context();
-  GPGPUSim_Context(ctx);
+  auto *ctx = host_parser_test::context();
   // Test the simulator parser directly, without ptxas rejecting inputs first.
   const bool reorder = ctx->ptx_reorder_enabled;
   const bool guided = ctx->ptx_reorder_sass_guided;
@@ -59,6 +56,19 @@ TEST(PtxTensorCoordinates, OrdinaryLoadAndStoreRanksOneThroughFive) {
       if (rank == 5) EXPECT_EQ(v.vec_literal_value(4).u32, UINT32_MAX);
     }
   }
+}
+TEST(PtxTensorCoordinates, ParsingAndPredecodeDoNotConstructTimingGpu) {
+  auto *ctx = host_parser_test::context();
+  ASSERT_EQ(ctx->the_gpgpusim->g_the_gpu, nullptr);
+  ASSERT_EQ(ctx->the_gpgpusim->the_context, nullptr);
+  ASSERT_EQ(ctx->the_gpgpusim->g_stream_manager, nullptr);
+  auto *f = parse_coords("host_only_tensor_parse",
+      "cp.async.bulk.tensor.1d.shared::cta.global.mbarrier::complete_tx::bytes "
+      "[x],[a,{1}],[b];");
+  ASSERT_NE(f->get_dyn_inst(f->get_start_PC()), nullptr);
+  EXPECT_EQ(ctx->the_gpgpusim->g_the_gpu, nullptr);
+  EXPECT_EQ(ctx->the_gpgpusim->the_context, nullptr);
+  EXPECT_EQ(ctx->the_gpgpusim->g_stream_manager, nullptr);
 }
 void reject_coords(const char *name, const std::string &body) {
   // The parser prints diagnostics to stdout; death tests capture stderr.
