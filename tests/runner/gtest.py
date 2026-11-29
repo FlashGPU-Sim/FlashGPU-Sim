@@ -57,7 +57,7 @@ class GTest:
         environment = os.environ.copy()
         environment.pop("GTEST_OUTPUT", None)
         environment.pop("LD_PRELOAD", None)
-        if binary.name in ("unit_tests", "core_tests",
+        if binary.name in ("unit_tests", "host_checks_tests", "core_tests",
                            "blackwell_tests", "blackwell_tests.bin"):
             # Host component tests now link production simulator symbols
             # (Trace, PTX loader, TCGen05, vector-memory semantics), so the

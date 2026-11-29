@@ -1,3 +1,5 @@
+// Keep parser rejection tests before positive tests initialize the parent GPU
+// context. The separate host_checks binary has no CUDA registration objects.
 #include <gtest/gtest.h>
 #include <cstdio>
 #include <fstream>
@@ -75,12 +77,14 @@ TEST(PtxTensorCoordinates, IntegerRadicesComposeWithCoordinateValidation) {
   EXPECT_EQ(v.vec_literal_value(2).s32, -2);
   EXPECT_EQ(v.vec_literal_value(3).u32, UINT32_MAX);
   EXPECT_FALSE(v.vec_is_literal(4));
+}
+TEST(PtxTensorCoordinatesDeathTest, RejectsHexCoordinateOverflow) {
   ::testing::FLAGS_gtest_death_test_style = "threadsafe";
   EXPECT_DEATH(reject_coords("tensor_hex_overflow",
       "cp.async.bulk.tensor.1d.shared::cta.global.mbarrier::complete_tx::bytes "
       "[x],[a,{0x100000000U}],[b];"), "tensor coordinate literal exceeds 32 bits");
 }
-TEST(PtxTensorCoordinates, RejectsFloatWidthAndCoordinateCount) {
+TEST(PtxTensorCoordinatesDeathTest, RejectsFloatWidthAndCoordinateCount) {
   ::testing::FLAGS_gtest_death_test_style = "threadsafe";
   EXPECT_DEATH(
       reject_coords("bad_tensor_float",

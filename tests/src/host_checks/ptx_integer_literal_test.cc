@@ -1,3 +1,6 @@
+// This pure host binary has no CUDA registration constructors. GoogleTest runs
+// *DeathTest suites before ordinary parsing initializes the parent GPU context,
+// so threadsafe re-exec keeps at most one complete GPU model resident.
 #include <gtest/gtest.h>
 #include <cstdio>
 #include <fstream>
@@ -66,12 +69,12 @@ TEST(PtxIntegerLiteral, Full64BitRangeAndNegation) {
                   {"-18446744073709551615U", 1}, {"-42", 0ull - 42}},
                  "literal_boundaries");
 }
-TEST(PtxIntegerLiteral, RejectOverflowInsteadOfSaturating) {
+TEST(PtxIntegerLiteralDeathTest, RejectOverflowInsteadOfSaturating) {
   ::testing::FLAGS_gtest_death_test_style = "threadsafe";
   EXPECT_DEATH(check_literals({{"18446744073709551616U", 0}}, "literal_overflow_decimal"), "integer literal out of range");
   EXPECT_DEATH(check_literals({{"0x10000000000000000U", 0}}, "literal_overflow_hex"), "integer literal out of range");
 }
-TEST(PtxIntegerLiteral, RejectInvalidOctalAndNegativeOverflow) {
+TEST(PtxIntegerLiteralDeathTest, RejectInvalidOctalAndNegativeOverflow) {
   ::testing::FLAGS_gtest_death_test_style = "threadsafe";
   EXPECT_DEATH(check_literals({{"08", 0}}, "literal_invalid_octal"),
                "integer literal out of range");
