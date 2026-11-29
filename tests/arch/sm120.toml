@@ -24,6 +24,7 @@ sources = [
   "unit/kernel_info_frontend_test.cc",
   "unit/kernel_retirement_test.cc",
   "unit/mbarrier_retry_timing_test.cc",
+  "unit/shared_fence_ordering_test.cc",
   "unit/tma_issue_timing_test.cc",
   "unit/native_register_file_timing_test.cc",
   "unit/sass/decode/instructions_test.cc",
@@ -61,6 +62,7 @@ sources = [
   # Portable integration tests.
   "integration/address_operand_test.cu",
   "integration/vector_operand_test.cu",
+  "integration/shared_fence_visibility_test.cu",
   "integration/ptx_fma_test.cu",
   "integration/integer_multiply_test.cu",
   "integration/float_minmax_three_input_test.cu",
