@@ -558,3 +558,8 @@ $(OBJ_DIR)/sm120/support/sass_functional_integer.cc.o: $(SRC_DIR)/gpgpu-sim/flas
 # Frontend timing annotations change instruction objects embedded in host tests.
 $(SASS_UNIT_TEST_OBJECTS) $(TEST_GROUP_EXTRA_OBJECTS_sm120_unit) \
 $(TEST_GROUP_EXTRA_OBJECTS_sm100_unit): $(SRC_DIR)/abstract_hardware_model.h
+
+# Host parser fixtures access derived instruction fields; rebuild when the
+# shared instruction layout changes, even without a clean build.
+$(foreach arch,sm90 sm100 sm120,$(OBJ_DIR)/$(arch)/host_checks/ptx_integer_literal_test.cc.o $(OBJ_DIR)/$(arch)/host_checks/ptx_tensor_coords_test.cc.o): \
+  $(SRC_DIR)/abstract_hardware_model.h
