@@ -4,6 +4,8 @@ config = "SM90_H100"
 
 [workloads]
 sources = [
+  "host_checks/ptx_tensor_coords_test.cc",
+  "host_checks/ptx_integer_literal_test.cc",
   "integration/scalar_modifiers_test.cu",
   "unit/ptx_timing_isolation_test.cc",
   # Host-side simulator regression.

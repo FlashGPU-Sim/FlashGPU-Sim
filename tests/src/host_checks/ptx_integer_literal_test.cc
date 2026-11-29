@@ -1,10 +1,13 @@
+// This pure host binary has no CUDA registration constructors. GoogleTest runs
+// *DeathTest suites before ordinary parsing initializes the parent GPU context,
+// so threadsafe re-exec keeps at most one complete GPU model resident.
 #include <gtest/gtest.h>
 #include <cstdio>
 #include <fstream>
 #include <string>
 #include <vector>
-#include "libcuda/gpgpu_context.h"
-#include "ptx.tab.h"
+#include "../../../libcuda/gpgpu_context.h"
+#include "cuda-sim/opcodes.h"
 
 CUctx_st *GPGPUSim_Context(gpgpu_context *ctx);
 namespace {
@@ -12,6 +15,11 @@ void check_literals(const std::vector<std::pair<std::string, unsigned long long>
                     const char *name) {
   auto *ctx = GPGPU_Context();
   GPGPUSim_Context(ctx);
+  // Exercise our lexer, including invalid input, before any external assembler.
+  const bool reorder = ctx->ptx_reorder_enabled;
+  const bool guided = ctx->ptx_reorder_sass_guided;
+  ctx->ptx_reorder_enabled = false;
+  ctx->ptx_reorder_sass_guided = false;
   const std::string path = std::string(name) + ".ptx";
   {
     std::ofstream f(path);
@@ -22,6 +30,8 @@ void check_literals(const std::vector<std::pair<std::string, unsigned long long>
     ASSERT_TRUE(f.good());
   }
   auto *symbols = ctx->gpgpu_ptx_sim_load_ptx_from_filename(path.c_str());
+  ctx->ptx_reorder_enabled = reorder;
+  ctx->ptx_reorder_sass_guided = guided;
   std::remove(path.c_str());
   ASSERT_NE(symbols, nullptr);
   auto *func = symbols->lookup_function(name);
@@ -41,6 +51,12 @@ TEST(PtxIntegerLiteral, UnsignedSuffixAndAllRadices) {
                   {"0B11", 3}, {"052", 42}, {"-052U", 0ull - 42},
                   {"-0x2aU", 0ull - 42}, {"-0b101010U", 0ull - 42}, {"-1U", ~0ull}}, "literal_radices");
 }
+TEST(PtxIntegerLiteral, DecimalAboveSignedRangeWithoutSuffix) {
+  check_literals({{"9223372036854775808", 0x8000000000000000ull},
+                  {"18446744073709551615", ~0ull},
+                  {"-9223372036854775808", 0x8000000000000000ull}},
+                 "literal_unsigned_decimal");
+}
 TEST(PtxIntegerLiteral, Full64BitRangeAndNegation) {
   check_literals({{"9223372036854775807", 0x7fffffffffffffffull},
                   {"9223372036854775808", 0x8000000000000000ull},
@@ -53,8 +69,17 @@ TEST(PtxIntegerLiteral, Full64BitRangeAndNegation) {
                   {"-18446744073709551615U", 1}, {"-42", 0ull - 42}},
                  "literal_boundaries");
 }
-TEST(PtxIntegerLiteral, RejectOverflowInsteadOfSaturating) {
+TEST(PtxIntegerLiteralDeathTest, RejectOverflowInsteadOfSaturating) {
+  ::testing::FLAGS_gtest_death_test_style = "threadsafe";
   EXPECT_DEATH(check_literals({{"18446744073709551616U", 0}}, "literal_overflow_decimal"), "integer literal out of range");
   EXPECT_DEATH(check_literals({{"0x10000000000000000U", 0}}, "literal_overflow_hex"), "integer literal out of range");
+}
+TEST(PtxIntegerLiteralDeathTest, RejectInvalidOctalAndNegativeOverflow) {
+  ::testing::FLAGS_gtest_death_test_style = "threadsafe";
+  EXPECT_DEATH(check_literals({{"08", 0}}, "literal_invalid_octal"),
+               "integer literal out of range");
+  EXPECT_DEATH(check_literals({{"-18446744073709551616", 0}},
+                              "literal_negative_overflow"),
+               "integer literal out of range");
 }
 }  // namespace
