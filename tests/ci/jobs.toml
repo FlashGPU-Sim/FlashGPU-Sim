@@ -55,6 +55,9 @@ tests = [
 
 [jobs.sm100-core]
 arch = "sm100"
+# Predecode fixtures contain PTX 9.0; use the same pinned toolkit as the
+# Blackwell dual-frontend jobs, including the runtime SASS-guide assembler.
+cuda = "13.3"
 tests = [
   { name = "unit", group = "unit" },
   { name = "host-checks", group = "host_checks" },
