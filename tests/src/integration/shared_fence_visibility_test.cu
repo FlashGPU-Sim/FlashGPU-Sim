@@ -46,7 +46,11 @@ void check() {
     fields >> option;
     if (option == "-gpgpu_smem_store_visibility_latency") fields >> delay;
   }
-  if (!delay) GTEST_SKIP() << "Requires simulator shared-store visibility config";
+  // A production delay (e.g. 4 cycles) is shorter than the clock/fence
+  // instruction sequence itself, so it cannot isolate ALU progress. The CI
+  // post-check injects exactly 512 cycles and rejects skipped tests there.
+  if (delay != 512)
+    GTEST_SKIP() << "Requires injected 512-cycle shared-store visibility delay";
   uint64_t *elapsed;
   unsigned *values;
   ASSERT_EQ(cudaMalloc(&elapsed, 64 * sizeof(uint64_t)), cudaSuccess);
