@@ -463,13 +463,13 @@ TEST_F(DsmTest, DropOnCtaExit_NoStalePayload) {
 }
 
 // ---------------------------------------------------------------------------
-// mapa.u32 cannot hold the 64-bit generic shared window
-// (SHARED_GENERIC_START is > 2^32). u64 self-mapa still works.
+// Generic mapa requires a generic shared pointer; an explicitly shared
+// mapa accepts a 32-bit shared address. Both forms must access the same data.
 // ---------------------------------------------------------------------------
 __device__ __forceinline__ unsigned mapa_u32(void *local, unsigned rank) {
   unsigned out = 0;
-  unsigned in = static_cast<unsigned>(reinterpret_cast<unsigned long long>(local));
-  asm volatile("mapa.u32 %0, %1, %2;\n" : "=r"(out) : "r"(in), "r"(rank));
+  unsigned in = static_cast<unsigned>(__cvta_generic_to_shared(local));
+  asm volatile("mapa.shared::cluster.u32 %0, %1, %2;\n" : "=r"(out) : "r"(in), "r"(rank));
   return out;
 }
 
@@ -480,12 +480,15 @@ __global__ void dsm_mapa_width_kernel(unsigned long long *out) {
     unsigned long long u64 = mapa_u64(smem, /*rank=*/0);
     unsigned u32 = mapa_u32(smem, /*rank=*/0);
     out[0] = u64;
-    out[1] = static_cast<unsigned long long>(u32);
+    unsigned shared_value;
+    asm volatile("ld.shared::cluster.u32 %0, [%1];"
+                 : "=r"(shared_value) : "r"(u32) : "memory");
+    out[1] = shared_value;
     out[2] = *reinterpret_cast<uint32_t *>(u64);
   }
 }
 
-TEST_F(DsmTest, MapaU64WorksU32TruncatesGenericWindow) {
+TEST_F(DsmTest, MapaGenericU64AndSharedU32ReadSameData) {
   unsigned long long *d_out = nullptr;
   ASSERT_EQ(cudaMalloc(&d_out, 3 * sizeof(unsigned long long)), cudaSuccess);
   ASSERT_EQ(cudaMemset(d_out, 0, 3 * sizeof(unsigned long long)), cudaSuccess);
@@ -501,9 +504,7 @@ TEST_F(DsmTest, MapaU64WorksU32TruncatesGenericWindow) {
             cudaSuccess);
   cudaFree(d_out);
   EXPECT_EQ(h[2], 0xA5A5A5A5ull) << "mapa.u64 self-map must read local smem";
-  EXPECT_NE(h[0], h[1]) << "mapa.u32 should truncate the 64-bit generic window "
-                           "(SHARED_GENERIC_START > 2^32); do not use u32";
-  EXPECT_GT(h[0], 0xffffffffull);
+  EXPECT_EQ(h[1], 0xA5A5A5A5ull) << "explicit shared u32 self-map must read local smem";
 }
 
 // Rank 0 arrives on rank 1's mbarrier and exits. Rank 1 then maps rank 0.

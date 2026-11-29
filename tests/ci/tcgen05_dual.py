@@ -20,6 +20,9 @@ def run_suite(test_filter, tests, launches, timeout=300, cluster_validation=Fals
     parent = root / "tests/logs/ci" / ("tmem" if group == "tcgen05" else group)
     parent.mkdir(parents=True, exist_ok=True)
     output = Path(tempfile.mkdtemp(prefix="dual-", dir=parent))
+    # Docker runs as root; the host artifact collector must traverse this
+    # test-output directory even when a child times out. No secrets are stored.
+    output.chmod(0o755)
     config_dir = root / "configs/SM100_B200"
     if config_overrides:
         config_dir = output / "input-config"

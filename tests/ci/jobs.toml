@@ -269,7 +269,7 @@ tests = [
 arch = "sm100"
 cuda = "13.3"
 tests = [
-  { name = "integer-literal-parser", group = "unit", gtest_filter = "PtxIntegerLiteral.*" },
+  { name = "integer-literal-parser", group = "host_checks", gtest_filter = "PtxIntegerLiteral*:PtxIntegerLiteralDeathTest.*" },
 ]
 
 [jobs.sm100-ternary-logic]
@@ -283,7 +283,7 @@ tests = [
 arch = "sm100"
 cuda = "13.3"
 tests = [
-  { name = "tensor-map-bounded-diagnostics", group = "unit", gtest_filter = "TensorMapDiagnostics.*" },
+  { name = "tensor-map-bounded-diagnostics", group = "host_checks", gtest_filter = "TensorMapDiagnostics.*" },
 ]
 
 [jobs.sm100-tma-float-loads]
@@ -353,7 +353,7 @@ tests = [
 arch = "sm100"
 cuda = "13.3"
 tests = [
-  { name = "tensor-coordinate-parser", group = "unit", gtest_filter = "PtxTensorCoordinates.*" },
+  { name = "tensor-coordinate-parser", group = "host_checks", gtest_filter = "PtxTensorCoordinates*:PtxTensorCoordinatesDeathTest.*" },
 ]
 
 [jobs.sm100-native-exit]
