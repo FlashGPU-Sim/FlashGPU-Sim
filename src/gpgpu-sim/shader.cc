@@ -4726,14 +4726,7 @@ bool ldst_unit::shared_cycle(warp_inst_t &inst, mem_stage_stall_type &rc_fail,
         inst.active_count() * (inst.data_size ? inst.data_size : 4u);
     if (!bytes) bytes = 4;
     if (tc_ports) {
-      unsigned regions[2] = {};
-      for (unsigned lane = 0; lane < 32; ++lane)
-        if (inst.active(lane)) {
-          const auto part = flash_gpgpu_sim::shared_bandwidth_t::split(
-              inst.get_addr(lane), inst.data_size ? inst.data_size : 4,
-              128 * 1024);
-          for (unsigned half = 0; half < 2; ++half) regions[half] += part[half];
-        }
+      const auto regions = inst.shared_region_bytes(128 * 1024);
       unsigned granted = 0;
       for (unsigned half = 0; half < 2; ++half) {
         const unsigned need = regions[half] - inst.m_smem_region_got[half];

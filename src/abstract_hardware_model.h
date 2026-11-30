@@ -31,6 +31,7 @@
 
 #ifndef ABSTRACT_HARDWARE_MODEL_INCLUDED
 #define ABSTRACT_HARDWARE_MODEL_INCLUDED
+#include <array>
 #include "gpgpu-sim/flash/cta_reduction.h"
 #include "gpgpu-sim/flash/tcgen05/timing_metadata.h"
 
@@ -1589,6 +1590,7 @@ class warp_inst_t : public inst_t {
     assert(m_per_scalar_thread_valid);
     return m_per_scalar_thread[n].memreqaddr_count;
   }
+  std::array<unsigned, 2> shared_region_bytes(unsigned region_size) const;
 
   bool isatomic() const { return m_isatomic; }
 

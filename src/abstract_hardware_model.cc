@@ -41,6 +41,7 @@
 #include "cuda-sim/ptx-stats.h"
 #include "cuda-sim/ptx_ir.h"
 #include "gpgpu-sim/gpu-sim.h"
+#include "gpgpu-sim/flash/shared_bandwidth.h"
 #include "gpgpusim_entrypoint.h"
 #include "option_parser.h"
 
@@ -292,6 +293,25 @@ void warp_inst_t::broadcast_barrier_reduction(
       }
     }
   }
+}
+
+std::array<unsigned, 2> warp_inst_t::shared_region_bytes(
+    unsigned region_size) const {
+  std::array<unsigned, 2> regions{};
+  for (unsigned lane = 0; lane < m_config->warp_size; ++lane) {
+    if (!active(lane)) continue;
+    assert(m_per_scalar_thread_valid);
+    const auto &accesses = m_per_scalar_thread[lane];
+    const unsigned bytes = accesses.memory_access_size_valid
+                               ? accesses.memory_access_size
+                               : (data_size ? data_size : 4u);
+    for (unsigned i = 0; i < accesses.memreqaddr_count; ++i) {
+      const auto part = flash_gpgpu_sim::shared_bandwidth_t::split(
+          accesses.memreqaddr[i], bytes, region_size);
+      for (unsigned half = 0; half < 2; ++half) regions[half] += part[half];
+    }
+  }
+  return regions;
 }
 
 void warp_inst_t::generate_mem_accesses() {

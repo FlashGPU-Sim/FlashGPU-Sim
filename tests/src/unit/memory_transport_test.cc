@@ -19,6 +19,55 @@ struct CoalescingTestConfig : core_config {
   void init() override {}
 };
 
+TEST(MemoryTransportTest, SharedRegionsCountEveryMatrixElement) {
+  CoalescingTestConfig config;
+  constexpr unsigned half = 128 * 1024;
+  for (unsigned matrices : {1u, 2u, 4u}) {
+    for (bool transpose : {false, true}) {
+      SCOPED_TRACE(matrices);
+      SCOPED_TRACE(transpose);
+      warp_inst_t instruction(&config);
+      instruction.data_size = 2;
+      active_mask_t active;
+      active.set();
+      for (unsigned lane = 0; lane < 32; ++lane) {
+        new_addr_type addresses[8]{};
+        for (unsigned m = 0; m < matrices; ++m) {
+          for (unsigned e = 0; e < 2; ++e) {
+            unsigned row = transpose ? (lane % 4) * 2 + e : lane / 4;
+            unsigned col = transpose ? lane / 4 : (lane % 4) * 2 + e;
+            // Alternating rows live in different halves, including the two
+            // elements of each transpose fragment.
+            addresses[2 * m + e] =
+                (row % 2) * half + m * 128 + row * 16 + col * 2;
+          }
+        }
+        instruction.set_addr(lane, addresses, matrices * 2);
+      }
+      instruction.issue(active, 0, 0, 0, 0, 0);
+      const auto bytes = instruction.shared_region_bytes(half);
+      EXPECT_EQ(bytes[0], 64u * matrices);
+      EXPECT_EQ(bytes[1], 64u * matrices);
+    }
+  }
+}
+
+TEST(MemoryTransportTest, SharedRegionsRespectLaneWidthAndActiveMask) {
+  CoalescingTestConfig config;
+  constexpr unsigned half = 128 * 1024;
+  warp_inst_t instruction(&config);
+  instruction.data_size = 4;
+  active_mask_t active;
+  active.set(3);
+  new_addr_type addresses[] = {half - 8, half + 32};
+  instruction.set_addr(3, addresses, 2);
+  instruction.set_per_thread_memory_access_size(3, 16);
+  instruction.set_addr(4, 0); // Inactive lane must not consume bandwidth.
+  instruction.issue(active, 0, 0, 0, 0, 0);
+  EXPECT_EQ(instruction.shared_region_bytes(half),
+            (std::array<unsigned, 2>{8, 24}));
+}
+
 TEST(MemoryTransportTest, WidePerLaneAccessesKeepSectorRequestsAndCoalescing) {
   CoalescingTestConfig config;
   for (bool store : {false, true}) {

@@ -194,6 +194,7 @@ static void handle_ld_st_matrix_inst_impl(const ptx_instruction *pI,
 
   // Element size in bytes
   int element_size = (scalar_type == B16_TYPE) ? 2 : 1;
+  inst.data_size = element_size;
 
   // For ldmatrix: dst is vector register, src1 is address
   // For stmatrix: dst is address, src1 is vector register
@@ -222,6 +223,7 @@ static void handle_ld_st_matrix_inst_impl(const ptx_instruction *pI,
   ptx_reg_t result_regs[max_num_matrixs];
   for (unsigned lane_id = 0; lane_id < core->get_warp_size(); lane_id++) {
     auto thread = core->get_thread_info()[tid_lane0 + lane_id];
+    new_addr_type addresses[max_num_matrixs * 2]{};
 
     // Map lane ID to matrix position using shape-spec
     auto matrix_row_id = lane_id / spec.lanes_per_row;
@@ -245,6 +247,9 @@ static void handle_ld_st_matrix_inst_impl(const ptx_instruction *pI,
             core->get_thread_info()[tid_lane0 + address_lane_id];
         auto base_address = get_u32_value(address_thread, addr_operand);
         uint32_t address = base_address + matrix_col_id * element_size;
+        for (int elem = 0; elem < spec.cols_per_lane; ++elem)
+          addresses[matrix_id * spec.cols_per_lane + elem] =
+              address + elem * element_size;
 
         // Number of bytes to transfer: cols_per_lane * element_size
         int transfer_size = spec.cols_per_lane * element_size;
@@ -276,6 +281,7 @@ static void handle_ld_st_matrix_inst_impl(const ptx_instruction *pI,
 
           // Offset within the row (which is the original frag_row)
           uint32_t address = base_address + matrix_row_id * element_size;
+          addresses[matrix_id * spec.cols_per_lane + elem] = address;
 
           if constexpr (is_load) {
             thread->m_shared_mem->read(
@@ -297,6 +303,10 @@ static void handle_ld_st_matrix_inst_impl(const ptx_instruction *pI,
                          matrix_col_id, result_regs[matrix_id].u16_2[0],
                          result_regs[matrix_id].u16_2[1], is_transpose);
     }
+
+    // Retain every element address for shared-region bandwidth accounting.
+    // Matrix rows can be disjoint, especially for transpose and x2/x4 forms.
+    inst.set_addr(lane_id, addresses, num_matrixs * spec.cols_per_lane);
 
     // For ldmatrix: write to the destination register after loading all
     // matrices
