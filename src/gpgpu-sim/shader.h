@@ -2050,6 +2050,11 @@ class ldst_unit : public pipelined_simd_unit {
  protected:
   bool ldsm_queue_enabled_for(const warp_inst_t &inst) const;
 
+  // The dispatch instruction's addresses/widths are immutable during service.
+  // Cache here, rather than growing every in-flight warp instruction.
+  std::array<unsigned, 2> m_shared_region_demand{};
+  bool m_shared_region_demand_valid = false;
+
   bool shared_cycle(warp_inst_t &inst, mem_stage_stall_type &rc_fail,
                     mem_stage_access_type &fail_type);
   bool constant_cycle(warp_inst_t &inst, mem_stage_stall_type &rc_fail,

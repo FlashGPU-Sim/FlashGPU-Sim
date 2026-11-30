@@ -4726,7 +4726,11 @@ bool ldst_unit::shared_cycle(warp_inst_t &inst, mem_stage_stall_type &rc_fail,
         inst.active_count() * (inst.data_size ? inst.data_size : 4u);
     if (!bytes) bytes = 4;
     if (tc_ports) {
-      const auto regions = inst.shared_region_bytes(128 * 1024);
+      if (!m_shared_region_demand_valid) {
+        m_shared_region_demand = inst.shared_region_bytes(128 * 1024);
+        m_shared_region_demand_valid = true;
+      }
+      const auto &regions = m_shared_region_demand;
       unsigned granted = 0;
       for (unsigned half = 0; half < 2; ++half) {
         const unsigned need = regions[half] - inst.m_smem_region_got[half];
@@ -6232,6 +6236,9 @@ void ldst_unit::cycle() {
     }
   }
 
+  // Invalidate only when dispatch has actually retired, not when another
+  // LDSM is enqueued while the current instruction is still being serviced.
+  if (m_dispatch_reg->empty()) m_shared_region_demand_valid = false;
   if (m_dispatch_reg->empty() && !m_ldsm_issue_queue.empty()) {
     *m_dispatch_reg = m_ldsm_issue_queue.front();
     m_ldsm_issue_queue.pop_front();
