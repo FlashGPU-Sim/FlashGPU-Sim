@@ -6821,6 +6821,10 @@ void shader_core_config::set_pipeline_latency() {
   max_sfu_latency = std::max(dp_latency[4], sfu_latency);
   max_sfu_latency = std::max(max_sfu_latency,
                             gpgpu_ctx->instruction_timing.opcode_latency_ex2);
+  max_sfu_latency = std::max(max_sfu_latency,
+                            gpgpu_ctx->instruction_timing.opcode_latency_sin);
+  max_sfu_latency = std::max(max_sfu_latency,
+                            gpgpu_ctx->instruction_timing.opcode_latency_rcp);
   // Packed arithmetic can inherit any of the first four scalar FP latencies.
   max_sp_latency = fp_latency[1];
   for (unsigned i = 0; i < 4; ++i)
@@ -7495,9 +7499,14 @@ void barrier_set_t::release_tcgen05_warp(unsigned warp_id) {
   clear_warp_waiting(warp_id, BARRIER_WAIT_TCGEN05, "TCGen05 wait release");
 }
 
-void barrier_set_t::release_cp_async_warp(unsigned warp_id) {
+void barrier_set_t::release_cp_async_warp(unsigned warp_id, bool was_blocked) {
   unsigned release_latency =
       m_shader->get_config()->gpgpu_cp_async_wait_release_latency;
+  if (was_blocked &&
+      m_shader->get_config()->gpgpu_cp_async_wait_blocked_release_latency) {
+    release_latency =
+        m_shader->get_config()->gpgpu_cp_async_wait_blocked_release_latency;
+  }
   if (release_latency > 0) {
     assert_warp_waiting(warp_id, BARRIER_WAIT_CP_ASYNC_GROUP,
                         "cp.async wait_group release");

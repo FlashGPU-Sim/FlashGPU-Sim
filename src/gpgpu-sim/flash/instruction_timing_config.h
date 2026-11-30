@@ -16,6 +16,8 @@ struct instruction_timing_config {
   char *opcode_latency_dp = nullptr;
   char *opcode_latency_sfu = nullptr;
   unsigned opcode_latency_ex2 = 0;
+  unsigned opcode_latency_sin = 0;
+  unsigned opcode_latency_rcp = 0;
   unsigned opcode_latency_predicate = 0;
   unsigned opcode_latency_int_logic = 0;
   unsigned opcode_initiation_int_logic = 0;
