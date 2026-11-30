@@ -41,6 +41,7 @@
 #include "cuda-sim/ptx-stats.h"
 #include "cuda-sim/ptx_ir.h"
 #include "gpgpu-sim/gpu-sim.h"
+#include "gpgpu-sim/flash/shared_bandwidth.h"
 #include "gpgpusim_entrypoint.h"
 #include "option_parser.h"
 
@@ -256,6 +257,7 @@ void warp_inst_t::set_active(const active_mask_t &active) {
   if (m_isatomic && m_per_scalar_thread_valid) {
     for (unsigned i = 0; i < m_config->warp_size; i++) {
       if (!m_warp_active_mask.test(i)) {
+        m_per_scalar_thread[i].callback.action.reset();
         m_per_scalar_thread[i].callback.function = NULL;
         m_per_scalar_thread[i].callback.instruction = NULL;
         m_per_scalar_thread[i].callback.thread = NULL;
@@ -274,7 +276,10 @@ void warp_inst_t::do_atomic(const active_mask_t &access_mask, bool forceDo) {
   for (unsigned i = 0; i < m_config->warp_size; i++) {
     if (!access_mask.test(i) || m_dsm_atomic_lanes.test(i)) continue;
     dram_callback_t &cb = m_per_scalar_thread[i].callback;
-    if (cb.thread && cb.function) cb.function(cb.instruction, cb.thread);
+    if (cb.action)
+      cb.action->execute();
+    else if (cb.thread && cb.function)
+      cb.function(cb.instruction, cb.thread);
   }
 }
 
@@ -288,6 +293,25 @@ void warp_inst_t::broadcast_barrier_reduction(
       }
     }
   }
+}
+
+std::array<unsigned, 2> warp_inst_t::shared_region_bytes(
+    unsigned region_size) const {
+  std::array<unsigned, 2> regions{};
+  for (unsigned lane = 0; lane < m_config->warp_size; ++lane) {
+    if (!active(lane)) continue;
+    assert(m_per_scalar_thread_valid);
+    const auto &accesses = m_per_scalar_thread[lane];
+    const unsigned bytes = accesses.memory_access_size_valid
+                               ? accesses.memory_access_size
+                               : (data_size ? data_size : 4u);
+    for (unsigned i = 0; i < accesses.memreqaddr_count; ++i) {
+      const auto part = flash_gpgpu_sim::shared_bandwidth_t::split(
+          accesses.memreqaddr[i], bytes, region_size);
+      for (unsigned half = 0; half < 2; ++half) regions[half] += part[half];
+    }
+  }
+  return regions;
 }
 
 void warp_inst_t::generate_mem_accesses() {
@@ -615,6 +639,7 @@ void warp_inst_t::memory_coalescing_arch(bool is_write,
     case 4:
     case 8:
     case 16:
+    case 32:  // Native 256-bit per-lane load/store; retain sector coalescing.
       segment_size = sector_segment_size ? 32 : 128;
       break;
   }
@@ -1309,6 +1334,7 @@ void simt_stack::reconverge_barrier(const simt_mask_t &thread_done,
 }
 
 void core_t::execute_warp_inst_t(warp_inst_t &inst, unsigned warpId) {
+  m_shuffle_sources_valid = false;
   if (warpId == (unsigned)-1)
     warpId = inst.warp_id();
   else

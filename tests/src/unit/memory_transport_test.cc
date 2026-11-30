@@ -5,8 +5,101 @@
 #include <vector>
 
 #include "../../../src/gpgpu-sim/shader.h"
+#include "../../../libcuda/gpgpu_context.h"
 
 namespace {
+
+struct CoalescingTestConfig : core_config {
+  CoalescingTestConfig() : core_config(GPGPU_Context()) {
+    warp_size = 32;
+    mem_warp_parts = 1;
+    gpgpu_coalesce_arch = 100;
+    gmem_skip_L1D = false;
+  }
+  void init() override {}
+};
+
+TEST(MemoryTransportTest, SharedRegionsCountEveryMatrixElement) {
+  CoalescingTestConfig config;
+  constexpr unsigned half = 128 * 1024;
+  for (unsigned matrices : {1u, 2u, 4u}) {
+    for (bool transpose : {false, true}) {
+      SCOPED_TRACE(matrices);
+      SCOPED_TRACE(transpose);
+      warp_inst_t instruction(&config);
+      instruction.data_size = 2;
+      active_mask_t active;
+      active.set();
+      for (unsigned lane = 0; lane < 32; ++lane) {
+        new_addr_type addresses[8]{};
+        for (unsigned m = 0; m < matrices; ++m) {
+          for (unsigned e = 0; e < 2; ++e) {
+            unsigned row = transpose ? (lane % 4) * 2 + e : lane / 4;
+            unsigned col = transpose ? lane / 4 : (lane % 4) * 2 + e;
+            // Alternating rows live in different halves, including the two
+            // elements of each transpose fragment.
+            addresses[2 * m + e] =
+                (row % 2) * half + m * 128 + row * 16 + col * 2;
+          }
+        }
+        instruction.set_addr(lane, addresses, matrices * 2);
+      }
+      instruction.issue(active, 0, 0, 0, 0, 0);
+      const auto bytes = instruction.shared_region_bytes(half);
+      EXPECT_EQ(bytes[0], 64u * matrices);
+      EXPECT_EQ(bytes[1], 64u * matrices);
+    }
+  }
+}
+
+TEST(MemoryTransportTest, SharedRegionsRespectLaneWidthAndActiveMask) {
+  CoalescingTestConfig config;
+  constexpr unsigned half = 128 * 1024;
+  warp_inst_t instruction(&config);
+  instruction.data_size = 4;
+  active_mask_t active;
+  active.set(3);
+  new_addr_type addresses[] = {half - 8, half + 32};
+  instruction.set_addr(3, addresses, 2);
+  instruction.set_per_thread_memory_access_size(3, 16);
+  instruction.set_addr(4, 0); // Inactive lane must not consume bandwidth.
+  instruction.issue(active, 0, 0, 0, 0, 0);
+  EXPECT_EQ(instruction.shared_region_bytes(half),
+            (std::array<unsigned, 2>{8, 24}));
+}
+
+TEST(MemoryTransportTest, WidePerLaneAccessesKeepSectorRequestsAndCoalescing) {
+  CoalescingTestConfig config;
+  for (bool store : {false, true}) {
+    for (bool broadcast : {false, true}) {
+      SCOPED_TRACE(store);
+      SCOPED_TRACE(broadcast);
+      warp_inst_t instruction(&config);
+      instruction.op = store ? STORE_OP : LOAD_OP;
+      instruction.space = global_space;
+      instruction.cache_op = CACHE_ALL;
+      instruction.data_size = 32;  // LDG/STG.256, not a 256-byte request.
+      instruction.initiation_interval = 1;
+      active_mask_t active;
+      for (unsigned lane = 0; lane < 32; lane += 2) {
+        active.set(lane);
+        instruction.set_addr(lane, 0x1000 + (broadcast ? 0 : lane * 32));
+      }
+      instruction.issue(active, 0, 0, 0, 0, 0);
+      instruction.generate_mem_accesses();
+      ASSERT_EQ(instruction.accessq_count(), broadcast ? 1u : 16u);
+      while (!instruction.accessq_empty()) {
+        const auto &access = instruction.accessq_back();
+        EXPECT_EQ(access.get_size(), 32u);
+        EXPECT_EQ(access.get_sector_mask().count(), 1u);
+        EXPECT_EQ(access.get_byte_mask().count(), 32u);
+        EXPECT_EQ(access.get_warp_mask().count(), broadcast ? 16u : 1u);
+        EXPECT_EQ(access.get_addr() % 32, 0u);
+        instruction.accessq_pop_back();
+      }
+    }
+  }
+}
 
 TEST(MemoryTransportTest, ChargesDataSectorsAndControlSlots) {
   EXPECT_EQ(memory_transport_data_sectors(READ_REQUEST, SECTOR_SIZE), 1u);
@@ -360,3 +453,13 @@ TEST(MemoryTransportTest,
 }
 
 }  // namespace
+
+#include "gpgpu-sim/flash/load_response_counter.h"
+TEST(MemoryTransportTest,DistinctLoadProducersCompleteIndependently) {
+  flash_gpgpu_sim::load_response_counter count;
+  count.expect(1,2);count.expect(2,1);count.expect(3,2);
+  EXPECT_FALSE(count.retire(1));EXPECT_TRUE(count.retire(2));
+  EXPECT_TRUE(count.pending(1));EXPECT_FALSE(count.pending(2));
+  EXPECT_FALSE(count.retire(3));EXPECT_TRUE(count.retire(1));EXPECT_TRUE(count.retire(3));
+  EXPECT_FALSE(count.pending(1));EXPECT_FALSE(count.pending(3));
+}
