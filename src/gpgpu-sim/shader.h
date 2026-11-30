@@ -1404,7 +1404,7 @@ class barrier_set_t {
 
   // Ordinary cp.async wait_group uses this only as a scheduler wait state.
   void wait_cp_async_group(unsigned warp_id);
-  void release_cp_async_warp(unsigned warp_id);
+  void release_cp_async_warp(unsigned warp_id, bool was_blocked = false);
 
   // WGMMA wait_group uses the barrier bitset only as a scheduler wait state.
   void set_wgmma_waiting_warps(const unsigned *warp_ids, unsigned count);
@@ -2589,6 +2589,7 @@ class shader_core_config : public core_config {
   unsigned int gpgpu_cp_async_request_granularity;
   unsigned int gpgpu_cp_async_idealized_memory;
   unsigned int gpgpu_cp_async_wait_release_latency;
+  unsigned int gpgpu_cp_async_wait_blocked_release_latency;
   bool gpgpu_cta_load_balance;
   unsigned int gpgpu_cta_replacement_latency;
   unsigned int gpgpu_tma_idealized_memory;

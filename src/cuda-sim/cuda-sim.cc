@@ -1583,6 +1583,10 @@ void ptx_instruction::set_opcode_and_latency() {
       latency = sfu_latency;
       if (m_opcode == EX2_OP && gpgpu_ctx->instruction_timing.opcode_latency_ex2)
         latency = gpgpu_ctx->instruction_timing.opcode_latency_ex2;
+      if (m_opcode == SIN_OP && gpgpu_ctx->instruction_timing.opcode_latency_sin)
+        latency = gpgpu_ctx->instruction_timing.opcode_latency_sin;
+      if (m_opcode == RCP_OP && gpgpu_ctx->instruction_timing.opcode_latency_rcp)
+        latency = gpgpu_ctx->instruction_timing.opcode_latency_rcp;
       initiation_interval = sfu_init;
       op = SFU_OP;
       break;
@@ -1708,10 +1712,11 @@ void ptx_instruction::set_opcode_and_latency() {
             latency, initiation_interval);
     abort();
   }
-  if ((m_opcode == EX2_OP || m_opcode == SETP_OP || m_opcode == SELP_OP) &&
+  if ((m_opcode == EX2_OP || m_opcode == SIN_OP || m_opcode == RCP_OP ||
+       m_opcode == SETP_OP || m_opcode == SELP_OP) &&
       (initiation_interval == 0 || latency < initiation_interval ||
        latency >= simd_function_unit::MAX_ALU_LATENCY)) {
-    fprintf(stderr, "GPGPU-Sim PTX: invalid EX2/predicate timing\n");
+    fprintf(stderr, "GPGPU-Sim PTX: invalid SFU/predicate timing\n");
     abort();
   }
   set_fp_or_int_archop();

@@ -31,6 +31,12 @@ void instruction_timing_config::reg_options(option_parser_t opp) {
   option_parser_register(opp, "-ptx_opcode_latency_ex2", OPT_UINT32,
                          &opcode_latency_ex2,
                          "EX2 latency; 0 inherits SFU latency", "0");
+  option_parser_register(opp, "-ptx_opcode_latency_sin", OPT_UINT32,
+                         &opcode_latency_sin,
+                         "SIN latency; 0 inherits SFU latency", "0");
+  option_parser_register(opp, "-ptx_opcode_latency_rcp", OPT_UINT32,
+                         &opcode_latency_rcp,
+                         "RCP latency; 0 inherits SFU latency", "0");
   option_parser_register(opp, "-ptx_opcode_latency_predicate", OPT_UINT32,
                          &opcode_latency_predicate,
                          "SETP/SELP latency; 0 preserves legacy one-cycle ALU",
