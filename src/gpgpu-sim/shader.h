@@ -33,6 +33,7 @@
 #ifndef SHADER_H
 #define SHADER_H
 
+#include "flash/shared_fence_ordering.h"
 #include <assert.h>
 #include <math.h>
 #include <stdint.h>
@@ -3288,7 +3289,8 @@ class shader_core_ctx : public core_t {
   void warp_inst_operands_read(const warp_inst_t &inst);
   void complete_inst_without_writeback(warp_inst_t *inst);
   void begin_alu_scoreboard_forwarding(const warp_inst_t &inst);
-  void complete_shared_store(unsigned warp_id);
+  void complete_shared_store(unsigned warp_id, const active_mask_t &mask);
+  bool shared_fence_issue_ready(unsigned warp_id, const warp_inst_t *inst);
   bool named_barrier_issue_ready(unsigned warp_id) const;
   bool named_arrive_warp_ready(unsigned warp_id) const;
   bool mio_queue_can_issue(const warp_inst_t &inst, unsigned scheduler_id,
@@ -3875,10 +3877,14 @@ class shader_core_ctx : public core_t {
   // claim a physical queue topology or measured queue depth.
   flash_gpgpu_sim::issue_service_queue_timing_t m_mio_issue_timing;
   struct shared_barrier_state {
+    flash_gpgpu_sim::shared_fence_ordering fence_order;
     unsigned pending_stores = 0;
     unsigned pending_arrivals = 0;
     unsigned long long stores_visible = 0;
     unsigned long long arrive_ready = 0;
+    bool stores_ready(unsigned long long cycle) const {
+      return pending_stores == 0 && stores_visible <= cycle;
+    }
   };
   std::vector<shared_barrier_state> m_shared_barrier_state;
   struct named_arrival_event {

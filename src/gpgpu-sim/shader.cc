@@ -2607,6 +2607,8 @@ void shader_core_ctx::native_register_file_cycle() {
     register_file.cycle();
 }
 
+namespace { bool shared_fence_consumer(const warp_inst_t &inst); }
+
 void shader_core_ctx::issue_warp(register_set &pipe_reg_set,
                                  const warp_inst_t *next_inst,
                                  const active_mask_t &active_mask,
@@ -2738,10 +2740,16 @@ void shader_core_ctx::issue_warp(register_set &pipe_reg_set,
         m_config->gpgpu_shmem_load_issue_interval);
   }
 
+  if (shared_fence_consumer(**pipe_reg))
+    m_shared_barrier_state[warp_id].fence_order.retire(
+        (*pipe_reg)->get_active_mask().to_ulong());
+
   if ((*pipe_reg)->is_store() &&
       (*pipe_reg)->space.get_type() == shared_space &&
       (*pipe_reg)->get_active_mask().any()) {
     ++m_shared_barrier_state[warp_id].pending_stores;
+    m_shared_barrier_state[warp_id].fence_order.issue_store(
+        (*pipe_reg)->get_active_mask().to_ulong());
     // Barrier visibility covers every dynamic shared store. The measured STS
     // recurrence applies only to ordinary STORE_OP instructions.
     if (shared_store_recurrence_applies(m_config, next_inst)) {
@@ -2880,7 +2888,11 @@ void shader_core_ctx::issue_warp(register_set &pipe_reg_set,
                                    next_inst->m_depbar_group_no);
       }
     }
-  } else if (next_inst->op == MEMORY_BARRIER_OP) {
+  } else if (next_inst->op == MEMORY_BARRIER_OP &&
+             (*pipe_reg)->get_active_mask().any()) {
+    m_shared_barrier_state[warp_id].fence_order.fence(
+        (*pipe_reg)->get_active_mask().to_ulong(),
+        next_inst->is_async_proxy_fence());
     m_warp[warp_id]->set_membar();
   } else if (next_inst->m_is_ldgdepbar) {  // Add for LDGDEPBAR
     ensure_ldgdepbar_group(m_warp[warp_id], ldgdepbar_id);
@@ -3014,6 +3026,11 @@ bool scheduler_unit::wgmma_warpgroup_ready(const unsigned *warp_ids,
     if (!is_wgmma_warpgroup_instruction(participant_inst) ||
         participant_inst->pc != ref_pc) {
       if (reason) *reason = "WGMMA_RENDEZVOUS";
+      return false;
+    }
+
+    if (!m_shader->shared_fence_issue_ready(warp_id, participant_inst)) {
+      if (reason) *reason = "WGMMA_PARTICIPANT_MEMBAR";
       return false;
     }
 
@@ -3309,6 +3326,7 @@ void scheduler_unit::cycle() {
               native_register_file_ready &&
               wgmma_result_dispatch_ready && shared_load_issue_ready &&
               shared_store_issue_ready && mio_issue_ready &&
+              m_shader->shared_fence_issue_ready(warp_id, pI) &&
               (pI->op != BARRIER_OP || m_shader->named_barrier_issue_ready(warp_id))) {
             SCHED_GPPRINTF(
                 "Warp (warp_id %u, dynamic_warp_id %u) passes scoreboard\n",
@@ -3879,6 +3897,8 @@ void scheduler_unit::cycle() {
                      m_shader->m_gpu->gpu_tot_sim_cycle +
                      m_shader->m_gpu->gpu_sim_cycle)) {
         reason = STALL_MIO_THROTTLE;
+      } else if (!m_shader->shared_fence_issue_ready(wid, pI)) {
+        reason = STALL_MEMBAR;
       } else if (pI->op == BARRIER_OP &&
                  !m_shader->named_barrier_issue_ready(wid)) {
         reason = STALL_BARRIER;
@@ -5973,7 +5993,7 @@ void ldst_unit::cycle() {
       // stores exit pipeline here
       if (pipe_reg.is_store() && pipe_reg.space.get_type() == shared_space &&
           pipe_reg.get_active_mask().any())
-        m_core->complete_shared_store(warp_id);
+        m_core->complete_shared_store(warp_id, pipe_reg.get_active_mask());
       if (pipe_reg.op == TENSOR_CORE_STORE_OP &&
           pipe_reg.space.get_type() == shared_space &&
           pipe_reg.active_count() != 0) {
@@ -7613,22 +7633,41 @@ void barrier_set_t::dump() const {
   fflush(stdout);
 }
 
-void shader_core_ctx::complete_shared_store(unsigned warp_id) {
+namespace {
+bool shared_fence_consumer(const warp_inst_t &inst) {
+  return inst.is_load() || inst.is_store() || inst.isatomic() ||
+         inst.op == ASYNC_COPY_OP || inst.op == TENSOR_MEMORY_ACCELERATOR_OP ||
+         inst.op == TENSOR_CORE_OP || inst.op == TENSOR_MAP_OP ||
+         inst.op == BARRIER_OP || inst.op == MBARRIER_OP;
+}
+} // namespace
+
+bool shader_core_ctx::shared_fence_issue_ready(unsigned warp_id,
+                                               const warp_inst_t *inst) {
+  if (!shared_fence_consumer(*inst)) return true;
+  const auto mask = get_active_mask(warp_id, inst).to_ulong();
+  const auto cycle = m_gpu->gpu_tot_sim_cycle + m_gpu->gpu_sim_cycle;
+  return m_shared_barrier_state[warp_id].fence_order.ready(
+      mask, cycle, async_proxy_fence_ready(warp_id, cycle));
+}
+
+void shader_core_ctx::complete_shared_store(unsigned warp_id,
+                                             const active_mask_t &mask) {
   auto &state = m_shared_barrier_state[warp_id];
   assert(state.pending_stores > 0);
   --state.pending_stores;
   state.stores_visible = std::max(
       state.stores_visible, m_gpu->gpu_tot_sim_cycle + m_gpu->gpu_sim_cycle +
                                 m_config->gpgpu_smem_store_visibility_latency);
+  state.fence_order.complete_store(mask.to_ulong(), state.stores_visible);
 }
 
 bool shader_core_ctx::named_barrier_issue_ready(unsigned warp_id) const {
   const auto &state = m_shared_barrier_state[warp_id];
   // Preserve barrier order while ordinary instructions may resume before
   // a previous nonblocking arrive becomes visible.
-  return state.pending_stores == 0 && state.pending_arrivals == 0 &&
-         state.stores_visible <=
-             m_gpu->gpu_tot_sim_cycle + m_gpu->gpu_sim_cycle;
+  return state.pending_arrivals == 0 &&
+         state.stores_ready(m_gpu->gpu_tot_sim_cycle + m_gpu->gpu_sim_cycle);
 }
 
 bool shader_core_ctx::named_arrive_warp_ready(unsigned warp_id) const {
