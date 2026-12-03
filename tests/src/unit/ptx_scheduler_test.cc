@@ -504,6 +504,7 @@ class PtxModuleLoadingTest : public ::testing::Test {
   void SetUp() override {
     ctx = GPGPU_Context();
     GPGPUSim_Context(ctx);
+    error_detected = ctx->ptx_parser->g_error_detected;
     guided = ctx->ptx_reorder_sass_guided;
     ctx->ptx_reorder_sass_guided = false;
     const char *value = getenv("GPGPUSIM_SASS_PTXLINE_GUIDE");
@@ -517,6 +518,7 @@ class PtxModuleLoadingTest : public ::testing::Test {
     std::filesystem::current_path(work);
   }
   void TearDown() override {
+    ctx->ptx_parser->g_error_detected = error_detected;
     ctx->ptx_reorder_sass_guided = guided;
     if (had_override)
       setenv("GPGPUSIM_SASS_PTXLINE_GUIDE", override_value.c_str(), 1);
@@ -524,6 +526,7 @@ class PtxModuleLoadingTest : public ::testing::Test {
     std::filesystem::remove_all(work);
   }
   gpgpu_context *ctx = nullptr;
+  int error_detected = 0;
   bool guided = false, had_override = false;
   std::string override_value;
   std::filesystem::path cwd, work;
@@ -550,6 +553,50 @@ TEST_F(PtxModuleLoadingTest, FileSyntaxErrorCannotReturnPartialEntry) {
       ".entry partial_entry() .maxntid 32, { ret; }\n";
   EXPECT_DEATH(ctx->gpgpu_ptx_sim_load_ptx_from_filename("invalid.ptx"),
                "refusing partial module");
+}
+
+TEST_F(PtxModuleLoadingTest, FileLexerErrorCannotReturnModule) {
+  // '?' is rejected by the scanner, but discarding it leaves valid grammar.
+  std::ofstream("lexer-invalid.ptx") <<
+      ".version 8.0\n.target sm_90\n.address_size 64\n?\n"
+      ".entry file_lexer_error() { ret; }\n";
+  EXPECT_DEATH(ctx->gpgpu_ptx_sim_load_ptx_from_filename("lexer-invalid.ptx"),
+               "refusing partial module");
+}
+
+TEST_F(PtxModuleLoadingTest, EmbeddedLexerErrorCannotReturnModule) {
+  EXPECT_DEATH(ctx->gpgpu_ptx_sim_load_ptx_from_string(
+                   ".version 8.0\n.target sm_90\n.address_size 64\n?\n"
+                   ".entry embedded_lexer_error() { ret; }\n", 98100),
+               "parser error detected");
+}
+
+TEST_F(PtxModuleLoadingTest, AlternatingLoadsResetErrorState) {
+  for (bool stale_error : {false, true}) {
+    for (unsigned i = 0; i < 4; ++i) {
+      SCOPED_TRACE(::testing::Message() << "stale=" << stale_error << " load=" << i);
+      const unsigned id = 98200 + 10 * stale_error + i;
+      const std::string name = "repeated_lexer_state_" + std::to_string(id);
+      const std::string text =
+          ".version 8.0\n.target sm_90\n.address_size 64\n.entry " + name +
+          "() .maxntid 32 { ret; }\n";
+      // Public loaders abort on invalid input. Seed the recognizer's error
+      // latch to exercise the next-load reset without relying on recovery.
+      ctx->ptx_parser->g_error_detected = stale_error ? 1 : 0;
+      symbol_table *symbols = nullptr;
+      if (i % 2 == 0) {
+        std::ofstream("repeat.ptx") << text;
+        symbols = ctx->gpgpu_ptx_sim_load_ptx_from_filename("repeat.ptx");
+      } else {
+        symbols = ctx->gpgpu_ptx_sim_load_ptx_from_string(text.c_str(), id);
+      }
+      ASSERT_NE(symbols, nullptr);
+      auto *function = symbols->lookup_function(name.c_str());
+      ASSERT_NE(function, nullptr);
+      EXPECT_EQ(function->get_maxnt_id(), 32u);
+      EXPECT_EQ(ctx->ptx_parser->g_error_detected, 0);
+    }
+  }
 }
 
 TEST_F(PtxModuleLoadingTest, MissingFileIsNotAnEmptyModule) {
