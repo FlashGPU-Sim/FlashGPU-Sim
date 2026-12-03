@@ -77,3 +77,22 @@ and returns 130; a second `Ctrl+C` escalates to `SIGKILL`.
 ## SASS FA-3 validation
 
 See `../src/fa3/README.md` and `../run_sass_suite.py` for the native SASS validation workflow.
+
+## Opcode build dependency regressions
+
+Run the real GNU make dry-run and makedepend checks without compiling CUDA or
+changing source timestamps in the checkout:
+
+```bash
+python3 tests/scripts/test_opcode_build_dependencies.py --require-tools -v
+```
+
+On Ubuntu, install `make` and `xutils-dev` first. The PR workflow runs this command
+in its planning job. `--require-tools` rejects missing tools or non-GNU make so CI
+cannot pass by skipping dependency discovery. Without that flag, local runs keep
+the explicit missing-makedepend skip.
+
+The parser/scanner fixture checks unchanged inputs and each changed opcode header,
+including the exact compile output target. Handler checks associate transitive
+opcode dependencies with each handler object; they do not independently prove
+which direct include path supplied those dependencies.
