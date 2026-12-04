@@ -4481,6 +4481,13 @@ void mad24_impl(const ptx_instruction *pI, ptx_thread_info *thread) {
 }
 
 void mad_impl(const ptx_instruction *pI, ptx_thread_info *thread) {
+  // PTX defines mad.f32 as fma.f32 for SM20+ targets. Keep the legacy,
+  // integer and other-type paths separate.
+  if (pI->get_scalar_type().size() == 1 && pI->get_type() == F32_TYPE &&
+      thread->get_ptx_version().target() >= 20) {
+    fma_impl(pI, thread);
+    return;
+  }
   mad_def(pI, thread, false);
 }
 
