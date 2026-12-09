@@ -240,6 +240,8 @@ TEST(SassTimingProjectionTest, IncludesU64ConversionSourcePairs) {
     int destination;
     bool vector_source;
   };
+  // Canonical dependency indices are R+1 and UR+257.  Both words of a U64
+  // source pair must appear; the destination and reuse slot stay singular.
   const conversion_case cases[] = {
       {"I2F.U64.RP", "R2,R4.reuse", {5, 6}, 3, true},
       {"I2F.U64.RP", "R2,UR4", {261, 262}, 3, false},
