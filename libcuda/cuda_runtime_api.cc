@@ -1206,11 +1206,7 @@ cudaError_t cudaLaunchInternal(const char *hostFun,
   unsigned total_limit = 0;
   if (opted_in) {
     dynamic_limit = device_gpu->get_kernel_max_dynamic_smem(launch_kernel_name);
-    const unsigned optin_limit = device_gpu->shared_mem_per_block_optin();
-    total_limit =
-        static_smem <= std::numeric_limits<unsigned>::max() - optin_limit
-            ? optin_limit + static_smem
-            : std::numeric_limits<unsigned>::max();
+    total_limit = device_gpu->shared_mem_per_block_optin();
   } else {
     total_limit = device_gpu->shared_mem_per_block();
     dynamic_limit =
@@ -4819,7 +4815,10 @@ static bool max_dynamic_shared_memory_fits(
   *static_smem_out = static_smem;
   *max_per_block_optin =
       context->get_device()->get_gpgpu()->shared_mem_per_block_optin();
-  return requested_dynamic <= *max_per_block_optin;
+  // The device limit includes static storage. Subtract only after checking
+  // the static allocation to avoid overflow or unsigned underflow.
+  return static_smem <= *max_per_block_optin &&
+         requested_dynamic <= *max_per_block_optin - static_smem;
 }
 
 #if CUDART_VERSION >= 9000
