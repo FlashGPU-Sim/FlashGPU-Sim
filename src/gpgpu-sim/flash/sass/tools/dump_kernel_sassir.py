@@ -12,7 +12,7 @@ import subprocess
 import sys
 import tempfile
 
-from nvdisasm_to_sassir import elf64_sections, export
+from nvdisasm_to_sassir import elf64_sections, export, nvdisasm_sm, run_nvdisasm
 
 
 ELF_FILE = re.compile(r"^ELF file\s+\d+:\s+(.+)$")
@@ -63,6 +63,9 @@ def extract_kernel_cubin(
     nvdisasm: Path,
     directory: Path,
 ) -> Path:
+    if arch not in ("sm90", "sm120"):
+        raise RuntimeError(f"unsupported SASS architecture: {arch}")
+    requested_sm = {"sm90": (9, 0), "sm120": (12, 0)}[arch]
     cubins = listed_cubins(cuobjdump, binary)
     # __cudaRegisterFatBinary handles identify runtime fatbin registrations;
     # they are not cuobjdump's ELF ordinals. In particular, CUDA 13 may emit
@@ -85,14 +88,21 @@ def extract_kernel_cubin(
         cubin = directory / name
         if not cubin.is_file():
             raise RuntimeError(f"cuobjdump did not create {cubin}")
-        sections = elf64_sections(cubin.read_bytes())
-        if any(section.name == f".text.{kernel}" for section in sections):
+        raw_data = cubin.read_bytes()
+        sections = elf64_sections(raw_data)
+        if not any(section.name == f".text.{kernel}" for section in sections):
+            continue
+        # Use the official decoder's SM version, as export() does. CUDA ELF
+        # flag layouts vary by ABI version, and extraction filenames are not
+        # an architecture contract. Filter before export/duplicate comparison;
+        # same-family variants retain the strict duplicate-definition check.
+        if nvdisasm_sm(run_nvdisasm(nvdisasm, cubin)) == requested_sm:
             matches.append(cubin)
 
     if not matches:
         raise RuntimeError(
-            f"registered kernel {kernel!r} is absent from all "
-            f"{len(cubins)} cubins in {binary}"
+            f"registered kernel {kernel!r} has no matching {arch} image "
+            f"among {len(cubins)} cubins in {binary}"
         )
     if len(matches) == 1:
         return matches[0]
