@@ -38,6 +38,21 @@ __global__ void optin_shared_memory_kernel(int dynamic_bytes,
   touch_dynamic_shared_memory(dynamic_shared, dynamic_bytes, output);
 }
 
+// Distinct specializations isolate the default and opt-in attribute state.
+template <bool OptIn>
+__global__ void static_and_dynamic_shared_memory_kernel(int dynamic_bytes,
+                                                        uint32_t *output) {
+  __shared__ volatile uint8_t static_shared[4096];
+  extern __shared__ uint8_t dynamic_shared[];
+  if (threadIdx.x == 0) {
+    static_shared[0] = 0x12;
+    static_shared[4095] = 0x34;
+    touch_dynamic_shared_memory(dynamic_shared, dynamic_bytes, output);
+    output[0] ^= (static_cast<uint32_t>(static_shared[0]) << 8) |
+                 static_shared[4095];
+  }
+}
+
 class SharedMemoryOptinTest : public ::testing::Test {
  protected:
   void SetUp() override {
@@ -148,6 +163,89 @@ TEST_F(SharedMemoryOptinTest, RejectsAttributeAboveOptInLimit) {
             cudaErrorInvalidValue);
   EXPECT_EQ(cudaGetLastError(), cudaErrorInvalidValue);
   EXPECT_EQ(cudaPeekAtLastError(), cudaSuccess);
+}
+
+TEST_F(SharedMemoryOptinTest, StaticSharedCountsTowardsAttributeLimit) {
+  cudaFuncAttributes attributes{};
+  ASSERT_EQ(cudaFuncGetAttributes(
+                &attributes, static_and_dynamic_shared_memory_kernel<true>),
+            cudaSuccess);
+  ASSERT_GE(attributes.sharedSizeBytes, 4096u);
+  ASSERT_LT(attributes.sharedSizeBytes, static_cast<size_t>(optin_limit_));
+  const int max_dynamic = optin_limit_ - attributes.sharedSizeBytes;
+  for (int requested : {0, max_dynamic - 32, max_dynamic}) {
+    EXPECT_EQ(cudaFuncSetAttribute(
+                  static_and_dynamic_shared_memory_kernel<true>,
+                  cudaFuncAttributeMaxDynamicSharedMemorySize, requested),
+              cudaSuccess) << "dynamic bytes: " << requested;
+  }
+  for (int requested : {max_dynamic + 1, optin_limit_,
+                        std::numeric_limits<int>::max()}) {
+    EXPECT_EQ(cudaFuncSetAttribute(
+                  static_and_dynamic_shared_memory_kernel<true>,
+                  cudaFuncAttributeMaxDynamicSharedMemorySize, requested),
+              cudaErrorInvalidValue) << "dynamic bytes: " << requested;
+    EXPECT_EQ(cudaGetLastError(), cudaErrorInvalidValue);
+  }
+}
+
+TEST_F(SharedMemoryOptinTest, StaticSharedOptInLaunchBoundaries) {
+  cudaFuncAttributes attributes{};
+  ASSERT_EQ(cudaFuncGetAttributes(
+                &attributes, static_and_dynamic_shared_memory_kernel<true>),
+            cudaSuccess);
+  ASSERT_GE(attributes.sharedSizeBytes, 4096u);
+  ASSERT_LT(attributes.sharedSizeBytes, static_cast<size_t>(optin_limit_));
+  const int max_dynamic = optin_limit_ - attributes.sharedSizeBytes;
+  ASSERT_GT(max_dynamic, 32);
+  ASSERT_EQ(cudaFuncSetAttribute(
+                static_and_dynamic_shared_memory_kernel<true>,
+                cudaFuncAttributeMaxDynamicSharedMemorySize, max_dynamic),
+            cudaSuccess);
+  ASSERT_EQ(cudaMalloc(&device_output_, sizeof(*device_output_)), cudaSuccess);
+  for (int requested : {max_dynamic - 32, max_dynamic}) {
+    static_and_dynamic_shared_memory_kernel<true><<<1, 1, requested>>>(
+        requested, device_output_);
+    ASSERT_EQ(cudaGetLastError(), cudaSuccess);
+    ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+    uint32_t actual = 0;
+    ASSERT_EQ(cudaMemcpy(&actual, device_output_, sizeof(actual),
+                         cudaMemcpyDeviceToHost), cudaSuccess);
+    EXPECT_EQ(actual, kExpectedSentinels ^ 0x1234u);
+  }
+  static_and_dynamic_shared_memory_kernel<true><<<1, 1, max_dynamic + 1>>>(
+      max_dynamic + 1, device_output_);
+  // Native CUDA may report invalid value; the simulator reports invalid
+  // configuration. Both must reject the launch before executing the kernel.
+  const cudaError_t launch_error = cudaGetLastError();
+  EXPECT_TRUE(launch_error == cudaErrorInvalidConfiguration ||
+              launch_error == cudaErrorInvalidValue) << launch_error;
+}
+
+TEST_F(SharedMemoryOptinTest, StaticSharedDefaultLaunchBoundaries) {
+  cudaFuncAttributes attributes{};
+  ASSERT_EQ(cudaFuncGetAttributes(
+                &attributes, static_and_dynamic_shared_memory_kernel<false>),
+            cudaSuccess);
+  ASSERT_GE(attributes.sharedSizeBytes, 4096u);
+  ASSERT_LT(attributes.sharedSizeBytes, static_cast<size_t>(default_limit_));
+  const int max_dynamic = default_limit_ - attributes.sharedSizeBytes;
+  ASSERT_EQ(cudaMalloc(&device_output_, sizeof(*device_output_)), cudaSuccess);
+  static_and_dynamic_shared_memory_kernel<false><<<1, 1, max_dynamic>>>(
+      max_dynamic, device_output_);
+  ASSERT_EQ(cudaGetLastError(), cudaSuccess);
+  ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+  uint32_t actual = 0;
+  ASSERT_EQ(cudaMemcpy(&actual, device_output_, sizeof(actual),
+                       cudaMemcpyDeviceToHost), cudaSuccess);
+  EXPECT_EQ(actual, kExpectedSentinels ^ 0x1234u);
+  static_and_dynamic_shared_memory_kernel<false><<<1, 1, max_dynamic + 1>>>(
+      max_dynamic + 1, device_output_);
+  // Native CUDA may report invalid value; the simulator reports invalid
+  // configuration. Both must reject the launch before executing the kernel.
+  const cudaError_t launch_error = cudaGetLastError();
+  EXPECT_TRUE(launch_error == cudaErrorInvalidConfiguration ||
+              launch_error == cudaErrorInvalidValue) << launch_error;
 }
 
 }  // namespace
