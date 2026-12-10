@@ -74,6 +74,8 @@ void CheckPtxLaunchStreams() {
   state->g_stream_manager = &manager;
   function_info entry(1, &ctx);
   entry.set_name("stream_metadata_test");
+  // Match symbol_table::add_function_decl for this synthetic PTX entry.
+  entry.set_maxnt_id(0);
   entry.set_pdom();
   char host_function;
   state->the_context->register_hostFun_function(&host_function, &entry);
