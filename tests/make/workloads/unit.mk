@@ -461,6 +461,8 @@ $(OBJ_DIR)/sm120/core/kernel_stream_id_test.cc.o: \
 $(OBJ_DIR)/sm120/core/kernel_stream_id_test.cc.o: \
   $(wildcard ../libcuda/*.h) $(wildcard ../src/gpgpu-sim/*.h) \
   ../src/abstract_hardware_model.h ../src/kernel_info.h ../src/stream_manager.h \
+  ../src/gpgpu-sim/flash/frontend/launch_types.h \
+  ../src/gpgpu-sim/flash/instruction_timing_config.h \
   ../src/cuda-sim/ptx_ir.h $(UNIT_MK)
 
 # SASS tests embed kernel/warp_state by value. Recompile their callers whenever
