@@ -456,6 +456,15 @@ $(OBJ_DIR)/sm120/core/sass_frontend_lifecycle_test.cc.o: \
   $(wildcard ../libcuda/*.h) $(wildcard ../src/gpgpu-sim/*.h) \
   ../src/abstract_hardware_model.h $(UNIT_MK)
 
+$(OBJ_DIR)/sm120/core/kernel_stream_id_test.cc.o: \
+  INCLUDES += -I.. -I../libcuda -I$(UNIT_SIM_BUILD_DIR)/cuda-sim
+$(OBJ_DIR)/sm120/core/kernel_stream_id_test.cc.o: \
+  $(wildcard ../libcuda/*.h) $(wildcard ../src/gpgpu-sim/*.h) \
+  ../src/abstract_hardware_model.h ../src/kernel_info.h ../src/stream_manager.h \
+  ../src/gpgpu-sim/flash/frontend/launch_types.h \
+  ../src/gpgpu-sim/flash/instruction_timing_config.h \
+  ../src/cuda-sim/ptx_ir.h $(UNIT_MK)
+
 # SASS tests embed kernel/warp_state by value. Recompile their callers whenever
 # the frontend ABI changes, not only when a test-local header changes.
 SASS_HOST_HEADERS := $(wildcard $(SRC_DIR)/gpgpu-sim/flash/sass/*.h) \
