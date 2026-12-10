@@ -1,16 +1,18 @@
 #include <gtest/gtest.h>
 
 // Exercise the production parser and scheduler with an explicit synthetic guide.
+#include <cstdlib>
 #include <filesystem>
 #include <fstream>
+#include <iterator>
+#include <string>
 #include <vector>
-#include <cstdlib>
-#include <unistd.h>
+
 #include <sys/wait.h>
+#include <unistd.h>
+
 #include "libcuda/gpgpu_context.h"
 #include "ptx.tab.h"
-
-
 #include "gpgpu-sim/flash/ptx_sched/ptx_scheduler.h"
 #include "gpgpu-sim/scoreboard.h"
 
@@ -534,18 +536,36 @@ class PtxModuleLoadingTest : public ::testing::Test {
 };
 
 TEST_F(PtxModuleLoadingTest, MaxntidOneTwoAndThreeDimensions) {
-  std::ofstream("bounds.ptx") <<
-      ".version 8.0\n.target sm_90\n.address_size 64\n"
-      ".entry bounds1() .maxntid 512 .minnctapersm 1 { ret; }\n"
-      ".entry bounds2() .maxntid 32, 4 { ret; }\n"
-      ".entry bounds3() .maxntid 16, 4, 2 { ret; }\n";
-  auto *symbols = ctx->gpgpu_ptx_sim_load_ptx_from_filename("bounds.ptx");
-  ASSERT_NE(symbols, nullptr);
-  for (auto name : {"bounds1", "bounds2", "bounds3"})
-    ASSERT_NE(symbols->lookup_function(name), nullptr);
-  EXPECT_EQ(symbols->lookup_function("bounds1")->get_maxnt_id(), 512u);
-  EXPECT_EQ(symbols->lookup_function("bounds2")->get_maxnt_id(), 128u);
-  EXPECT_EQ(symbols->lookup_function("bounds3")->get_maxnt_id(), 128u);
+  const struct {
+    const char *suffix;
+    const char *directives;
+    unsigned threads;
+  } cases[] = {{"1d", ".maxntid 512 .minnctapersm 1", 512},
+               {"2d", ".maxntid 32, 4", 128},
+               {"3d", ".maxntid 16, 4, 2", 128}};
+  for (bool embedded : {false, true}) {
+    SCOPED_TRACE(embedded ? "embedded" : "file");
+    const std::string prefix = embedded ? "embedded_bounds_" : "file_bounds_";
+    std::string input = ".version 8.0\n.target sm_90\n.address_size 64\n";
+    for (const auto &test : cases) {
+      input += ".entry " + prefix + test.suffix + "() " + test.directives +
+               " { ret; }\n";
+    }
+    symbol_table *symbols = nullptr;
+    if (embedded) {
+      symbols = ctx->gpgpu_ptx_sim_load_ptx_from_string(input.c_str(), 98766);
+    } else {
+      std::ofstream("bounds.ptx") << input;
+      symbols = ctx->gpgpu_ptx_sim_load_ptx_from_filename("bounds.ptx");
+    }
+    ASSERT_NE(symbols, nullptr);
+    for (const auto &test : cases) {
+      SCOPED_TRACE(test.suffix);
+      auto *entry = symbols->lookup_function((prefix + test.suffix).c_str());
+      ASSERT_NE(entry, nullptr);
+      EXPECT_EQ(entry->get_maxnt_id(), test.threads);
+    }
+  }
 }
 
 TEST_F(PtxModuleLoadingTest, FileSyntaxErrorCannotReturnPartialEntry) {
@@ -615,20 +635,6 @@ TEST_F(PtxModuleLoadingTest, EmbeddedInputDoesNotParseStaleSyntheticFile) {
   EXPECT_EQ(symbols->lookup_function("embedded_only")->get_maxnt_id(), 32u);
 }
 
-TEST_F(PtxModuleLoadingTest, EmbeddedMaxntidOneTwoAndThreeDimensions) {
-  auto *symbols = ctx->gpgpu_ptx_sim_load_ptx_from_string(
-      ".version 8.0\n.target sm_90\n.address_size 64\n"
-      ".entry embedded_bounds1() .maxntid 512 .minnctapersm 1 { ret; }\n"
-      ".entry embedded_bounds2() .maxntid 32, 4 { ret; }\n"
-      ".entry embedded_bounds3() .maxntid 16, 4, 2 { ret; }\n", 98766);
-  ASSERT_NE(symbols, nullptr);
-  for (auto name : {"embedded_bounds1", "embedded_bounds2", "embedded_bounds3"})
-    ASSERT_NE(symbols->lookup_function(name), nullptr);
-  EXPECT_EQ(symbols->lookup_function("embedded_bounds1")->get_maxnt_id(), 512u);
-  EXPECT_EQ(symbols->lookup_function("embedded_bounds2")->get_maxnt_id(), 128u);
-  EXPECT_EQ(symbols->lookup_function("embedded_bounds3")->get_maxnt_id(), 128u);
-}
-
 TEST_F(PtxModuleLoadingTest, AlternatingLoadsKeepValidStaleSymbolsOut) {
   const std::string header = ".version 8.0\n.target sm_90\n.address_size 64\n";
   // A syntactically valid file must not silently replace the embedded input.
@@ -636,17 +642,23 @@ TEST_F(PtxModuleLoadingTest, AlternatingLoadsKeepValidStaleSymbolsOut) {
   const std::string stale = header +
       ".global .u32 stale_global;\n.entry stale_entry() { ret; }\n";
   std::ofstream("_98767.ptx") << stale;
-  std::vector<symbol_table *> modules;
-  std::vector<std::string> entries, globals;
+  struct loaded_module {
+    symbol_table *symbols;
+    std::string entry;
+    std::string global;
+    unsigned threads;
+  };
+  std::vector<loaded_module> modules;
   for (unsigned i = 0; i < 6; ++i) {
     SCOPED_TRACE(i);
     const std::string suffix = std::to_string(i);
-    entries.push_back("alternating_entry_" + suffix);
-    globals.push_back("alternating_global_" + suffix);
-    const std::string input = header + ".global .u32 " + globals.back() +
-        ";\n.entry " + entries.back() + "() .maxntid " +
-        std::to_string(32 * (i + 1)) + " { ret; }\n";
-    symbol_table *symbols;
+    const std::string entry = "alternating_entry_" + suffix;
+    const std::string global = "alternating_global_" + suffix;
+    const unsigned threads = 32 * (i + 1);
+    const std::string input = header + ".global .u32 " + global +
+        ";\n.entry " + entry + "() .maxntid " +
+        std::to_string(threads) + " { ret; }\n";
+    symbol_table *symbols = nullptr;
     if (i % 2 == 0) {
       std::ofstream("alternating.ptx") << input;
       symbols = ctx->gpgpu_ptx_sim_load_ptx_from_filename("alternating.ptx");
@@ -654,9 +666,9 @@ TEST_F(PtxModuleLoadingTest, AlternatingLoadsKeepValidStaleSymbolsOut) {
       symbols = ctx->gpgpu_ptx_sim_load_ptx_from_string(input.c_str(), 98767);
     }
     ASSERT_NE(symbols, nullptr);
-    modules.push_back(symbols);
-    ASSERT_NE(symbols->lookup_function(entries.back().c_str()), nullptr);
-    ASSERT_NE(symbols->lookup(globals.back().c_str()), nullptr);
+    modules.push_back({symbols, entry, global, threads});
+    ASSERT_NE(symbols->lookup_function(entry.c_str()), nullptr);
+    ASSERT_NE(symbols->lookup(global.c_str()), nullptr);
     EXPECT_EQ(symbols->lookup("stale_entry"), nullptr);
     EXPECT_EQ(symbols->lookup("stale_global"), nullptr);
   }
@@ -665,14 +677,14 @@ TEST_F(PtxModuleLoadingTest, AlternatingLoadsKeepValidStaleSymbolsOut) {
   EXPECT_EQ(retained, stale);
   // Plain loads share a symbol table. Verify that later scanner lifetimes do
   // not overwrite the earlier definitions, without requiring module isolation.
-  for (unsigned i = 0; i < modules.size(); ++i) {
-    SCOPED_TRACE(i);
-    auto *entry = modules[i]->lookup_function(entries[i].c_str());
+  for (const auto &module : modules) {
+    SCOPED_TRACE(module.entry);
+    auto *entry = module.symbols->lookup_function(module.entry.c_str());
     ASSERT_NE(entry, nullptr);
-    EXPECT_EQ(entry->get_maxnt_id(), 32u * (i + 1));
-    EXPECT_NE(modules[i]->lookup(globals[i].c_str()), nullptr);
-    EXPECT_EQ(modules[i]->lookup("stale_entry"), nullptr);
-    EXPECT_EQ(modules[i]->lookup("stale_global"), nullptr);
+    EXPECT_EQ(entry->get_maxnt_id(), module.threads);
+    EXPECT_NE(module.symbols->lookup(module.global.c_str()), nullptr);
+    EXPECT_EQ(module.symbols->lookup("stale_entry"), nullptr);
+    EXPECT_EQ(module.symbols->lookup("stale_global"), nullptr);
   }
 }
 }  // namespace
