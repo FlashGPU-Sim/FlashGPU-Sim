@@ -3756,23 +3756,39 @@ void mad_def(const ptx_instruction *pI, ptx_thread_info *thread,
 
 void fma_impl(const ptx_instruction *pI, ptx_thread_info *thread) {
   const auto types = pI->get_scalar_type();
-  if (types.size() == 1 && pI->get_type() == F32_TYPE) {
+  const unsigned type = pI->get_type();
+  if (types.size() == 1 && (type == F32_TYPE || type == F32X2_TYPE)) {
     bool ftz = false;
     for (int option : pI->get_options()) ftz |= option == FTZ_OPTION;
     const auto flush = [ftz](float value) {
       return ftz && std::fpclassify(value) == FP_SUBNORMAL
                  ? std::copysign(0.0f, value) : value;
     };
-    const auto a = thread->get_operand_value(pI->src1(), pI->dst(), F32_TYPE, thread, 1);
-    const auto b = thread->get_operand_value(pI->src2(), pI->dst(), F32_TYPE, thread, 1);
-    const auto c = thread->get_operand_value(pI->src3(), pI->dst(), F32_TYPE, thread, 1);
+    const auto a = thread->get_operand_value(pI->src1(), pI->dst(), type, thread, 1);
+    const auto b = thread->get_operand_value(pI->src2(), pI->dst(), type, thread, 1);
+    const auto c = thread->get_operand_value(pI->src3(), pI->dst(), type, thread, 1);
     const unsigned mode = pI->rounding_mode();
     const int rounding = mode == RZ_OPTION ? FE_TOWARDZERO :
         mode == RM_OPTION ? FE_DOWNWARD : mode == RP_OPTION ? FE_UPWARD : FE_TONEAREST;
+    const auto evaluate = [&](float x, float y, float z) {
+      return flush(flash_gpgpu_sim::rounded_f32_fma(
+          flush(x), flush(y), flush(z), rounding, pI->saturation_mode()));
+    };
     ptx_reg_t result;
-    result.f32 = flush(flash_gpgpu_sim::rounded_f32_fma(
-        flush(a.f32), flush(b.f32), flush(c.f32), rounding, pI->saturation_mode()));
-    thread->set_operand_value(pI->dst(), result, F32_TYPE, thread, pI);
+    if (type == F32_TYPE) {
+      result.f32 = evaluate(a.f32, b.f32, c.f32);
+    } else {
+      result.u64 = 0;
+      for (unsigned shift : {0u, 32u}) {
+        ptx_reg_t x, y, z, lane;
+        x.u32 = static_cast<uint32_t>(a.u64 >> shift);
+        y.u32 = static_cast<uint32_t>(b.u64 >> shift);
+        z.u32 = static_cast<uint32_t>(c.u64 >> shift);
+        lane.f32 = evaluate(x.f32, y.f32, z.f32);
+        result.u64 |= static_cast<uint64_t>(lane.u32) << shift;
+      }
+    }
+    thread->set_operand_value(pI->dst(), result, type, thread, pI);
     return;
   }
 

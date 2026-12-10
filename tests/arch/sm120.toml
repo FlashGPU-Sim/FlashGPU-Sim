@@ -8,6 +8,8 @@ sources = [
   "core/sass_frontend_lifecycle_test.cc",
   "core/predicated_atomic_test.cc",
   "core/kernel_stream_id_test.cc",
+  "core/packed_fma_rounding_test.cc",
+
   "core/ptx_mad_test.cc",
   # Host-side simulator component tests.
   "unit/bulk_group_test.cc",
