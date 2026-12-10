@@ -1,3 +1,4 @@
+#include <gtest/gtest-spi.h>
 #include <gtest/gtest.h>
 
 // Exercise the production parser and scheduler with an explicit synthetic guide.
@@ -424,27 +425,106 @@ TEST_F(PtxSchedulerGuidedTest, GeneratesDistinctGuidesForFileAndStringModules) {
 }
 }  // namespace
 
-TEST(PtxFenceTiming, DefaultAndScUseMemoryOrderingPath) {
-  auto *ctx = GPGPU_Context(); GPGPUSim_Context(ctx);
-  const bool reorder=ctx->ptx_reorder_enabled, guide=ctx->ptx_reorder_sass_guided;
-  ctx->ptx_reorder_enabled = ctx->ptx_reorder_sass_guided = false;
-  const char *file = "ordinary_fence_timing.ptx";
-  std::ofstream(file) << ".version 8.0\n.target sm_90\n.address_size 64\n"
-      ".entry ordinary_fences() { fence.cta; fence.gpu; fence.sys; "
-      "fence.sc.cta; fence.sc.gpu; fence.sc.sys; ret; }\n";
-  auto *symbols = ctx->gpgpu_ptx_sim_load_ptx_from_filename(file);
-  std::filesystem::remove(file);
-  auto *func = symbols->lookup_function("ordinary_fences");
-  ASSERT_NE(func, nullptr); func->do_pdom(); func->set_pdom();
-  unsigned pc=func->get_start_PC();
-  for (unsigned i=0;i<6;++i) {
-    const auto *inst=func->get_dyn_inst(pc);
-    ASSERT_NE(inst,nullptr); ASSERT_EQ(inst->get_opcode(),FENCE_OP);
-    EXPECT_EQ(inst->op,MEMORY_BARRIER_OP) << inst->to_string();
-    pc+=inst->inst_size();
+namespace {
+class ScopedPlainPtx {
+ public:
+  explicit ScopedPlainPtx(gpgpu_context *ctx)
+      : ctx_(ctx), enabled_(ctx->ptx_reorder_enabled),
+        guided_(ctx->ptx_reorder_sass_guided) {
+    ctx_->ptx_reorder_enabled = ctx_->ptx_reorder_sass_guided = false;
   }
-  ctx->ptx_reorder_enabled=reorder; ctx->ptx_reorder_sass_guided=guide;
+  ~ScopedPlainPtx() {
+    ctx_->ptx_reorder_enabled = enabled_;
+    ctx_->ptx_reorder_sass_guided = guided_;
+  }
+  ScopedPlainPtx(const ScopedPlainPtx &) = delete;
+  ScopedPlainPtx &operator=(const ScopedPlainPtx &) = delete;
+
+ private:
+  gpgpu_context *ctx_;
+  bool enabled_, guided_;
+};
+
+void FailWhilePlainPtxIsScoped() {
+  auto *ctx = GPGPU_Context();
+  ScopedPlainPtx plain(ctx);
+  EXPECT_FALSE(ctx->ptx_reorder_enabled);
+  EXPECT_FALSE(ctx->ptx_reorder_sass_guided);
+  ASSERT_TRUE(false) << "intentional assertion exit";
 }
+TEST(PtxFenceTiming, AssertionExitRestoresReorderingConfiguration) {
+  auto *ctx = GPGPU_Context();
+  GPGPUSim_Context(ctx);
+  ScopedPlainPtx restore_original(ctx);
+  for (bool enabled : {false, true}) {
+    for (bool guided : {false, true}) {
+      SCOPED_TRACE(::testing::Message() << "enabled=" << enabled
+                                      << " guided=" << guided);
+      ctx->ptx_reorder_enabled = enabled;
+      ctx->ptx_reorder_sass_guided = guided;
+      EXPECT_FATAL_FAILURE(FailWhilePlainPtxIsScoped(),
+                           "intentional assertion exit");
+      EXPECT_EQ(ctx->ptx_reorder_enabled, enabled);
+      EXPECT_EQ(ctx->ptx_reorder_sass_guided, guided);
+    }
+  }
+}
+
+TEST(PtxFenceTiming, DefaultAndScUseMemoryOrderingPath) {
+  auto *ctx = GPGPU_Context();
+  GPGPUSim_Context(ctx);
+  ScopedPlainPtx plain(ctx);
+  auto *symbols = ctx->gpgpu_ptx_sim_load_ptx_from_string(
+      ".version 8.0\n.target sm_90\n.address_size 64\n"
+      ".entry ordinary_fences() { fence.cta; fence.gpu; fence.sys; "
+      "fence.sc.cta; fence.sc.gpu; fence.sc.sys; ret; }\n", 98769);
+  ASSERT_NE(symbols, nullptr);
+  auto *func = symbols->lookup_function("ordinary_fences");
+  ASSERT_NE(func, nullptr);
+  func->do_pdom();
+  func->set_pdom();
+  unsigned pc = func->get_start_PC();
+  for (unsigned i = 0; i < 6; ++i) {
+    const auto *inst = func->get_dyn_inst(pc);
+    ASSERT_NE(inst, nullptr);
+    ASSERT_EQ(inst->get_opcode(), FENCE_OP);
+    EXPECT_EQ(inst->op, MEMORY_BARRIER_OP) << inst->to_string();
+    pc += inst->inst_size();
+  }
+}
+
+TEST(PtxFenceTiming, ProxyAndTensormapKeepDistinctClassification) {
+  auto *ctx = GPGPU_Context();
+  GPGPUSim_Context(ctx);
+  ScopedPlainPtx plain(ctx);
+  auto *symbols = ctx->gpgpu_ptx_sim_load_ptx_from_string(
+      ".version 8.0\n.target sm_90\n.address_size 64\n"
+      ".entry fence_classification_boundaries() {\n"
+      ".reg .b64 descriptor;\n"
+      "fence.proxy.async;\n"
+      "fence.proxy.async.shared::cta;\n"
+      "fence.proxy.tensormap::generic.release.gpu;\n"
+      "fence.proxy.tensormap::generic.acquire.gpu [descriptor], 128;\n"
+      "ret; }\n", 98768);
+  ASSERT_NE(symbols, nullptr);
+  auto *func = symbols->lookup_function("fence_classification_boundaries");
+  ASSERT_NE(func, nullptr);
+  func->do_pdom();
+  func->set_pdom();
+  unsigned pc = func->get_start_PC();
+  for (unsigned i = 0; i < 4; ++i) {
+    const auto *inst = func->get_dyn_inst(pc);
+    ASSERT_NE(inst, nullptr);
+    ASSERT_EQ(inst->get_opcode(), FENCE_OP);
+    if (i < 2) {
+      EXPECT_EQ(inst->op, ALU_OP) << inst->to_string();
+    } else {
+      EXPECT_EQ(inst->op, TENSOR_MAP_OP) << inst->to_string();
+    }
+    pc += inst->inst_size();
+  }
+}
+}  // namespace
 
 TEST_F(PtxSchedulerGuidedTest, NestedAndSiblingRegistersHaveDistinctSymbols) {
   ctx->ptx_reorder_enabled = false;
