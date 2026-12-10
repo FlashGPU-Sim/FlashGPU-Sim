@@ -129,7 +129,8 @@ public:
   kernel_info_t(
       dim3 gridDim, dim3 blockDim, class function_info *entry,
       std::map<std::string, const struct cudaArray *> nameToCudaArray,
-      std::map<std::string, const struct textureInfo *> nameToTextureInfo);
+      std::map<std::string, const struct textureInfo *> nameToTextureInfo,
+      unsigned long long streamID = 0);
   ~kernel_info_t();
 
   void inc_running() { m_num_cores_running++; }
