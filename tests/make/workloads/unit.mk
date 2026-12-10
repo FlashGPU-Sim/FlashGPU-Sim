@@ -461,6 +461,7 @@ $(OBJ_DIR)/sm120/core/ptx_mad_test.cc.o: \
 $(OBJ_DIR)/sm120/core/ptx_mad_test.cc.o: \
   $(wildcard ../libcuda/*.h) $(wildcard ../src/gpgpu-sim/*.h) \
   ../src/kernel_info.h ../src/cuda-sim/ptx_sim.h ../src/cuda-sim/ptx_ir.h \
+  ../src/gpgpu-sim/flash/frontend/launch_types.h \
   ../src/gpgpusim_entrypoint.h ../src/abstract_hardware_model.h $(UNIT_MK)
 
 # SASS tests embed kernel/warp_state by value. Recompile their callers whenever
