@@ -78,6 +78,13 @@ selects SASS timing with the local 1800 MHz SM120 calibration. Use it explicitly
 with `--config SM120_RTX5090_SASS_FRONTEND --sass-timing`; the original
 SM120 configuration remains the PTX baseline.
 
+### SM89_RTX4070_Laptop
+
+[`SM89_RTX4070_Laptop`](SM89_RTX4070_Laptop/gpgpusim.config) models the tested
+36-SM Ada laptop GPU at 2400 MHz, with 32 MiB L2 and a 128-bit GDDR6 interface.
+See its [model notes](SM89_RTX4070_Laptop/README.md) for calibration provenance,
+limits, and the optional Task3 prefill IPOLY overlay.
+
 ### Legacy Configurations
 
 `tested-cfgs/` contains configurations validated by earlier GPGPU-Sim
@@ -206,6 +213,15 @@ inherit another limit.
 | `-gpgpu_mio_issue_queue_depth` | `0` | default | `16` | Modeled frontend run-ahead capacity for aggregate MIO service; `0` selects a strict issue gate |
 | `-gpgpu_shmem_per_block_optin` | `0` | `232448` | `101376` | Opt-in shared-memory limit per CTA; `0` inherits `-gpgpu_shmem_per_block` |
 | `-gpgpu_max_dynamic_smem_prefer_occupancy_carveout` | `0` | `1` | default | Model the driver selecting an occupancy-oriented shared-memory/L1 carveout when no explicit preference is supplied |
+
+`-gpgpu_cp_async_wait_blocked_release_latency` selects the release delay for
+an ordinary `cp.async.wait_group` that actually waited for data. Its default
+`0` inherits `-gpgpu_cp_async_wait_release_latency`. Immediately satisfied waits
+keep the common release delay.
+
+SFU result latencies can be set with `-ptx_opcode_latency_sin` and
+`-ptx_opcode_latency_rcp`, alongside `-ptx_opcode_latency_ex2`. Each defaults to
+`0`, inheriting `-ptx_opcode_latency_sfu`; initiation intervals are unchanged.
 
 ### Scalar Predicate Execution
 

@@ -32,6 +32,7 @@
 // POSSIBILITY OF SUCH DAMAGE.
 
 #include "instructions.h"
+#include "bf16.h"
 #include "../gpgpu-sim/flash/mma/mma_trace.h"
 #include "../gpgpu-sim/flash/mma/tensor_mma.h"
 #include "half.h"
@@ -3456,6 +3457,34 @@ void ptx_saturate(ptx_reg_t &data, int saturation_mode, int type) {
   }
 }
 
+// BF16 conversion is handled before the legacy 11x11 scalar conversion table.
+// Keep the bit representation independent of the host compiler's float format conversions.
+static unsigned short cvt_f32_bf16_bits(unsigned bits, unsigned rounding) {
+  if ((bits & 0x7fffffffU) > 0x7f800000U) return 0x7fffU;
+  const unsigned low = bits & 0xffffU;
+  switch (rounding) {
+    case RN_OPTION:
+    case RNI_OPTION:
+      bits += 0x7fffU + ((bits >> 16) & 1U);
+      break;
+    case RZ_OPTION:
+    case RZI_OPTION:
+      break;
+    case RM_OPTION:
+    case RMI_OPTION:
+      if (low && (bits >> 31)) bits += 0xffffU;
+      break;
+    case RP_OPTION:
+    case RPI_OPTION:
+      if (low && !(bits >> 31)) bits += 0xffffU;
+      break;
+    default:
+      fprintf(stderr, "Unsupported BF16 rounding modifier %u\n", rounding);
+      abort();
+  }
+  return static_cast<unsigned short>(bits >> 16);
+}
+
 void cvt_impl(const ptx_instruction *pI, ptx_thread_info *thread) {
   const operand_info &dst = pI->dst();
   const operand_info &src1 = pI->src1();
@@ -3470,6 +3499,32 @@ void cvt_impl(const ptx_instruction *pI, ptx_thread_info *thread) {
   unsigned src_fmt =
       type_info_key::type_decode(from_type, from_width, from_sign);
   unsigned dst_fmt = type_info_key::type_decode(to_type, to_width, to_sign);
+
+  if (to_type == BF16_TYPE || from_type == BF16_TYPE ||
+      to_type == BF16X2_TYPE || from_type == BF16X2_TYPE) {
+    if (saturation_mode || pI->is_neg()) {
+      fprintf(stderr, "Unsupported BF16 cvt saturation/negation: %s\n", pI->to_string().c_str());
+      abort();
+    }
+    ptx_reg_t result;
+    result.u64 = 0;
+    ptx_reg_t a = thread->get_operand_value(src1, dst, from_type, thread, 1);
+    if (to_type == BF16_TYPE && from_type == F32_TYPE) {
+      result.u16 = cvt_f32_bf16_bits(a.u32, rounding_mode);
+    } else if (to_type == F32_TYPE && from_type == BF16_TYPE) {
+      result.u32 = static_cast<unsigned>(a.u16) << 16;
+    } else if (to_type == BF16X2_TYPE && from_type == F32_TYPE &&
+               pI->get_num_operands() == 3) {
+      ptx_reg_t b = thread->get_operand_value(pI->get_operands()[2], dst, from_type, thread, 1);
+      result.u32 = (static_cast<unsigned>(cvt_f32_bf16_bits(a.u32, rounding_mode)) << 16) |
+                   cvt_f32_bf16_bits(b.u32, rounding_mode);
+    } else {
+      fprintf(stderr, "Unsupported BF16 cvt: %s\n", pI->to_string().c_str());
+      abort();
+    }
+    thread->set_operand_value(dst, result, to_type, thread, pI);
+    return;
+  }
 
   // Special handling for cvt.f16x2.f32: convert two f32 sources to one f16x2 destination
   if (to_type == F16X2_TYPE && from_type == F32_TYPE) {
@@ -3566,6 +3621,11 @@ void cvt_impl(const ptx_instruction *pI, ptx_thread_info *thread) {
     }
   }
 
+  if (src_fmt >= 11 || dst_fmt >= 11) {
+    fprintf(stderr, "Unsupported cvt formats %u -> %u: %s\n", src_fmt, dst_fmt,
+            pI->to_string().c_str());
+    abort();
+  }
   if (g_cvt_fn[src_fmt][dst_fmt] != NULL) {
     ptx_reg_t result = g_cvt_fn[src_fmt][dst_fmt](
         data, from_width, to_width, to_sign, rounding_mode, saturation_mode);
@@ -4611,6 +4671,20 @@ void mad_def(const ptx_instruction *pI, ptx_thread_info *thread,
   unsigned rounding_mode = pI->rounding_mode();
 
   switch (i_type) {
+    case BF16_TYPE:
+    case BF16X2_TYPE: {
+      if (pI->get_opcode() != FMA_OP || rounding_mode != RN_OPTION ||
+          pI->saturation_mode() || use_carry) {
+        fprintf(stderr, "Unsupported BF16 arithmetic: %s\n", pI->to_string().c_str());
+        abort();
+      }
+      d.u64 = 0;
+      d.u16 = bf16_fma_rn_bits(a.u16, b.u16, c.u16);
+      if (i_type == BF16X2_TYPE) {
+        d.u32 |= static_cast<uint32_t>(bf16_fma_rn_bits(a.u32 >> 16, b.u32 >> 16, c.u32 >> 16)) << 16;
+      }
+      break;
+    }
     case S16_TYPE:
       t.s32 = a.s16 * b.s16;
       if (pI->is_wide())

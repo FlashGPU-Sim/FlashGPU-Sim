@@ -1224,7 +1224,7 @@ private:
     bool should_release = group_it->second.complete_tx(tx_uid);
     if (should_release) {
       g_cp_async_wait_releases.fetch_add(1, std::memory_order_relaxed);
-      m_barriers->release_cp_async_warp(warp_id);
+      m_barriers->release_cp_async_warp(warp_id, true);
     }
 
     for (unsigned arrival_uid : it->second.dependent_arrival_uids) {

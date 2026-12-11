@@ -1201,6 +1201,12 @@ void shader_core_config::reg_options(class OptionParser *opp) {
       "Warp release latency for ordinary cp.async.wait_group after the group "
       "condition is satisfied (default=5)",
       "5");
+  option_parser_register(
+      opp, "-gpgpu_cp_async_wait_blocked_release_latency", OPT_UINT32,
+      &gpgpu_cp_async_wait_blocked_release_latency,
+      "Release latency after an ordinary cp.async wait blocked on data; "
+      "0 inherits the common wait release latency",
+      "0");
   option_parser_register(opp, "-gpgpu_cta_load_balance", OPT_BOOL,
                          &gpgpu_cta_load_balance,
                          "Cap CTAs per core to ceil(total_ctas/n_cores) for load balancing (default=0)", "0");
