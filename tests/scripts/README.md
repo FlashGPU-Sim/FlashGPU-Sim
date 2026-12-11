@@ -87,10 +87,13 @@ changing source timestamps in the checkout:
 python3 tests/scripts/test_opcode_build_dependencies.py --require-tools -v
 ```
 
-On Ubuntu, install `make` and `xutils-dev` first. The PR workflow runs this command
-in its planning job. `--require-tools` rejects missing tools or non-GNU make so CI
-cannot pass by skipping dependency discovery. Without that flag, local runs keep
-the explicit missing-makedepend skip.
+On Ubuntu, install `make` and `xutils-dev` first. The existing CI image already
+includes both tools. Every PR runs this script as a pre-check in `sm100-core`,
+using the normal logging and failure gate without an additional CI job or a
+planning-stage package installation. `--require-tools`, `CI=true`, or
+`GITHUB_ACTIONS=true` rejects missing tools or non-GNU make so CI cannot pass by
+skipping dependency discovery. Local runs without strict mode keep the explicit
+missing-makedepend skip.
 
 The parser/scanner fixture checks unchanged inputs and each changed opcode header,
 including the exact compile output target. Handler checks associate transitive

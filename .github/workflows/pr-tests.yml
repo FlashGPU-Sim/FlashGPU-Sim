@@ -28,14 +28,6 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v5
 
-      - name: Install incremental build test tools
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends make xutils-dev
-
-      - name: Check incremental opcode build dependencies
-        run: python3 tests/scripts/test_opcode_build_dependencies.py --require-tools -v
-
       - name: Check SASS medium regression gate
         run: python3 -m unittest discover -s tests/runner/tests -p test_sass_medium_gate.py -v
 

@@ -87,7 +87,9 @@ if __name__ == '__main__':
     parser.add_argument('--require-tools', action='store_true',
                         help='fail instead of allowing missing build tools in CI')
     options, test_args = parser.parse_known_args()
-    if options.require_tools:
+    in_ci = any(os.environ.get(name, '').lower() == 'true'
+                for name in ('CI', 'GITHUB_ACTIONS'))
+    if options.require_tools or in_ci:
         missing = [tool for tool in ('make', 'makedepend') if not shutil.which(tool)]
         if missing:
             parser.error('required build tools not found: ' + ', '.join(missing))
