@@ -104,6 +104,8 @@ void ptx_recognizer::init_instruction_state() {
 }
 
 symbol_table *gpgpu_context::init_parser(const char *ptx_filename, bool parse_file) {
+  // The recognizer is shared across modules; errors belong to this parse.
+  ptx_parser->g_error_detected = 0;
   g_filename = strdup(ptx_filename);
   if (g_global_allfiles_symbol_table == NULL) {
     g_global_allfiles_symbol_table =
@@ -156,7 +158,7 @@ symbol_table *gpgpu_context::init_parser(const char *ptx_filename, bool parse_fi
   ptx_in = ptx_get_in(ptx_parser->scanner);
   ptx_lex_destroy(ptx_parser->scanner);
   fclose(ptx_in);
-  if (errors) {
+  if (errors || ptx_parser->g_error_detected) {
     fprintf(stderr, "GPGPU-Sim PTX: parser error in %s; refusing partial module\n",
             ptx_filename);
     abort();

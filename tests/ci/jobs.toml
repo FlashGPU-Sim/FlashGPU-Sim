@@ -55,6 +55,7 @@ tests = [
 
 [jobs.sm100-core]
 arch = "sm100"
+pre_checks = ["tests/scripts/test_opcode_build_dependencies.py"]
 tests = [
   { name = "unit", group = "unit" },
   { name = "host-checks", group = "host_checks" },
