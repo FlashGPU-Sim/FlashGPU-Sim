@@ -5,6 +5,8 @@ config = "SM90_H100"
 [workloads]
 sources = [
   "unit/ptx_timing_isolation_test.cc",
+  # Regression for compact pipeline-width parsing with optional stages disabled.
+  "unit/pipeline_width_mapping_test.cc",
   # Host-side simulator regression.
   "unit/register_view_reload_test.cc",
   "unit/kernel_retirement_test.cc",
