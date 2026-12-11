@@ -1,15 +1,19 @@
+#include <gtest/gtest-spi.h>
 #include <gtest/gtest.h>
 
 // Exercise the production parser and scheduler with an explicit synthetic guide.
+#include <cstdlib>
 #include <filesystem>
 #include <fstream>
-#include <cstdlib>
-#include <unistd.h>
+#include <iterator>
+#include <string>
+#include <vector>
+
 #include <sys/wait.h>
+#include <unistd.h>
+
 #include "libcuda/gpgpu_context.h"
 #include "ptx.tab.h"
-
-
 #include "gpgpu-sim/flash/ptx_sched/ptx_scheduler.h"
 #include "gpgpu-sim/scoreboard.h"
 
@@ -421,27 +425,106 @@ TEST_F(PtxSchedulerGuidedTest, GeneratesDistinctGuidesForFileAndStringModules) {
 }
 }  // namespace
 
-TEST(PtxFenceTiming, DefaultAndScUseMemoryOrderingPath) {
-  auto *ctx = GPGPU_Context(); GPGPUSim_Context(ctx);
-  const bool reorder=ctx->ptx_reorder_enabled, guide=ctx->ptx_reorder_sass_guided;
-  ctx->ptx_reorder_enabled = ctx->ptx_reorder_sass_guided = false;
-  const char *file = "ordinary_fence_timing.ptx";
-  std::ofstream(file) << ".version 8.0\n.target sm_90\n.address_size 64\n"
-      ".entry ordinary_fences() { fence.cta; fence.gpu; fence.sys; "
-      "fence.sc.cta; fence.sc.gpu; fence.sc.sys; ret; }\n";
-  auto *symbols = ctx->gpgpu_ptx_sim_load_ptx_from_filename(file);
-  std::filesystem::remove(file);
-  auto *func = symbols->lookup_function("ordinary_fences");
-  ASSERT_NE(func, nullptr); func->do_pdom(); func->set_pdom();
-  unsigned pc=func->get_start_PC();
-  for (unsigned i=0;i<6;++i) {
-    const auto *inst=func->get_dyn_inst(pc);
-    ASSERT_NE(inst,nullptr); ASSERT_EQ(inst->get_opcode(),FENCE_OP);
-    EXPECT_EQ(inst->op,MEMORY_BARRIER_OP) << inst->to_string();
-    pc+=inst->inst_size();
+namespace {
+class ScopedPlainPtx {
+ public:
+  explicit ScopedPlainPtx(gpgpu_context *ctx)
+      : ctx_(ctx), enabled_(ctx->ptx_reorder_enabled),
+        guided_(ctx->ptx_reorder_sass_guided) {
+    ctx_->ptx_reorder_enabled = ctx_->ptx_reorder_sass_guided = false;
   }
-  ctx->ptx_reorder_enabled=reorder; ctx->ptx_reorder_sass_guided=guide;
+  ~ScopedPlainPtx() {
+    ctx_->ptx_reorder_enabled = enabled_;
+    ctx_->ptx_reorder_sass_guided = guided_;
+  }
+  ScopedPlainPtx(const ScopedPlainPtx &) = delete;
+  ScopedPlainPtx &operator=(const ScopedPlainPtx &) = delete;
+
+ private:
+  gpgpu_context *ctx_;
+  bool enabled_, guided_;
+};
+
+void FailWhilePlainPtxIsScoped() {
+  auto *ctx = GPGPU_Context();
+  ScopedPlainPtx plain(ctx);
+  EXPECT_FALSE(ctx->ptx_reorder_enabled);
+  EXPECT_FALSE(ctx->ptx_reorder_sass_guided);
+  ASSERT_TRUE(false) << "intentional assertion exit";
 }
+TEST(PtxFenceTiming, AssertionExitRestoresReorderingConfiguration) {
+  auto *ctx = GPGPU_Context();
+  GPGPUSim_Context(ctx);
+  ScopedPlainPtx restore_original(ctx);
+  for (bool enabled : {false, true}) {
+    for (bool guided : {false, true}) {
+      SCOPED_TRACE(::testing::Message() << "enabled=" << enabled
+                                      << " guided=" << guided);
+      ctx->ptx_reorder_enabled = enabled;
+      ctx->ptx_reorder_sass_guided = guided;
+      EXPECT_FATAL_FAILURE(FailWhilePlainPtxIsScoped(),
+                           "intentional assertion exit");
+      EXPECT_EQ(ctx->ptx_reorder_enabled, enabled);
+      EXPECT_EQ(ctx->ptx_reorder_sass_guided, guided);
+    }
+  }
+}
+
+TEST(PtxFenceTiming, DefaultAndScUseMemoryOrderingPath) {
+  auto *ctx = GPGPU_Context();
+  GPGPUSim_Context(ctx);
+  ScopedPlainPtx plain(ctx);
+  auto *symbols = ctx->gpgpu_ptx_sim_load_ptx_from_string(
+      ".version 8.0\n.target sm_90\n.address_size 64\n"
+      ".entry ordinary_fences() { fence.cta; fence.gpu; fence.sys; "
+      "fence.sc.cta; fence.sc.gpu; fence.sc.sys; ret; }\n", 98769);
+  ASSERT_NE(symbols, nullptr);
+  auto *func = symbols->lookup_function("ordinary_fences");
+  ASSERT_NE(func, nullptr);
+  func->do_pdom();
+  func->set_pdom();
+  unsigned pc = func->get_start_PC();
+  for (unsigned i = 0; i < 6; ++i) {
+    const auto *inst = func->get_dyn_inst(pc);
+    ASSERT_NE(inst, nullptr);
+    ASSERT_EQ(inst->get_opcode(), FENCE_OP);
+    EXPECT_EQ(inst->op, MEMORY_BARRIER_OP) << inst->to_string();
+    pc += inst->inst_size();
+  }
+}
+
+TEST(PtxFenceTiming, ProxyAndTensormapKeepDistinctClassification) {
+  auto *ctx = GPGPU_Context();
+  GPGPUSim_Context(ctx);
+  ScopedPlainPtx plain(ctx);
+  auto *symbols = ctx->gpgpu_ptx_sim_load_ptx_from_string(
+      ".version 8.0\n.target sm_90\n.address_size 64\n"
+      ".entry fence_classification_boundaries() {\n"
+      ".reg .b64 descriptor;\n"
+      "fence.proxy.async;\n"
+      "fence.proxy.async.shared::cta;\n"
+      "fence.proxy.tensormap::generic.release.gpu;\n"
+      "fence.proxy.tensormap::generic.acquire.gpu [descriptor], 128;\n"
+      "ret; }\n", 98768);
+  ASSERT_NE(symbols, nullptr);
+  auto *func = symbols->lookup_function("fence_classification_boundaries");
+  ASSERT_NE(func, nullptr);
+  func->do_pdom();
+  func->set_pdom();
+  unsigned pc = func->get_start_PC();
+  for (unsigned i = 0; i < 4; ++i) {
+    const auto *inst = func->get_dyn_inst(pc);
+    ASSERT_NE(inst, nullptr);
+    ASSERT_EQ(inst->get_opcode(), FENCE_OP);
+    if (i < 2) {
+      EXPECT_EQ(inst->op, ALU_OP) << inst->to_string();
+    } else {
+      EXPECT_EQ(inst->op, TENSOR_MAP_OP) << inst->to_string();
+    }
+    pc += inst->inst_size();
+  }
+}
+}  // namespace
 
 TEST_F(PtxSchedulerGuidedTest, NestedAndSiblingRegistersHaveDistinctSymbols) {
   ctx->ptx_reorder_enabled = false;
@@ -504,6 +587,7 @@ class PtxModuleLoadingTest : public ::testing::Test {
   void SetUp() override {
     ctx = GPGPU_Context();
     GPGPUSim_Context(ctx);
+    error_detected = ctx->ptx_parser->g_error_detected;
     guided = ctx->ptx_reorder_sass_guided;
     ctx->ptx_reorder_sass_guided = false;
     const char *value = getenv("GPGPUSIM_SASS_PTXLINE_GUIDE");
@@ -517,6 +601,7 @@ class PtxModuleLoadingTest : public ::testing::Test {
     std::filesystem::current_path(work);
   }
   void TearDown() override {
+    ctx->ptx_parser->g_error_detected = error_detected;
     ctx->ptx_reorder_sass_guided = guided;
     if (had_override)
       setenv("GPGPUSIM_SASS_PTXLINE_GUIDE", override_value.c_str(), 1);
@@ -524,24 +609,43 @@ class PtxModuleLoadingTest : public ::testing::Test {
     std::filesystem::remove_all(work);
   }
   gpgpu_context *ctx = nullptr;
+  int error_detected = 0;
   bool guided = false, had_override = false;
   std::string override_value;
   std::filesystem::path cwd, work;
 };
 
 TEST_F(PtxModuleLoadingTest, MaxntidOneTwoAndThreeDimensions) {
-  std::ofstream("bounds.ptx") <<
-      ".version 8.0\n.target sm_90\n.address_size 64\n"
-      ".entry bounds1() .maxntid 512 .minnctapersm 1 { ret; }\n"
-      ".entry bounds2() .maxntid 32, 4 { ret; }\n"
-      ".entry bounds3() .maxntid 16, 4, 2 { ret; }\n";
-  auto *symbols = ctx->gpgpu_ptx_sim_load_ptx_from_filename("bounds.ptx");
-  ASSERT_NE(symbols, nullptr);
-  for (auto name : {"bounds1", "bounds2", "bounds3"})
-    ASSERT_NE(symbols->lookup_function(name), nullptr);
-  EXPECT_EQ(symbols->lookup_function("bounds1")->get_maxnt_id(), 512u);
-  EXPECT_EQ(symbols->lookup_function("bounds2")->get_maxnt_id(), 128u);
-  EXPECT_EQ(symbols->lookup_function("bounds3")->get_maxnt_id(), 128u);
+  const struct {
+    const char *suffix;
+    const char *directives;
+    unsigned threads;
+  } cases[] = {{"1d", ".maxntid 512 .minnctapersm 1", 512},
+               {"2d", ".maxntid 32, 4", 128},
+               {"3d", ".maxntid 16, 4, 2", 128}};
+  for (bool embedded : {false, true}) {
+    SCOPED_TRACE(embedded ? "embedded" : "file");
+    const std::string prefix = embedded ? "embedded_bounds_" : "file_bounds_";
+    std::string input = ".version 8.0\n.target sm_90\n.address_size 64\n";
+    for (const auto &test : cases) {
+      input += ".entry " + prefix + test.suffix + "() " + test.directives +
+               " { ret; }\n";
+    }
+    symbol_table *symbols = nullptr;
+    if (embedded) {
+      symbols = ctx->gpgpu_ptx_sim_load_ptx_from_string(input.c_str(), 98766);
+    } else {
+      std::ofstream("bounds.ptx") << input;
+      symbols = ctx->gpgpu_ptx_sim_load_ptx_from_filename("bounds.ptx");
+    }
+    ASSERT_NE(symbols, nullptr);
+    for (const auto &test : cases) {
+      SCOPED_TRACE(test.suffix);
+      auto *entry = symbols->lookup_function((prefix + test.suffix).c_str());
+      ASSERT_NE(entry, nullptr);
+      EXPECT_EQ(entry->get_maxnt_id(), test.threads);
+    }
+  }
 }
 
 TEST_F(PtxModuleLoadingTest, FileSyntaxErrorCannotReturnPartialEntry) {
@@ -550,6 +654,50 @@ TEST_F(PtxModuleLoadingTest, FileSyntaxErrorCannotReturnPartialEntry) {
       ".entry partial_entry() .maxntid 32, { ret; }\n";
   EXPECT_DEATH(ctx->gpgpu_ptx_sim_load_ptx_from_filename("invalid.ptx"),
                "refusing partial module");
+}
+
+TEST_F(PtxModuleLoadingTest, FileLexerErrorCannotReturnModule) {
+  // '?' is rejected by the scanner, but discarding it leaves valid grammar.
+  std::ofstream("lexer-invalid.ptx") <<
+      ".version 8.0\n.target sm_90\n.address_size 64\n?\n"
+      ".entry file_lexer_error() { ret; }\n";
+  EXPECT_DEATH(ctx->gpgpu_ptx_sim_load_ptx_from_filename("lexer-invalid.ptx"),
+               "refusing partial module");
+}
+
+TEST_F(PtxModuleLoadingTest, EmbeddedLexerErrorCannotReturnModule) {
+  EXPECT_DEATH(ctx->gpgpu_ptx_sim_load_ptx_from_string(
+                   ".version 8.0\n.target sm_90\n.address_size 64\n?\n"
+                   ".entry embedded_lexer_error() { ret; }\n", 98100),
+               "parser error detected");
+}
+
+TEST_F(PtxModuleLoadingTest, AlternatingLoadsResetErrorState) {
+  for (bool stale_error : {false, true}) {
+    for (unsigned i = 0; i < 4; ++i) {
+      SCOPED_TRACE(::testing::Message() << "stale=" << stale_error << " load=" << i);
+      const unsigned id = 98200 + 10 * stale_error + i;
+      const std::string name = "repeated_lexer_state_" + std::to_string(id);
+      const std::string text =
+          ".version 8.0\n.target sm_90\n.address_size 64\n.entry " + name +
+          "() .maxntid 32 { ret; }\n";
+      // Public loaders abort on invalid input. Seed the recognizer's error
+      // latch to exercise the next-load reset without relying on recovery.
+      ctx->ptx_parser->g_error_detected = stale_error ? 1 : 0;
+      symbol_table *symbols = nullptr;
+      if (i % 2 == 0) {
+        std::ofstream("repeat.ptx") << text;
+        symbols = ctx->gpgpu_ptx_sim_load_ptx_from_filename("repeat.ptx");
+      } else {
+        symbols = ctx->gpgpu_ptx_sim_load_ptx_from_string(text.c_str(), id);
+      }
+      ASSERT_NE(symbols, nullptr);
+      auto *function = symbols->lookup_function(name.c_str());
+      ASSERT_NE(function, nullptr);
+      EXPECT_EQ(function->get_maxnt_id(), 32u);
+      EXPECT_EQ(ctx->ptx_parser->g_error_detected, 0);
+    }
+  }
 }
 
 TEST_F(PtxModuleLoadingTest, MissingFileIsNotAnEmptyModule) {
@@ -565,5 +713,58 @@ TEST_F(PtxModuleLoadingTest, EmbeddedInputDoesNotParseStaleSyntheticFile) {
   ASSERT_NE(symbols, nullptr);
   ASSERT_NE(symbols->lookup_function("embedded_only"), nullptr);
   EXPECT_EQ(symbols->lookup_function("embedded_only")->get_maxnt_id(), 32u);
+}
+
+TEST_F(PtxModuleLoadingTest, AlternatingLoadsKeepValidStaleSymbolsOut) {
+  const std::string header = ".version 8.0\n.target sm_90\n.address_size 64\n";
+  // A syntactically valid file must not silently replace the embedded input.
+  // Reuse its synthetic filename across repeated scanner lifetimes.
+  const std::string stale = header +
+      ".global .u32 stale_global;\n.entry stale_entry() { ret; }\n";
+  std::ofstream("_98767.ptx") << stale;
+  struct loaded_module {
+    symbol_table *symbols;
+    std::string entry;
+    std::string global;
+    unsigned threads;
+  };
+  std::vector<loaded_module> modules;
+  for (unsigned i = 0; i < 6; ++i) {
+    SCOPED_TRACE(i);
+    const std::string suffix = std::to_string(i);
+    const std::string entry = "alternating_entry_" + suffix;
+    const std::string global = "alternating_global_" + suffix;
+    const unsigned threads = 32 * (i + 1);
+    const std::string input = header + ".global .u32 " + global +
+        ";\n.entry " + entry + "() .maxntid " +
+        std::to_string(threads) + " { ret; }\n";
+    symbol_table *symbols = nullptr;
+    if (i % 2 == 0) {
+      std::ofstream("alternating.ptx") << input;
+      symbols = ctx->gpgpu_ptx_sim_load_ptx_from_filename("alternating.ptx");
+    } else {
+      symbols = ctx->gpgpu_ptx_sim_load_ptx_from_string(input.c_str(), 98767);
+    }
+    ASSERT_NE(symbols, nullptr);
+    modules.push_back({symbols, entry, global, threads});
+    ASSERT_NE(symbols->lookup_function(entry.c_str()), nullptr);
+    ASSERT_NE(symbols->lookup(global.c_str()), nullptr);
+    EXPECT_EQ(symbols->lookup("stale_entry"), nullptr);
+    EXPECT_EQ(symbols->lookup("stale_global"), nullptr);
+  }
+  std::ifstream stale_file("_98767.ptx");
+  const std::string retained((std::istreambuf_iterator<char>(stale_file)), {});
+  EXPECT_EQ(retained, stale);
+  // Plain loads share a symbol table. Verify that later scanner lifetimes do
+  // not overwrite the earlier definitions, without requiring module isolation.
+  for (const auto &module : modules) {
+    SCOPED_TRACE(module.entry);
+    auto *entry = module.symbols->lookup_function(module.entry.c_str());
+    ASSERT_NE(entry, nullptr);
+    EXPECT_EQ(entry->get_maxnt_id(), module.threads);
+    EXPECT_NE(module.symbols->lookup(module.global.c_str()), nullptr);
+    EXPECT_EQ(module.symbols->lookup("stale_entry"), nullptr);
+    EXPECT_EQ(module.symbols->lookup("stale_global"), nullptr);
+  }
 }
 }  // namespace
