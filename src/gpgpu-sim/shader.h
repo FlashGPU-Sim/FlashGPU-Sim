@@ -2174,17 +2174,8 @@ class shader_core_config : public core_config {
 
   void apply_gpc_knob_aliases();
 
-  void init() {
-    apply_gpc_knob_aliases();
-    int ntok = sscanf(gpgpu_shader_core_pipeline_opt, "%d:%d",
-                      &n_thread_per_shader, &warp_size);
-    if (ntok != 2) {
-      printf(
-          "GPGPU-Sim uArch: error while parsing configuration string "
-          "gpgpu_shader_core_pipeline_opt\n");
-      abort();
-    }
-
+  void parse_pipeline_widths() {
+    int ntok;
     // The compact form omits disabled optional pairs; the full form has all
     // N_PIPELINE_STAGES entries. Map compact tokens to their actual stage IDs.
     char *toks = new char[strlen(pipeline_widths_string) + 1];
@@ -2217,6 +2208,21 @@ class shader_core_config : public core_config {
           (stage != ID_OC_TENSOR_MAP && stage != OC_EX_TENSOR_MAP || gpgpu_num_tensormap_units);
       pipe_widths[stage] = (full_widths || enabled) ? widths[cursor++] : 0;
     }
+
+  }
+
+  void init() {
+    apply_gpc_knob_aliases();
+    int ntok = sscanf(gpgpu_shader_core_pipeline_opt, "%d:%d",
+                      &n_thread_per_shader, &warp_size);
+    if (ntok != 2) {
+      printf(
+          "GPGPU-Sim uArch: error while parsing configuration string "
+          "gpgpu_shader_core_pipeline_opt\n");
+      abort();
+    }
+
+    parse_pipeline_widths();
 
     if (n_thread_per_shader > MAX_THREAD_PER_SM) {
       printf(
