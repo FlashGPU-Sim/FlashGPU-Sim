@@ -3456,6 +3456,12 @@ void ptx_saturate(ptx_reg_t &data, int saturation_mode, int type) {
   }
 }
 
+// Round an IEEE single to BF16, nearest with ties to an even low bit.
+static uint16_t cvt_bf16_rn(uint32_t bits) {
+  if ((bits & 0x7fffffffU) > 0x7f800000U) return 0x7fffU;
+  return (bits + 0x7fffU + ((bits >> 16) & 1U)) >> 16;
+}
+
 void cvt_impl(const ptx_instruction *pI, ptx_thread_info *thread) {
   const operand_info &dst = pI->dst();
   const operand_info &src1 = pI->src1();
@@ -3470,6 +3476,21 @@ void cvt_impl(const ptx_instruction *pI, ptx_thread_info *thread) {
   unsigned src_fmt =
       type_info_key::type_decode(from_type, from_width, from_sign);
   unsigned dst_fmt = type_info_key::type_decode(to_type, to_width, to_sign);
+
+  if (to_type == BF16X2_TYPE || from_type == BF16X2_TYPE) {
+    if (to_type != BF16X2_TYPE || from_type != F32_TYPE ||
+        pI->get_num_operands() != 3 || pI->get_options().size() != 1 ||
+        rounding_mode != RN_OPTION) {
+      fprintf(stderr, "Unsupported packed BF16 conversion: %s\n", pI->to_string().c_str());
+      abort();
+    }
+    const auto hi = thread->get_operand_value(src1, dst, from_type, thread, 1);
+    const auto lo = thread->get_operand_value(pI->src2(), dst, from_type, thread, 1);
+    ptx_reg_t result;
+    result.u32 = (uint32_t(cvt_bf16_rn(hi.u32)) << 16) | cvt_bf16_rn(lo.u32);
+    thread->set_operand_value(dst, result, to_type, thread, pI);
+    return;
+  }
 
   // Special handling for cvt.f16x2.f32: convert two f32 sources to one f16x2 destination
   if (to_type == F16X2_TYPE && from_type == F32_TYPE) {
@@ -4810,6 +4831,16 @@ static ptx_reg_t minmax_f32_pair(ptx_reg_t a, ptx_reg_t b, bool maximum) {
   return a;
 }
 
+static uint16_t max_bf16_lane(uint16_t a, uint16_t b) {
+  const bool nan_a = (a & 0x7fffU) > 0x7f80U;
+  const bool nan_b = (b & 0x7fffU) > 0x7f80U;
+  if (nan_a) return nan_b ? 0x7fffU : b;
+  if (nan_b) return a;
+  // For unlike signs the positive operand wins, including +0 over -0.
+  if ((a ^ b) & 0x8000U) return (a & 0x8000U) ? b : a;
+  return (a & 0x8000U) ? std::min(a, b) : std::max(a, b);
+}
+
 void max_impl(const ptx_instruction *pI, ptx_thread_info *thread) {
   ptx_reg_t a, b, d;
   const operand_info &dst = pI->dst();
@@ -4821,6 +4852,14 @@ void max_impl(const ptx_instruction *pI, ptx_thread_info *thread) {
   b = thread->get_operand_value(src2, dst, i_type, thread, 1);
 
   switch (i_type) {
+    case BF16X2_TYPE:
+      if (!pI->get_options().empty() || pI->get_num_operands() != 3) {
+        fprintf(stderr, "Unsupported packed BF16 maximum: %s\n", pI->to_string().c_str());
+        abort();
+      }
+      d.u32 = (uint32_t(max_bf16_lane(a.u32 >> 16, b.u32 >> 16)) << 16) |
+              max_bf16_lane(a.u32, b.u32);
+      break;
     case U16_TYPE:
       d.u16 = MY_MAX_I(a.u16, b.u16);
       break;
