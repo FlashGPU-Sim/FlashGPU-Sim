@@ -91,4 +91,25 @@ TEST(PipelineWidthMappingTest, RejectsUnexpectedTokenCount) {
   option_parser_destroy(options);
 }
 
+TEST(PipelineWidthMappingTest, RejectsShortAndExtraCompactAndOverlongFull) {
+  const char *invalid_widths[] = {
+      "1,1,1,1,1,1,1,1,1,1,1,1,1,1",
+      "1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1",
+      "1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1",
+  };
+  for (const char *widths : invalid_widths) {
+    shader_core_config config(GPGPU_Context());
+    option_parser_t options = option_parser_create();
+    config.reg_options(options);
+    const char *arguments[] = {
+        "test", "-gpgpu_pipeline_widths", widths,
+        "-gpgpu_tensor_core_avail", "1", "-gpgpu_num_cp_async_units", "1",
+    };
+    option_parser_cmdline(options, sizeof(arguments) / sizeof(arguments[0]),
+                          arguments);
+    EXPECT_DEATH(config.parse_pipeline_widths(), "Invalid pipeline width count");
+    option_parser_destroy(options);
+  }
+}
+
 }  // namespace
