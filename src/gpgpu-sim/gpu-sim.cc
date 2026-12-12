@@ -904,7 +904,7 @@ void shader_core_config::reg_options(class OptionParser *opp) {
       "INT,OC_EX_SFU,OC_EX_MEM,EX_WB,ID_OC_TENSOR_CORE,OC_EX_TENSOR_CORE,"
       "ID_OC_TMA,OC_EX_TMA,ID_OC_CP_ASYNC,OC_EX_CP_ASYNC,ID_OC_TENSOR_MAP,"
       "OC_EX_TENSOR_MAP",
-      "1,1,1,1,1,1,1,1,1,1,1");
+      "1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1");
   option_parser_register(opp, "-gpgpu_tensor_core_avail", OPT_UINT32,
                          &gpgpu_tensor_core_avail,
                          "Tensor Core Available (default=0)", "0");

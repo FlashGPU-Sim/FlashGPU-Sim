@@ -63,4 +63,32 @@ TEST(PipelineWidthMappingTest, FullListPreservesStageIndexes) {
   option_parser_destroy(options);
 }
 
+TEST(PipelineWidthMappingTest, DefaultWidthsAcceptEnabledStages) {
+  shader_core_config config(GPGPU_Context());
+  option_parser_t options = option_parser_create();
+  config.reg_options(options);
+  const char *arguments[] = {
+      "test", "-gpgpu_tensor_core_avail", "1",
+      "-gpgpu_num_tma_units", "1", "-gpgpu_num_cp_async_units", "1",
+      "-gpgpu_num_tensormap_units", "1",
+  };
+  option_parser_cmdline(options, sizeof(arguments) / sizeof(arguments[0]),
+                        arguments);
+  config.parse_pipeline_widths();
+  EXPECT_EQ(config.pipe_widths[ID_OC_CP_ASYNC], 1);
+  EXPECT_EQ(config.pipe_widths[OC_EX_TENSOR_MAP], 1);
+  option_parser_destroy(options);
+}
+
+TEST(PipelineWidthMappingTest, RejectsUnexpectedTokenCount) {
+  shader_core_config config(GPGPU_Context());
+  option_parser_t options = option_parser_create();
+  config.reg_options(options);
+  const char *arguments[] = {"test", "-gpgpu_pipeline_widths", "1,2"};
+  option_parser_cmdline(options, sizeof(arguments) / sizeof(arguments[0]),
+                        arguments);
+  EXPECT_DEATH(config.parse_pipeline_widths(), "Invalid pipeline width count");
+  option_parser_destroy(options);
+}
+
 }  // namespace
