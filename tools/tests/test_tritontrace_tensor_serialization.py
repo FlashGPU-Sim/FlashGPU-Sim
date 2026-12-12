@@ -27,7 +27,7 @@ class TensorSerializationTest(unittest.TestCase):
                 output, metadata = session._serialize_tensor(tensor, 1, 0, "kernel")
                 self.assertEqual(Path(output).read_bytes(), bits.numpy().tobytes())
                 self.assertEqual(metadata["dtype"], str(dtype).removeprefix("torch."))
-                self.assertEqual(metadata["shape"], [4])
+                self.assertEqual(metadata["shape"], list(tensor.shape))
                 self.assertEqual(metadata["size_bytes"], 4)
 
     def test_bf16_preserves_bits_and_dtype(self):
@@ -83,7 +83,7 @@ class TensorSerializationTest(unittest.TestCase):
                                       mode="online", target_name=None)
             tensor = torch.tensor(1.5, dtype=torch.float32)
             output, metadata = session._serialize_tensor(tensor, 1, 0, "kernel")
-            self.assertEqual(Path(output).read_bytes(), tensor.view(torch.uint8).numpy().tobytes())
+            self.assertEqual(Path(output).read_bytes(), tensor.reshape(-1).view(torch.uint8).numpy().tobytes())
             self.assertEqual(metadata["shape"], [])
             self.assertEqual(metadata["size_bytes"], 4)
 
