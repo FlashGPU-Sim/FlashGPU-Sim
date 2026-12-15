@@ -454,8 +454,12 @@ static void RunFa3PrefillTuningCase(const Fa3PrefillCase &cfg,
     ASSERT_TRUE(result.reference_checked);
     ExpectFa3TensorMatch("O", result.output_comparison);
     ExpectFa3TensorMatch("LSE", result.lse_comparison);
-    if (!::testing::Test::HasFailure())
+    if (!::testing::Test::HasFailure()) {
       std::printf("FA3 reference PASS: %s O and LSE\n", cfg.name);
+      std::printf("FA3 tensor digests: %s O=%016llx LSE=%016llx\n", cfg.name,
+                  static_cast<unsigned long long>(result.output_digest),
+                  static_cast<unsigned long long>(result.lse_digest));
+    }
   }
 }
 #endif
