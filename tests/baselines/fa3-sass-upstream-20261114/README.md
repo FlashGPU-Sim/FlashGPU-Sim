@@ -62,3 +62,23 @@ Binary, library, configuration and log hashes are recorded in `provenance.json`.
 Raw generated binaries and logs remain in the experiment evidence store rather
 than the public source tree. Never update these numbers simply because a later
 run fails: reproduce the failure and explain the model or code change first.
+
+## CI execution order
+
+The frozen measurements above used four host threads. The SASS medium CI jobs
+now use one host thread to keep dynamic tile allocation independent of host
+thread scheduling. FA3 claims tiles with global atomic additions; the SASS
+functional atomic mutex protects the update but does not impose a deterministic
+SM order when cores execute in parallel. Different tile owners can change the
+causal workload's memory traffic ordering and final cycles.
+
+The D128 causal control with the same frozen executable, CUDA 13.3/GCC 11.4,
+and one host thread takes 96,905 cycles on both public `13d448fa` and PR #76
+`238d310b`, with O/LSE passing. The unchanged four-thread PR replay takes
+97,018 cycles, versus 97,386 on public and 97,597 in the failing hosted run.
+These are execution-order diagnostics, not replacement reference values.
+
+This changes only the four frozen SASS medium CI jobs. Other CI jobs retain four
+threads, and simulator defaults, kernel binaries, GPU configurations, reference
+cycles, numerical checks, and the inclusive 0.5% gate remain unchanged. This
+gate does not qualify cycle reproducibility of multi-threaded atomic workloads.
