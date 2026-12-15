@@ -248,6 +248,29 @@ run_ci_test() {
     run_logged "$label-${post_name//_/-}" "$test_group" \
       python3 "$post_check" "$CI_LOG_ROOT/logs/$label.log"
   fi
+
+  # The frozen medium cases also gate host-thread determinism. Run the SAME
+  # executable/configuration in a fresh process; tolerances alone can hide
+  # changed tile ownership and floating-point accumulation order.
+  if [[ "$job_name" == sm90-sass-medium-* ]]; then
+    if [[ "${OMP_NUM_THREADS:-}" != 4 ]]; then
+      echo "ERROR: FA3 determinism reference must use four host threads"
+      return 2
+    fi
+    local serial_label="$label-serial"
+    mkdir -p "$CI_LOG_ROOT/xml/$serial_label"
+    export GTEST_OUTPUT="xml:$CI_LOG_ROOT/xml/$serial_label/"
+    OMP_NUM_THREADS=1 run_logged "$serial_label" "$test_group" \
+      ./tests/run_tests.py -c "$config" run "${selectors[@]}"
+    unset GTEST_OUTPUT
+    run_logged "$label-determinism" "$test_group" \
+      python3 tests/ci/check_sass_determinism.py \
+        "$CI_LOG_ROOT/logs/$label.log" "$CI_LOG_ROOT/logs/$serial_label.log"
+    if [[ "$job_name" == sm90-sass-medium-d128c ]]; then
+      run_logged "$label-atomic-determinism" "$test_group" \
+        bash tests/ci/check_atomic_determinism.sh
+    fi
+  fi
 }
 
 while IFS='|' read -r job_name arch test_name test_group profile mode \

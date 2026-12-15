@@ -8501,6 +8501,7 @@ void simt_core_cluster::aggregate_stats() {
 }
 
 void simt_core_cluster::core_cycle() {
+  flash_gpgpu_sim::functional_effect_queue::scope effects(m_functional_effects);
   for (std::list<unsigned>::iterator it = m_core_sim_order.begin();
        it != m_core_sim_order.end(); ++it) {
     m_core[*it]->smem_cycle();

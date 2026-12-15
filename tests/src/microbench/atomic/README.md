@@ -30,8 +30,10 @@ python3 tests/scripts/check_atomic_ticket_determinism.py \
 
 The checker requires complete, valid probe output and identical per-CTA values
 and kernel cycles. Matching final counter values or matching cycles alone is
-insufficient. This is a reproducer-only change; the checker is expected to fail
-on the unfixed parallel SASS runtime and is not yet added as a passing CI gate.
+insufficient. The checker fails on the unfixed parallel SASS runtime. Required CI now runs
+this probe with both frontends at 1/2/4/8 threads plus a repeated four-thread
+run; the four FA3 medium jobs also compare serial/parallel cycles and complete
+O/LSE tensor digests.
 
 ## Public-base reproduction
 
@@ -59,17 +61,28 @@ lock acquisition. PTX global atomics instead use callbacks in the memory
 response path. SASS tensor/bulk reductions also use the functional atomic
 mutex and need review alongside ordinary atomic operations.
 
-A separate public fix should assign a deterministic order to conflicting
-functional effects at their existing simulated stage. Tie breaking must follow
-the simulated cluster/core traversal and actual local issue order, including
-lane order; simply sorting warp IDs would override scheduler policy. Preserve
-return-register readiness, predication, completion and CTA lifetime. Do not
-move issue-time atomics to response time merely to obtain deterministic output,
-and do not serialize the complete core pipeline as the final solution.
+The fix stages native global ADD/EXCH and tensor/bulk reductions in per-cluster
+functional-effect queues. Workers append in their actual local core/warp/lane
+issue order; after all clusters finish the core cycle, the main simulation
+thread commits queues in cluster order. This uses the same boundary with one
+host thread and without OpenMP. Ordinary pipeline stages remain parallel.
 
-Acceptance needs repeated 1/2/4/8-thread runs, same-counter and independent-
-counter cases, predicated/multiple-lane atomics, and PTX/non-atomic controls,
-followed by the frozen FA3 workload and a host-runtime overhead measurement.
-The shared/global read-write and reduction interactions need explicit review
-before claiming simulator-wide determinism. No production repair is included
-in this reproducer commit.
+Addresses, addends and reduction payloads are captured at issue. Return
+registers are filled before the next core cycle; the original memory-response
+scoreboard readiness still applies. Global effects become visible at this
+cycle boundary, consistently across thread counts, rather than at arbitrary
+host lock-acquisition points. A CTA with an issued memory instruction remains
+live until its timing operation retires, beyond this boundary. Standalone
+functional execution remains immediate with the existing shared atomic mutex.
+
+This extends earlier fixes: the September 14 mutex prevented lost RMW updates
+but explicitly did not guarantee global determinism; the September 18 CLC fix
+already used deterministic post-parallel arbitration for work grants. This
+change does not replace that CLC machinery or move PTX response callbacks.
+
+Tests cover returned ticket ownership, predication, inactive lanes, independent
+counters, aliasing input/output registers, local issue order, queue reuse, and
+bulk-reduction input snapshots. The full medium FA3 CI compares bitwise output
+digests and exact cycles in addition to its unchanged numerical and 0.5% frozen
+cycle gates. Passing these workloads is not a proof for every possible DSM or
+cross-frontend communication pattern.
