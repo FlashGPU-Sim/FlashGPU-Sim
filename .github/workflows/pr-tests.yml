@@ -84,12 +84,6 @@ jobs:
         id: tests
         timeout-minutes: 80
         run: |
-          # Keep atomic tile assignment independent of host thread scheduling
-          # in the frozen SASS cycle gates. Other jobs retain four threads.
-          simulation_threads=4
-          if [[ "${{ matrix.job }}" == sm90-sass-medium-* ]]; then
-            simulation_threads=1
-          fi
           docker run --rm \
             --memory=7g \
             --memory-swap=7g \
@@ -97,7 +91,7 @@ jobs:
             -e GITHUB_ACTIONS=true \
             -e CI_JOB=${{ matrix.job }} \
             -e CI_BUILD_JOBS=2 \
-            -e OMP_NUM_THREADS="$simulation_threads" \
+            -e OMP_NUM_THREADS=4 \
             -v ${{ github.workspace }}:/gpgpu-sim \
             -w /gpgpu-sim \
             "$CI_IMAGE" \
