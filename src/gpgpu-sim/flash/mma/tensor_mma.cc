@@ -28,6 +28,7 @@
 #include "tensor_mma.h"
 #include "mma_trace.h"
 
+#include <algorithm>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
@@ -334,17 +335,27 @@ void tensor_mma_impl(const ptx_instruction *pI, core_t *core,
   // the full scalar type list to find input types Typically: scalar_types =
   // {F32_TYPE, BF16_TYPE, BF16_TYPE, F32_TYPE} for bf16 MMA
 
-  int input_type = F16_TYPE; // Default to F16
-  if (scalar_types.size() >= 2) {
+  // Scalar types are {dtype, atype, btype, ctype}.
+  int dtype = F16_TYPE, atype = F16_TYPE, btype = F16_TYPE, ctype = F16_TYPE;
+  {
     auto it = scalar_types.begin();
-    ++it;             // Skip first type (accumulator output type)
-    input_type = *it; // Second type is A input type
+    if (it != scalar_types.end())
+      dtype = *it++;
+    if (it != scalar_types.end())
+      atype = *it++;
+    if (it != scalar_types.end())
+      btype = *it++;
+    if (it != scalar_types.end())
+      ctype = *it++;
   }
+  int input_type = atype;
 
   bool is_f16_type = (input_type == F16_TYPE);
   bool is_bf16_type = (input_type == BF16_TYPE);
   bool is_tf32_type = (input_type == TF32_TYPE);
   bool is_s8_type = (input_type == S8_TYPE || input_type == U8_TYPE);
+  bool is_fp8_type = (atype == E4M3_TYPE || atype == E5M2_TYPE) &&
+                     (btype == E4M3_TYPE || btype == E5M2_TYPE);
 
   // Determine matrix dimensions based on shape
   int M, N, K;
@@ -390,6 +401,7 @@ void tensor_mma_impl(const ptx_instruction *pI, core_t *core,
                            : is_bf16_type ? "BF16"
                            : is_tf32_type ? "TF32"
                            : is_s8_type   ? "S8"
+                           : is_fp8_type  ? "FP8"
                                           : "UNKNOWN";
     mma_trace.append(
         "GPGPU-Sim: tensor_mma_impl called for shape M%dN%dK%d, type=%s\n", M,
@@ -401,6 +413,8 @@ void tensor_mma_impl(const ptx_instruction *pI, core_t *core,
   // - FP16: M16N8K8, M16N8K16, M16N8K32 (K=8, 16, 32)
   // - BF16: M16N8K8, M16N8K16 (K=8, 16) - use mma_bf16_to_f32/mma_f32_to_bf16
   // - TF32: M16N8K4, M16N8K8 (K=4, 8 ONLY) - use mma_tf32_round
+  // - FP8 E4M3/E5M2 (independent per operand): M16N8K16, M16N8K32 with
+  //   F16 or F32 accumulator (dtype == ctype)
   // - S8/U8: M16N8K16, M16N8K32, M8N8K16 (K=16, 32) - use int64 intermediate +
   // saturate
   // - S4/U4: M8N8K32 and larger (K=32+) - use mma_saturate_s4/u4
@@ -424,6 +438,29 @@ void tensor_mma_impl(const ptx_instruction *pI, core_t *core,
     }
     // S8/U8 integer MMA implementation for M16N8K16/K32
     tensor_mma_s8_impl(pI, core, inst, M, N, K, saturate, tid, dst);
+    return;
+  } else if (is_fp8_type) {
+    // FP8 floating-point MMA implementation for M16N8K16/K32. The PTX ISA
+    // defines no other FP8 mma.sync shape, and dtype must equal ctype.
+    // .kind::f8f6f4 with .e4m3/.e5m2 inputs has the same fragment layout
+    // and semantics as the plain form, so it routes here too; the
+    // block-scaled .kind::mxf8f6f4 form must not (it needs scale factors
+    // this path does not read), and neither may .satfinite or a non
+    // .row.col layout.
+    const std::list<int> options = pI->get_options();
+    if ((shape != MMA_M16N8K16 && shape != MMA_M16N8K32) ||
+        scalar_types.size() != 4 || dtype != ctype ||
+        (dtype != F16_TYPE && dtype != F32_TYPE) || layout_a != MMA_ROW_COL ||
+        saturate ||
+        std::find(options.begin(), options.end(),
+                  TCGEN05_KIND_MXF8F6F4_OPTION) != options.end()) {
+      fprintf(stderr,
+              "GPGPU-Sim: ERROR - tensor_mma_impl unsupported data type for "
+              "shape\n");
+      return;
+    }
+    tensor_mma_fp8_impl(pI, core, inst, M, N, K, atype == E4M3_TYPE,
+                        btype == E4M3_TYPE, dtype == F16_TYPE, tid, dst);
     return;
   } else if (is_tf32_type) {
     // TF32 floating-point MMA implementation for M16N8K8
