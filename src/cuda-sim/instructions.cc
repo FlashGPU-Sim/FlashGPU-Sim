@@ -81,12 +81,46 @@ using half_float::half;
 
 static void normalize_scoped_shared_space(memory_space_t &space,
                                           const ptx_instruction *pI) {
-  if (space != generic_space) return;
+  // .shared::cta / .shared::cluster are address spaces and lex to distinct
+  // SHARED_*_OPTION tokens. A bare .cta / .cluster is only a memory scope
+  // (e.g. red.relaxed.cta on a generic global pointer) and must not turn
+  // the access into shared memory.
   const auto &options = pI->get_options();
-  if (std::find(options.begin(), options.end(), CTA_OPTION) != options.end() ||
-      std::find(options.begin(), options.end(), CLUSTER_OPTION) !=
+  if (std::find(options.begin(), options.end(), SHARED_CTA_OPTION) !=
+          options.end() ||
+      std::find(options.begin(), options.end(), SHARED_CLUSTER_OPTION) !=
           options.end())
     space = shared_space;
+}
+
+static bool ptx_has_option(const ptx_instruction *pI, int option) {
+  const auto &options = pI->get_options();
+  return std::find(options.begin(), options.end(), option) != options.end();
+}
+
+// Reject red/atom forms this simulator does not implement instead of
+// crashing (vector operand with a NULL symbol) or silently mis-executing
+// (red.cas/exch, red.async dropping its mbarrier operand, red.acquire).
+static void reject_unsupported_atom_red(const ptx_instruction *pI,
+                                        bool is_red) {
+  const char *reason = NULL;
+  if (pI->get_vector() != 0)
+    reason = "vector (.v2/.v4) form is not supported";
+  else if (is_red && ptx_has_option(pI, ASYNC_OPTION))
+    reason = "red.async is not supported";
+  else if (is_red && ptx_has_option(pI, ACQUIRE_OPTION))
+    reason = "red.acquire is not a valid PTX red ordering";
+  else if (is_red && (pI->get_atomic() == ATOMIC_CAS ||
+                      pI->get_atomic() == ATOMIC_EXCH ||
+                      pI->get_atomic() == ATOMIC_POPC))
+    reason = "red.cas/exch/popc are not valid PTX red operations";
+  if (reason == NULL) return;
+  fprintf(stderr, "GPGPU-Sim PTX: ERROR (%s:%u) %s: %s\n",
+          pI->source_file(), pI->source_line(),
+          is_red ? "red" : "atom", reason);
+  fflush(stderr);
+  fflush(stdout);
+  abort();
 }
 
 static bool dsm_note_fabric(ptx_thread_info *thread, const ptx_instruction *pI,
@@ -1368,7 +1402,11 @@ void bar_callback(const inst_t *inst, ptx_thread_info *thread) {
   thread->set_operand_value(dst, data, pI->get_type(), thread, pI);
 }
 
-void atom_callback(const inst_t *inst, ptx_thread_info *thread) {
+// Shared read-modify-write for atom and red. Operand layout differs:
+//   atom.space.op.type d, [a], b[, c];   (d receives the old value)
+//   red.space.op.type [a], b;            (no return value)
+void atom_red_callback(const inst_t *inst, ptx_thread_info *thread,
+                       bool is_red) {
   const ptx_instruction *pI = dynamic_cast<const ptx_instruction *>(inst);
 
   // "Decode" the output type
@@ -1385,17 +1423,19 @@ void atom_callback(const inst_t *inst, ptx_thread_info *thread) {
 
   bool data_ready = false;
 
-  // Get operand info of sources and destination
-  const operand_info &dst = pI->dst();    // d
-  const operand_info &src1 = pI->src1();  // a
-  const operand_info &src2 = pI->src2();  // b
+  // Get operand info of sources and destination. For red the address is
+  // the destination (memory) operand and the value is src1; there is no
+  // result register.
+  const operand_info &dst = pI->dst();              // atom: d, red: [a]
+  const operand_info &src1 = is_red ? dst : pI->src1();  // a
+  const operand_info &src2 = is_red ? pI->src1() : pI->src2();  // b
 
   // Get operand values
   src1_data = thread->get_operand_value(src1, src1, to_type, thread, 1);  // a
-  if (dst.get_symbol()->type()) {
+  if (!is_red && dst.get_symbol()->type()) {
     src2_data = thread->get_operand_value(src2, dst, to_type, thread, 1);  // b
   } else {
-    // This is the case whent he first argument (dest) is '_'
+    // atom with dest '_', or red (no dest register)
     src2_data = thread->get_operand_value(src2, src1, to_type, thread, 1);  // b
   }
 
@@ -1417,7 +1457,7 @@ void atom_callback(const inst_t *inst, ptx_thread_info *thread) {
   // Copy value pointed to in operand 'a' into register 'd'
   // (i.e. copy src1_data to dst)
   mem->read(effective_address, size / 8, &data.s64);
-  if (dst.get_symbol()->type()) {
+  if (!is_red && dst.get_symbol()->type()) {
     thread->set_operand_value(dst, data, to_type, thread,
                               pI);  // Write value into register 'd'
   }
@@ -1436,6 +1476,12 @@ void atom_callback(const inst_t *inst, ptx_thread_info *thread) {
           break;
         case S32_TYPE:
           op_result.s32 = data.s32 & src2_data.s32;
+          data_ready = true;
+          break;
+        case B64_TYPE:
+        case U64_TYPE:
+        case S64_TYPE:
+          op_result.u64 = data.u64 & src2_data.u64;
           data_ready = true;
           break;
         default:
@@ -1461,6 +1507,12 @@ void atom_callback(const inst_t *inst, ptx_thread_info *thread) {
           op_result.s32 = data.s32 | src2_data.s32;
           data_ready = true;
           break;
+        case B64_TYPE:
+        case U64_TYPE:
+        case S64_TYPE:
+          op_result.u64 = data.u64 | src2_data.u64;
+          data_ready = true;
+          break;
         default:
           printf(
               "Execution error: type mismatch (%x) with instruction\natom.OR "
@@ -1482,6 +1534,12 @@ void atom_callback(const inst_t *inst, ptx_thread_info *thread) {
           break;
         case S32_TYPE:
           op_result.s32 = data.s32 ^ src2_data.s32;
+          data_ready = true;
+          break;
+        case B64_TYPE:
+        case U64_TYPE:
+        case S64_TYPE:
+          op_result.u64 = data.u64 ^ src2_data.u64;
           data_ready = true;
           break;
         default:
@@ -1563,7 +1621,9 @@ void atom_callback(const inst_t *inst, ptx_thread_info *thread) {
           data_ready = true;
           break;
         case S32_TYPE:
-          op_result.s32 = data.s32 + src2_data.s32;
+          // Unsigned arithmetic: signed overflow would be C++ UB; PTX
+          // wraps modulo 2^32.
+          op_result.u32 = data.u32 + src2_data.u32;
           data_ready = true;
           break;
         case U64_TYPE:
@@ -1574,10 +1634,68 @@ void atom_callback(const inst_t *inst, ptx_thread_info *thread) {
           op_result.f32 = data.f32 + src2_data.f32;
           data_ready = true;
           break;
+        case F64_TYPE:
+          op_result.f64 = data.f64 + src2_data.f64;
+          data_ready = true;
+          break;
+        case F16_TYPE:
+          op_result.u16 = f16_bits_from_f32(
+              f32_from_f16_bits(data.u16) + f32_from_f16_bits(src2_data.u16),
+              RN_OPTION);
+          data_ready = true;
+          break;
+        case BF16_TYPE: {
+          auto bf16_to_f32 = [](uint16_t bits) {
+            uint32_t wide = static_cast<uint32_t>(bits) << 16;
+            float value;
+            memcpy(&value, &wide, sizeof(value));
+            return value;
+          };
+          float sum = bf16_to_f32(data.u16) + bf16_to_f32(src2_data.u16);
+          uint32_t wide;
+          memcpy(&wide, &sum, sizeof(wide));
+          // Round to nearest even into bf16.
+          uint32_t rounding_bias = ((wide >> 16) & 1u) + 0x7fffu;
+          op_result.u16 = static_cast<uint16_t>((wide + rounding_bias) >> 16);
+          data_ready = true;
+          break;
+        }
+        case F16X2_TYPE:
+        case BF16X2_TYPE: {
+          // Packed pair add (red.add.noftz.f16x2 / .bf16x2 and atom form).
+          uint32_t result = 0;
+          for (int half_idx = 0; half_idx < 2; ++half_idx) {
+            uint16_t a = static_cast<uint16_t>(data.u32 >> (16 * half_idx));
+            uint16_t b =
+                static_cast<uint16_t>(src2_data.u32 >> (16 * half_idx));
+            uint16_t lane;
+            if (to_type == F16X2_TYPE) {
+              lane = f16_bits_from_f32(
+                  f32_from_f16_bits(a) + f32_from_f16_bits(b), RN_OPTION);
+            } else {
+              auto bf16_to_f32 = [](uint16_t bits) {
+                uint32_t wide = static_cast<uint32_t>(bits) << 16;
+                float value;
+                memcpy(&value, &wide, sizeof(value));
+                return value;
+              };
+              float sum = bf16_to_f32(a) + bf16_to_f32(b);
+              uint32_t wide;
+              memcpy(&wide, &sum, sizeof(wide));
+              uint32_t rounding_bias = ((wide >> 16) & 1u) + 0x7fffu;
+              lane = static_cast<uint16_t>((wide + rounding_bias) >> 16);
+            }
+            result |= static_cast<uint32_t>(lane) << (16 * half_idx);
+          }
+          op_result.u32 = result;
+          data_ready = true;
+          break;
+        }
         default:
           printf(
-              "Execution error: type mismatch with instruction\natom.ADD only "
-              "accepts u32, s32, u64, and f32\n");
+              "Execution error: type mismatch with instruction\natom/red.ADD "
+              "only accepts u32, s32, u64, f32, f64, f16, bf16, f16x2, and "
+              "bf16x2\n");
           assert(0);
           break;
       }
@@ -1693,11 +1811,20 @@ void atom_callback(const inst_t *inst, ptx_thread_info *thread) {
   }
 }
 
+void atom_callback(const inst_t *inst, ptx_thread_info *thread) {
+  atom_red_callback(inst, thread, false);
+}
+
+void red_callback(const inst_t *inst, ptx_thread_info *thread) {
+  atom_red_callback(inst, thread, true);
+}
+
 // atom_impl will now result in a callback being called in mem_ctrl_pop
 // (gpu-sim.c)
 void atom_impl(const ptx_instruction *pI, ptx_thread_info *thread) {
   // SYNTAX
   // atom.space.operation.type d, a, b[, c]; (now read in callback)
+  reject_unsupported_atom_red(pI, false);
 
   // obtain memory space of the operation
   memory_space_t space = pI->get_space();
@@ -5567,7 +5694,49 @@ void rcp_impl(const ptx_instruction *pI, ptx_thread_info *thread) {
 }
 
 void red_impl(const ptx_instruction *pI, ptx_thread_info *thread) {
-  inst_not_implemented(pI);
+  // SYNTAX
+  // red{.sem}{.scope}.space.operation.type [a], b;
+  // Like atom without the returned old value; the read-modify-write runs
+  // in red_callback when the memory request completes.
+  reject_unsupported_atom_red(pI, true);
+  memory_space_t space = pI->get_space();
+  normalize_scoped_shared_space(space, pI);
+
+  const operand_info &addr = pI->dst();
+  unsigned i_type = pI->get_type();
+  ptx_reg_t addr_data;
+  addr_data = thread->get_operand_value(addr, addr, i_type, thread, 1);
+  addr_t effective_address = addr_data.u64;
+
+  if (space == undefined_space) space = generic_space;
+  if (space == shared_space && effective_address < SHARED_GENERIC_START)
+    effective_address &= 0x00000000FFFFFFFFULL;
+  memory_space *mem = NULL;
+  decode_space(space, thread, addr, mem, effective_address);
+  (void)mem;
+  assert(space == global_space || space == shared_space);
+
+  if (thread->m_dsm_remote) {
+    char message[256];
+    snprintf(message, sizeof(message),
+             "GPGPU-Sim PTX: ERROR (%s:%u) red to a peer CTA shared window "
+             "is not supported\n",
+             pI->source_file(), pI->source_line());
+    fprintf(stderr, "%s", message);
+    fflush(stderr);
+    fflush(stdout);
+    if (!flash_gpgpu_sim::observe_cluster_fatal(message)) abort();
+    thread->m_last_effective_address = effective_address;
+    thread->m_last_memory_space = space;
+    thread->m_last_dram_callback.function = NULL;
+    thread->m_last_dram_callback.instruction = NULL;
+    return;
+  }
+
+  thread->m_last_effective_address = effective_address;
+  thread->m_last_memory_space = space;
+  thread->m_last_dram_callback.function = red_callback;
+  thread->m_last_dram_callback.instruction = pI;
 }
 
 void rem_impl(const ptx_instruction *pI, ptx_thread_info *thread) {
@@ -7430,9 +7599,14 @@ void xor_impl(const ptx_instruction *pI, ptx_thread_info *thread) {
 }
 
 void inst_not_implemented(const ptx_instruction *pI) {
-  printf(
-      "GPGPU-Sim PTX: ERROR (%s:%u) instruction \"%s\" not (yet) implemented\n",
-      pI->source_file(), pI->source_line(), pI->get_opcode_cstr());
+  // stderr, not buffered stdout: abort() discards unflushed stdout, which
+  // made unimplemented instructions fail silently.
+  fprintf(stderr,
+          "GPGPU-Sim PTX: ERROR (%s:%u) instruction \"%s\" not (yet) "
+          "implemented\n",
+          pI->source_file(), pI->source_line(), pI->get_opcode_cstr());
+  fflush(stderr);
+  fflush(stdout);
   abort();
 }
 
