@@ -871,6 +871,21 @@ void sort_int_vector(std::vector<int> &values) {
   std::sort(values.begin(), values.end());
 }
 
+// Two caller-local copies of one PTX device function carry the same guide
+// evidence when their PTX-line/opcode sequences match. SASS offsets differ
+// per copy and do not affect anchor selection.
+bool sass_ptxline_guides_equivalent(const sass_ptxline_function_t &a,
+                                    const sass_ptxline_function_t &b) {
+  if (a.insts.size() != b.insts.size())
+    return false;
+  for (std::size_t i = 0; i < a.insts.size(); ++i) {
+    if (a.insts[i].ptx_line != b.insts[i].ptx_line ||
+        a.insts[i].opcode != b.insts[i].opcode)
+      return false;
+  }
+  return true;
+}
+
 const sass_ptxline_function_t *
 select_sass_ptxline_function(const sass_ptxline_file_t &guides,
                              const std::string &function_name,
@@ -887,6 +902,13 @@ select_sass_ptxline_function(const sass_ptxline_file_t &guides,
       return &(*it);
   }
 
+  // ptxas clones a callable device function into each caller under a local
+  // $caller$callee symbol (libdevice helpers such as
+  // __internal_trig_reduction_slowpathd are the common case), so one PTX
+  // function can have several local SASS copies. Identical copies are
+  // interchangeable guides; copies that were scheduled differently per
+  // caller give no unique evidence and are reported ambiguous so the
+  // caller can fall back to plain reorder for this function.
   const std::string local_suffix = "$" + function_name;
   const sass_ptxline_function_t *local = NULL;
   for (std::vector<sass_ptxline_function_t>::const_iterator it =
@@ -895,9 +917,12 @@ select_sass_ptxline_function(const sass_ptxline_file_t &guides,
     if (it->insts.empty() || !string_ends_with(it->name, local_suffix))
       continue;
     if (local != NULL) {
-      if (ambiguous_local != NULL)
-        *ambiguous_local = true;
-      return NULL;
+      if (!sass_ptxline_guides_equivalent(*local, *it)) {
+        if (ambiguous_local != NULL)
+          *ambiguous_local = true;
+        return NULL;
+      }
+      continue;
     }
     local = &(*it);
   }
@@ -3919,22 +3944,24 @@ void run_ptx_reorder(function_info *func) {
     bool ambiguous_local = false;
     const sass_ptxline_function_t *sass_func =
         select_sass_ptxline_function(guides, func->m_name, &ambiguous_local);
-    if (sass_func == NULL) {
-      if (ambiguous_local) {
-        ptx_reorder_fatal(
-            "auto full SASS guide '%s' has multiple local SASS functions "
-            "matching PTX function '%s'",
-            func->gpgpu_ctx->ptx_reorder_sass_ptxline_file.c_str(),
-            func->m_name.c_str());
-      }
+    if (sass_func == NULL && !ambiguous_local) {
       ptx_reorder_fatal(
           "auto full SASS guide '%s' has no .text section for function '%s'",
           func->gpgpu_ctx->ptx_reorder_sass_ptxline_file.c_str(),
           func->m_name.c_str());
     }
-    sass_ptxline_guide_storage = build_sass_ptxline_guide(
-        func->m_name, func->m_instructions, *sass_func, rules);
-    if (sass_ptxline_guide_storage.items.empty()) {
+    if (sass_func != NULL) {
+      sass_ptxline_guide_storage = build_sass_ptxline_guide(
+          func->m_name, func->m_instructions, *sass_func, rules);
+    }
+    if (ambiguous_local) {
+      // The guide is scheduling evidence, not a correctness input: with no
+      // unique copy to trust, keep the conservative plain reorder for this
+      // function instead of aborting the whole module load.
+      printf("GPGPU-Sim PTX: SASS PTX-line guide function '%s': multiple "
+             "local SASS copies differ; using plain reorder\n",
+             func->m_name.c_str());
+    } else if (sass_ptxline_guide_storage.items.empty()) {
       printf("GPGPU-Sim PTX: SASS PTX-line guide function '%s': no "
              "rule-covered anchors; using plain reorder\n",
              func->m_name.c_str());
