@@ -239,47 +239,67 @@ static bool tcgen05_read_enable_input_d(const operand_info &op,
   return value.u32 != 0;
 }
 
-static std::vector<uint16_t> tcgen05_read_shared_f16_linearized(
-    const flash_gpgpu_sim::tcgen05_shared_descriptor_t &desc, uint32_t nelem,
+// Gather an (mn_dim x k_dim) f16/bf16 operand from shared memory through
+// its matrix descriptor, honoring the canonical layout (swizzle mode,
+// LBO/SBO, major-ness). Values are returned in the indexing
+// tcgen05_mma_f16_compute_words expects operands in their stored
+// orientation: A transposed / B non-transposed are k-first in the vector
+// (index k * mn_dim + mn), A non-transposed / B transposed are mn-first
+// (index mn * k_dim + k). vector_k_first selects between the two.
+static std::vector<uint16_t> tcgen05_read_shared_f16_matrix(
+    const flash_gpgpu_sim::tcgen05_shared_descriptor_t &desc, uint32_t mn_dim,
+    uint32_t k_dim, bool mn_major, bool vector_k_first,
     ptx_thread_info *thread) {
-  assert(!desc.leading_dimension_absolute &&
-         "TCGen05 MMA absolute leading-dimension mode is not implemented");
-
-  if (GPTRACE_CORE(TCGEN05, thread->get_hw_sid()) && desc.swizzle_mode != 0) {
+  if (GPTRACE_CORE(TCGEN05, thread->get_hw_sid())) {
     GPPRINTF_GPU_CORE(thread->get_gpu(), thread->get_hw_sid(), TCGEN05,
-                      "shared_desc swizzle=%u linearized start=%u "
-                      "nelem=%u\n",
-                      desc.swizzle_mode, desc.start_address, nelem);
+                      "shared_desc swizzle=%u start=%u lbo=%u sbo=%u "
+                      "mn=%u k=%u mn_major=%u\n",
+                      desc.swizzle_mode, desc.start_address,
+                      desc.leading_dimension_byte_offset,
+                      desc.stride_dimension_byte_offset, mn_dim, k_dim,
+                      mn_major ? 1 : 0);
   }
 
-  // Minimal functional path for CuTeDSL-generated FA4 smoke. The detailed
-  // Blackwell shared-memory swizzle is not modeled yet.
-  std::vector<uint16_t> values(nelem, 0);
-  for (uint32_t i = 0; i < nelem; ++i) {
-    thread->m_shared_mem->read(desc.start_address + i * sizeof(uint16_t),
-                               sizeof(uint16_t), &values[i]);
+  std::vector<uint16_t> values(mn_dim * k_dim, 0);
+  for (uint32_t mn = 0; mn < mn_dim; ++mn) {
+    for (uint32_t k = 0; k < k_dim; ++k) {
+      const uint32_t address = flash_gpgpu_sim::tcgen05_shared_matrix_address(
+          desc, mn, k, mn_major, sizeof(uint16_t));
+      uint16_t value = 0;
+      thread->m_shared_mem->read(address, sizeof(uint16_t), &value);
+      values[vector_k_first ? k * mn_dim + mn : mn * k_dim + k] = value;
+    }
   }
   return values;
 }
 
-static std::vector<uint32_t> tcgen05_read_shared_words_linearized(
+// Gather a tcgen05.cp source matrix (rows x words_per_row 32-bit words)
+// from shared memory through its matrix descriptor. The copy shape is in
+// 128-bit elements and the source uses the K-major canonical layout, as
+// for a shared-memory A operand. Values are returned row-major by word.
+static std::vector<uint32_t> tcgen05_read_shared_words_matrix(
     const flash_gpgpu_sim::tcgen05_shared_descriptor_t &desc, uint32_t rows,
-    uint32_t words_per_row, ptx_thread_info *thread) {
-  assert(!desc.leading_dimension_absolute &&
-         "TCGen05 CP absolute leading-dimension mode is not implemented");
-
-  if (GPTRACE_CORE(TCGEN05, thread->get_hw_sid()) && desc.swizzle_mode != 0) {
+    uint32_t words_per_row, ptx_thread_info *thread, uint32_t row_stride = 1) {
+  if (GPTRACE_CORE(TCGEN05, thread->get_hw_sid())) {
     GPPRINTF_GPU_CORE(thread->get_gpu(), thread->get_hw_sid(), TCGEN05,
-                      "cp shared_desc swizzle=%u linearized start=%u "
+                      "cp shared_desc swizzle=%u start=%u lbo=%u sbo=%u "
                       "rows=%u row_words=%u\n",
-                      desc.swizzle_mode, desc.start_address, rows,
-                      words_per_row);
+                      desc.swizzle_mode, desc.start_address,
+                      desc.leading_dimension_byte_offset,
+                      desc.stride_dimension_byte_offset, rows, words_per_row);
   }
 
   std::vector<uint32_t> values(rows * words_per_row, 0);
-  for (uint32_t i = 0; i < values.size(); ++i) {
-    thread->m_shared_mem->read(desc.start_address + i * sizeof(uint32_t),
-                               sizeof(uint32_t), &values[i]);
+  for (uint32_t row = 0; row < rows; ++row) {
+    for (uint32_t word = 0; word < words_per_row; ++word) {
+      const uint32_t byte_column = word * sizeof(uint32_t);
+      const uint32_t address = flash_gpgpu_sim::tcgen05_shared_matrix_address(
+                                   desc, row * row_stride, byte_column / 16,
+                                   /*mn_major=*/false, /*element_bytes=*/16) +
+                               byte_column % 16;
+      thread->m_shared_mem->read(address, sizeof(uint32_t),
+                                 &values[row * words_per_row + word]);
+    }
   }
   return values;
 }
@@ -452,11 +472,13 @@ void handle_tcgen05_mma_inst(const ptx_instruction *pI,
   } else {
     flash_gpgpu_sim::tcgen05_shared_descriptor_t a_desc =
         flash_gpgpu_sim::tcgen05_decode_shared_descriptor(a_desc_value);
-    a_values = tcgen05_read_shared_f16_linearized(
-        a_desc, mma_desc.m * mma_desc.k, thread);
+    a_values = tcgen05_read_shared_f16_matrix(
+        a_desc, mma_desc.m, mma_desc.k, mma_desc.transpose_a,
+        /*vector_k_first=*/mma_desc.transpose_a, thread);
   }
-  std::vector<uint16_t> b_values = tcgen05_read_shared_f16_linearized(
-      b_desc, mma_desc.k * mma_desc.n, thread);
+  std::vector<uint16_t> b_values = tcgen05_read_shared_f16_matrix(
+      b_desc, mma_desc.n, mma_desc.k, mma_desc.transpose_b,
+      /*vector_k_first=*/!mma_desc.transpose_b, thread);
 
   std::vector<uint32_t> input_d;
   if (enable_input_d) {
@@ -559,8 +581,15 @@ void handle_tcgen05_cp_inst(const ptx_instruction *pI,
   uint64_t src_desc_value = tcgen05_read_u64_operand(pI, thread, 1).u64;
   flash_gpgpu_sim::tcgen05_shared_descriptor_t src_desc =
       flash_gpgpu_sim::tcgen05_decode_shared_descriptor(src_desc_value);
-  std::vector<uint32_t> values = tcgen05_read_shared_words_linearized(
-      src_desc, rows, words_per_row, thread);
+  if (src_desc.swizzle_mode == 1) {
+    std::fprintf(stderr,
+                 "tcgen05.cp with 128B/32B-atomicity swizzle descriptor "
+                 "is not supported\n");
+    std::abort();
+  }
+  const bool subpartition = tcgen05_has_option(pI, TCGEN05_4X256B_OPTION);
+  std::vector<uint32_t> values = tcgen05_read_shared_words_matrix(
+      src_desc, rows, words_per_row, thread, subpartition ? 32 : 1);
 
   flash_gpgpu_sim::tcgen05_tmem_manager_t &manager =
       thread->get_gpu()->get_tcgen05_tmem_manager();
@@ -573,7 +602,17 @@ void handle_tcgen05_cp_inst(const ptx_instruction *pI,
                       thread->get_laneid(), scope.sm_id, scope.cta_id,
                       scope.cta_group, dst_address, rows, words_per_row);
   }
-  manager.write_matrix_words(scope, dst_address, values, rows, words_per_row);
+  if (subpartition) {
+    // .4x256b refreshes TMEM lanes L, L+32, L+64, L+96.
+    for (uint32_t row = 0; row < rows; ++row) {
+      std::vector<uint32_t> lane(values.begin() + row * words_per_row,
+                                 values.begin() + (row + 1) * words_per_row);
+      manager.write_matrix_words(scope, dst_address + (row * 32 << 16), lane, 1,
+                                 words_per_row);
+    }
+  } else {
+    manager.write_matrix_words(scope, dst_address, values, rows, words_per_row);
+  }
 }
 
 void handle_tcgen05_shift_inst(const ptx_instruction *pI,
