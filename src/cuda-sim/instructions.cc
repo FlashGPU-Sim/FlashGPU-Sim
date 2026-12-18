@@ -2717,6 +2717,31 @@ void cnot_impl(const ptx_instruction *pI, ptx_thread_info *thread) {
   thread->set_operand_value(dst, d, i_type, thread, pI);
 }
 
+void copysign_impl(const ptx_instruction *pI, ptx_thread_info *thread) {
+  // copysign.type d, a, b: magnitude of b with the sign bit of a
+  // (PTX ISA operand order is the reverse of C99 copysign(mag, sign)).
+  const operand_info &dst = pI->dst();
+  const unsigned i_type = pI->get_type();
+  ptx_reg_t a = thread->get_operand_value(pI->src1(), dst, i_type, thread, 1);
+  ptx_reg_t b = thread->get_operand_value(pI->src2(), dst, i_type, thread, 1);
+  ptx_reg_t d;
+  d.u64 = 0;
+  switch (i_type) {
+    case F32_TYPE:
+      d.u32 = (b.u32 & 0x7fffffffu) | (a.u32 & 0x80000000u);
+      break;
+    case F64_TYPE:
+    case FF64_TYPE:
+      d.u64 = (b.u64 & 0x7fffffffffffffffull) | (a.u64 & 0x8000000000000000ull);
+      break;
+    default:
+      printf("Execution error: type mismatch with instruction\n");
+      assert(0);
+      break;
+  }
+  thread->set_operand_value(dst, d, i_type, thread, pI);
+}
+
 void cos_impl(const ptx_instruction *pI, ptx_thread_info *thread) {
   ptx_reg_t a, d;
   const operand_info &dst = pI->dst();
@@ -6188,6 +6213,183 @@ void set_impl(const ptx_instruction *pI, ptx_thread_info *thread) {
   }
 
   thread->set_operand_value(dst, data, pI->get_type(), thread, pI);
+}
+
+
+// Snapshot src1 (64-bit) and the active+predicated lane mask for every
+// participating lane before any lane writes the (possibly aliasing)
+// destination or predicate. Reuses the per-warp-instruction shuffle
+// snapshot cache, which core_t resets in execute_warp_inst_t.
+static void snapshot_warp_src1(const ptx_instruction *pI, core_t *core,
+                               warp_inst_t inst, unsigned tid) {
+  if (core->shuffle_sources_valid()) return;
+  uint32_t pred_mask = 0;
+  for (unsigned lane = 0; lane < core->get_warp_size(); ++lane) {
+    core->shuffle_sources()[lane] = 0;
+    if (!inst.active(lane)) continue;
+    auto *source = core->get_thread_info()[tid + lane];
+    if (!source->predicate_allows(*pI)) continue;
+    pred_mask |= 1u << lane;
+    // dstInfo only steers 128-bit operand handling; a vector destination
+    // (match.all mask|pred) would misroute the scalar src1 read, so pass
+    // src1 itself in that case.
+    const operand_info &dst_info =
+        pI->dst().is_vector() ? pI->src1() : pI->dst();
+    core->shuffle_sources()[lane] =
+        source->get_operand_value(pI->src1(), dst_info, pI->get_type(),
+                                  source, 1)
+            .u64;
+  }
+  core->set_shuffle_pred_mask(pred_mask);
+  core->mark_shuffle_sources_valid();
+}
+
+static unsigned warp_base_tid(core_t *core, warp_inst_t inst) {
+  return (core->get_gpu()->is_functional_sim() ? inst.warp_id_func()
+                                               : inst.warp_id()) *
+         core->get_warp_size();
+}
+
+// redux.sync.op.type d, a, membermask;
+// Warp-collective reduction over the lanes named by membermask (PTX ISA,
+// redux.sync). The result is broadcast to every participating lane.
+void redux_impl(const ptx_instruction *pI, core_t *core, warp_inst_t inst) {
+  const unsigned tid = warp_base_tid(core, inst);
+  snapshot_warp_src1(pI, core, inst, tid);
+  const int lane = inst.current_lane();
+  ptx_thread_info *thread = core->get_thread_info()[tid + lane];
+  const unsigned membermask =
+      thread->get_operand_value(pI->src2(), pI->src2(), U32_TYPE, thread, 1)
+          .u32;
+  const uint32_t participants = membermask & core->shuffle_pred_mask();
+
+  int op = -1;
+  bool abs_opt = false;
+  bool nan_opt = false;
+  for (int option : pI->get_options()) {
+    if (option == ATOMIC_ADD || option == ATOMIC_MIN ||
+        option == ATOMIC_MAX || option == ATOMIC_AND ||
+        option == ATOMIC_OR || option == ATOMIC_XOR)
+      op = option;
+    if (option == ABS_OPTION) abs_opt = true;
+    if (option == NAN_OPTION) nan_opt = true;
+  }
+  const unsigned i_type = pI->get_type();
+  ptx_reg_t data;
+  data.u64 = 0;
+  bool first = true;
+  for (unsigned peer = 0; peer < core->get_warp_size(); ++peer) {
+    if (!(participants & (1u << peer))) continue;
+    uint32_t v = static_cast<uint32_t>(core->shuffle_sources()[peer]);
+    if (abs_opt && i_type == F32_TYPE) v &= 0x7fffffffu;
+    if (first) {
+      data.u32 = v;
+      first = false;
+      continue;
+    }
+    switch (op) {
+      case ATOMIC_ADD:
+        if (i_type == F32_TYPE) {
+          float a, b;
+          memcpy(&a, &data.u32, sizeof(a));
+          memcpy(&b, &v, sizeof(b));
+          a += b;
+          memcpy(&data.u32, &a, sizeof(a));
+        } else {
+          data.u32 += v;
+        }
+        break;
+      case ATOMIC_MIN:
+      case ATOMIC_MAX: {
+        const bool is_min = (op == ATOMIC_MIN);
+        if (i_type == F32_TYPE) {
+          float a, b;
+          memcpy(&a, &data.u32, sizeof(a));
+          memcpy(&b, &v, sizeof(b));
+          if (nan_opt && (std::isnan(a) || std::isnan(b))) {
+            data.u32 = 0x7fc00000u;  // canonical quiet NaN
+          } else if (a == b && a == 0.0f) {
+            // PTX: +0.0 > -0.0 for min/max.
+            data.u32 = is_min ? (data.u32 | v) : (data.u32 & v);
+          } else {
+            a = is_min ? fminf(a, b) : fmaxf(a, b);
+            memcpy(&data.u32, &a, sizeof(a));
+          }
+        } else if (i_type == S32_TYPE) {
+          data.s32 = is_min ? std::min(data.s32, static_cast<int32_t>(v))
+                            : std::max(data.s32, static_cast<int32_t>(v));
+        } else {
+          data.u32 = is_min ? std::min(data.u32, v) : std::max(data.u32, v);
+        }
+        break;
+      }
+      case ATOMIC_AND:
+        data.u32 &= v;
+        break;
+      case ATOMIC_OR:
+        data.u32 |= v;
+        break;
+      case ATOMIC_XOR:
+        data.u32 ^= v;
+        break;
+      default:
+        printf("GPGPU-Sim PTX: ERROR: unsupported redux.sync operation\n");
+        assert(0);
+    }
+  }
+  if (i_type == F32_TYPE && nan_opt) {
+    float a;
+    memcpy(&a, &data.u32, sizeof(a));
+    if (std::isnan(a)) data.u32 = 0x7fc00000u;
+  }
+  thread->set_operand_value(pI->dst(), data, i_type, thread, pI);
+}
+
+// match.any.sync.type d, a, membermask;
+// match.all.sync.type d[|p], a, membermask;
+// For match.any, d is the mask of participating membermask lanes whose a
+// equals this lane's a. For match.all, d is the participating mask and p
+// is true when every participating lane has the same a; otherwise d = 0
+// and p is false (PTX ISA, match.sync).
+void match_impl(const ptx_instruction *pI, core_t *core, warp_inst_t inst) {
+  const unsigned tid = warp_base_tid(core, inst);
+  snapshot_warp_src1(pI, core, inst, tid);
+  const int lane = inst.current_lane();
+  ptx_thread_info *thread = core->get_thread_info()[tid + lane];
+  const unsigned membermask =
+      thread->get_operand_value(pI->src2(), pI->src2(), U32_TYPE, thread, 1)
+          .u32;
+  const uint32_t participants = membermask & core->shuffle_pred_mask();
+  const uint64_t mine = core->shuffle_sources()[lane];
+  const std::list<int> options = pI->get_options();
+  const bool all_mode =
+      std::find(options.begin(), options.end(), ALL_OPTION) != options.end();
+
+  uint32_t matches = 0;
+  for (unsigned peer = 0; peer < core->get_warp_size(); ++peer) {
+    if (!(participants & (1u << peer))) continue;
+    if (core->shuffle_sources()[peer] == mine) matches |= 1u << peer;
+  }
+
+  const operand_info &dst = pI->dst();
+  uint32_t result = matches;
+  bool all_match = (matches == participants);
+  if (all_mode) result = all_match ? participants : 0;
+  if (dst.is_vector()) {
+    // match.all mask|predicate; PTXPlus predicate 0=true, 1=false,
+    // matching shfl_impl. Either element may be the sink "_".
+    if (!dst.vector_element_is_sink(0))
+      thread->set_reg(dst.vec_symbol(0), result);
+    if (!dst.vector_element_is_sink(1)) {
+      ptx_reg_t pred;
+      pred.pred = all_match ? 0 : 1;
+      thread->set_reg(dst.vec_symbol(1), pred);
+    }
+  } else {
+    ptx_reg_t data;
+    data.u32 = result;
+    thread->set_operand_value(dst, data, U32_TYPE, thread, pI);
+  }
 }
 
 void shfl_impl(const ptx_instruction *pI, core_t *core, warp_inst_t inst) {

@@ -1689,7 +1689,9 @@ class core_t {
   // source image even when destination and source alias. Scratch is per core,
   // reset for each warp instruction, and never shared between host workers.
   bool shuffle_sources_valid() const { return m_shuffle_sources_valid; }
-  uint32_t *shuffle_sources() { return m_shuffle_sources; }
+  uint64_t *shuffle_sources() { return m_shuffle_sources; }
+  uint32_t shuffle_pred_mask() const { return m_shuffle_pred_mask; }
+  void set_shuffle_pred_mask(uint32_t mask) { m_shuffle_pred_mask = mask; }
   void mark_shuffle_sources_valid() { m_shuffle_sources_valid = true; }
   void and_reduction(unsigned ctaid, unsigned barid, bool value) {
     begin_reduction(ctaid, barid, 1);
@@ -1727,7 +1729,8 @@ class core_t {
   class ptx_thread_info **m_thread;
   unsigned m_warp_size;
   unsigned m_warp_count;
-  uint32_t m_shuffle_sources[MAX_WARP_SIZE]{};
+  uint64_t m_shuffle_sources[MAX_WARP_SIZE]{};
+  uint32_t m_shuffle_pred_mask = 0;
   bool m_shuffle_sources_valid = false;
   unsigned reduction_storage[MAX_CTA_PER_SHADER][MAX_BARRIERS_PER_CTA];
   bool reduction_active[MAX_CTA_PER_SHADER][MAX_BARRIERS_PER_CTA];
