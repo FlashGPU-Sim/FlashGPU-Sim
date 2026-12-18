@@ -102,6 +102,7 @@
  * the above Disclaimer and U.S. Government End Users Notice.
  */
 
+#include <mutex>
 #include <assert.h>
 #include <cctype>
 #include "ptx_image_select.h"
@@ -202,6 +203,13 @@ struct cudaArray {
 #endif /* !__dv */
 
 cudaError_t g_last_cudaError = cudaSuccess;
+
+// Barrier address for the next cooperative launch, consumed by
+// cudaLaunchInternal. cooperative_groups::grid_group::sync reads it from
+// %envreg1/%envreg2 and traps when it is zero.
+static unsigned long long g_pending_coop_barrier = 0;
+extern "C" void erase_stream_attributes(cudaStream_t stream);
+extern "C" cudaError_t alloc_coop_barrier();
 
 void register_ptx_function(const char *name, function_info *impl) {
   // no longer need this
@@ -1317,6 +1325,11 @@ cudaError_t cudaLaunchInternal(const char *hostFun,
     grid = ctx->api->gpgpu_cuda_ptx_sim_init_grid(
         hostFun, config.get_args(), config.grid_dim(), config.block_dim(),
         context, stream ? stream->get_uid() : 0);
+  }
+
+  if (g_pending_coop_barrier) {
+    grid->set_coop_barrier_addr(g_pending_coop_barrier);
+    g_pending_coop_barrier = 0;
   }
 
   if (cluster_launch) {
@@ -2631,6 +2644,7 @@ __host__ cudaError_t CUDARTAPI cudaStreamDestroyInternal(
   // stream_manager from spinning forever to destroy non-empty streams without
   // making any forward progress.
   stream->synchronize();
+  erase_stream_attributes(stream);
   ctx->the_gpgpusim->g_stream_manager->destroy_stream(stream);
 #endif
   return g_last_cudaError = cudaSuccess;
@@ -3514,6 +3528,108 @@ __host__ cudaError_t CUDARTAPI cudaLaunchKernel(const char *hostFun,
  *                                                                              *
  *                                                                              *
  *******************************************************************************/
+
+
+// Cooperative launch: the simulator co-schedules CTAs through the normal
+// launch path. Grid-wide synchronization (cooperative_groups grid.sync)
+// uses a zero-initialized sense-reversing barrier in global memory whose
+// address the kernel reads from %envreg1/%envreg2, as on hardware.
+// Residency limits of a real cooperative launch are not enforced.
+cudaError_t alloc_coop_barrier() {
+  // One 8-byte barrier per cooperative launch. It is intentionally not
+  // freed: kernel completion has no teardown hook here, and reusing a
+  // barrier across launches would race with a still-running grid.
+  void *barrier = NULL;
+  cudaError_t err = cudaMallocInternal(&barrier, 8);
+  if (err != cudaSuccess) return err;
+  err = cudaMemsetInternal(barrier, 0, 8);
+  if (err != cudaSuccess) return err;
+  g_pending_coop_barrier = (unsigned long long)barrier;
+  return cudaSuccess;
+}
+
+__host__ cudaError_t CUDARTAPI cudaLaunchCooperativeKernel(
+    const void *func, dim3 gridDim, dim3 blockDim, void **args,
+    size_t sharedMem, cudaStream_t stream) {
+  cudaError_t err = alloc_coop_barrier();
+  if (err != cudaSuccess) return err;
+  err = cudaLaunchKernelInternal((const char *)func, gridDim, blockDim,
+                                 (const void **)args, sharedMem, stream);
+  g_pending_coop_barrier = 0;  // consumed, or stale after an error return
+  return err;
+}
+
+__host__ cudaError_t CUDARTAPI cudaLaunchCooperativeKernel_ptsz(
+    const void *func, dim3 gridDim, dim3 blockDim, void **args,
+    size_t sharedMem, cudaStream_t stream) {
+  return cudaLaunchCooperativeKernel(func, gridDim, blockDim, args, sharedMem,
+                                     stream);
+}
+
+// Stream attributes (e.g. the L2 access-policy window) are recorded and
+// read back; they do not change scheduling in the simulator.
+namespace {
+std::map<std::pair<cudaStream_t, int>, cudaStreamAttrValue> &
+stream_attributes() {
+  static std::map<std::pair<cudaStream_t, int>, cudaStreamAttrValue> attrs;
+  return attrs;
+}
+std::mutex &stream_attributes_mutex() {
+  static std::mutex mutex;
+  return mutex;
+}
+cudaStream_t normalize_stream(cudaStream_t stream) {
+  return stream == cudaStreamLegacy ? nullptr : stream;
+}
+}  // namespace
+
+void erase_stream_attributes(cudaStream_t stream) {
+  std::lock_guard<std::mutex> lock(stream_attributes_mutex());
+  auto &attrs = stream_attributes();
+  for (auto it = attrs.begin(); it != attrs.end();) {
+    if (it->first.first == normalize_stream(stream))
+      it = attrs.erase(it);
+    else
+      ++it;
+  }
+}
+
+__host__ cudaError_t CUDARTAPI cudaStreamSetAttribute(
+    cudaStream_t hStream, cudaStreamAttrID attr,
+    const cudaStreamAttrValue *value) {
+  if (!value) return g_last_cudaError = cudaErrorInvalidValue;
+  std::lock_guard<std::mutex> lock(stream_attributes_mutex());
+  stream_attributes()[std::make_pair(normalize_stream(hStream),
+                                     (int)attr)] = *value;
+  return g_last_cudaError = cudaSuccess;
+}
+
+__host__ cudaError_t CUDARTAPI cudaStreamSetAttribute_ptsz(
+    cudaStream_t hStream, cudaStreamAttrID attr,
+    const cudaStreamAttrValue *value) {
+  return cudaStreamSetAttribute(hStream, attr, value);
+}
+
+__host__ cudaError_t CUDARTAPI cudaStreamGetAttribute(
+    cudaStream_t hStream, cudaStreamAttrID attr,
+    cudaStreamAttrValue *value_out) {
+  if (!value_out) return g_last_cudaError = cudaErrorInvalidValue;
+  std::lock_guard<std::mutex> lock(stream_attributes_mutex());
+  auto it = stream_attributes().find(
+      std::make_pair(normalize_stream(hStream), (int)attr));
+  if (it == stream_attributes().end()) {
+    memset(value_out, 0, sizeof(*value_out));
+  } else {
+    *value_out = it->second;
+  }
+  return g_last_cudaError = cudaSuccess;
+}
+
+__host__ cudaError_t CUDARTAPI cudaStreamGetAttribute_ptsz(
+    cudaStream_t hStream, cudaStreamAttrID attr,
+    cudaStreamAttrValue *value_out) {
+  return cudaStreamGetAttribute(hStream, attr, value_out);
+}
 
 __host__ cudaError_t CUDARTAPI cudaStreamCreate(cudaStream_t *stream) {
   return cudaStreamCreateInternal(stream);
@@ -8836,6 +8952,12 @@ __host__ cudaError_t CUDARTAPI cudaLaunchKernelExC(
             "PreferredClusterDimension not fully modeled; ignoring\n");
         break;
 #endif
+      case cudaLaunchAttributeCooperative:
+        if (attr.val.cooperative) {
+          cudaError_t err = alloc_coop_barrier();
+          if (err != cudaSuccess) return err;
+        }
+        break;
       case cudaLaunchAttributeIgnore:
         break;
       default:
@@ -8865,7 +8987,9 @@ __host__ cudaError_t CUDARTAPI cudaLaunchKernelExC(
     }
   }
 
-  return cudaLaunchInternal((const char *)func, ctx);
+  cudaError_t err = cudaLaunchInternal((const char *)func, ctx);
+  g_pending_coop_barrier = 0;
+  return err;
 }
 
 __host__ cudaError_t CUDARTAPI _cudaLaunchKernelEx(

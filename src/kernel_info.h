@@ -316,6 +316,15 @@ public:
     m_ctas_per_cluster = 1;
   }
   bool is_cluster_launch() const { return m_is_cluster_launch; }
+
+  // Cooperative-launch grid barrier (cooperative_groups::grid_group::sync
+  // reads its address from %envreg1/%envreg2). Zero for ordinary launches.
+  void set_coop_barrier_addr(unsigned long long addr) {
+    m_coop_barrier_addr = addr;
+  }
+  unsigned long long get_coop_barrier_addr() const {
+    return m_coop_barrier_addr;
+  }
   dim3 get_cluster_dim() const { return m_cluster_dim; }
   unsigned get_ctas_per_cluster() const { return m_ctas_per_cluster; }
 
@@ -342,6 +351,7 @@ public:
 
 private:
   bool m_is_cluster_launch = false;
+  unsigned long long m_coop_barrier_addr = 0;
   dim3 m_cluster_dim = dim3(0, 0, 0);
   unsigned m_ctas_per_cluster = 1;
   unsigned m_open_tb_phys_cluster = (unsigned)-1;
