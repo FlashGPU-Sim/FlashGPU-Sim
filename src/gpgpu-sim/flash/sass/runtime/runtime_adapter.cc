@@ -531,6 +531,31 @@ uint64_t runtime_device_global_address(const void *host, size_t count,
   return s.address + offset;
 }
 
+bool runtime_device_global_query(const void *host, uint64_t *address,
+                                 size_t *size) {
+  auto &r = device_globals();
+  std::lock_guard<std::mutex> lock(r.mutex);
+  const auto found = r.hosts.find(host);
+  if (found == r.hosts.end())
+    return false;
+  if (address)
+    *address = found->second.symbol.address;
+  if (size)
+    *size = static_cast<size_t>(found->second.symbol.size);
+  return true;
+}
+
+bool runtime_device_global_contains(uint64_t addr) {
+  auto &r = device_globals();
+  std::lock_guard<std::mutex> lock(r.mutex);
+  for (const auto &entry : r.hosts) {
+    const auto &s = entry.second.symbol;
+    if (addr >= s.address && addr - s.address < s.size)
+      return true;
+  }
+  return false;
+}
+
 void relocate_runtime_kernel_globals(kernel &image, const std::string &path) {
   if (image.constant_globals.empty())
     return;

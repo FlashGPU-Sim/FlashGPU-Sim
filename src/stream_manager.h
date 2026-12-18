@@ -102,8 +102,11 @@ class stream_operation {
     m_stream = NULL;
     m_done = true;
   }
+  // Symbol copies: the peer is host memory unless peer_is_device is set, in
+  // which case src/dst holds a device address (cudaMemcpyDeviceToDevice).
   stream_operation(const void *src, const char *symbol, size_t count,
-                   size_t offset, struct CUstream_st *stream) {
+                   size_t offset, struct CUstream_st *stream,
+                   bool peer_is_device = false) {
     m_kernel = NULL;
     m_stream = stream;
     m_type = stream_memcpy_to_symbol;
@@ -111,10 +114,11 @@ class stream_operation {
     m_symbol = symbol;
     m_cnt = count;
     m_offset = offset;
+    m_symbol_peer_is_device = peer_is_device;
     m_done = false;
   }
   stream_operation(const char *symbol, void *dst, size_t count, size_t offset,
-                   struct CUstream_st *stream) {
+                   struct CUstream_st *stream, bool peer_is_device = false) {
     m_kernel = NULL;
     m_stream = stream;
     m_type = stream_memcpy_from_symbol;
@@ -122,6 +126,7 @@ class stream_operation {
     m_symbol = symbol;
     m_cnt = count;
     m_offset = offset;
+    m_symbol_peer_is_device = peer_is_device;
     m_done = false;
   }
   stream_operation(kernel_info_t *kernel, bool sim_mode,
@@ -216,6 +221,7 @@ class stream_operation {
 
   const char *m_symbol;
   size_t m_offset;
+  bool m_symbol_peer_is_device = false;
 
   bool m_sim_mode;
   kernel_info_t *m_kernel;

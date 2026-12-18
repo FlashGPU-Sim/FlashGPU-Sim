@@ -68,6 +68,13 @@ void register_runtime_device_global(unsigned fatbin, const void *host,
                                     ::gpgpu_t *gpu);
 uint64_t runtime_device_global_address(const void *host, size_t count,
                                        size_t offset);
+// Non-fatal variant for cudaGetSymbolAddress/cudaGetSymbolSize: returns
+// false when the host symbol was never registered.
+bool runtime_device_global_query(const void *host, uint64_t *address,
+                                 size_t *size);
+// True when addr falls inside a registered device global. Used to classify
+// cudaMemcpyDefault peers.
+bool runtime_device_global_contains(uint64_t addr);
 void relocate_runtime_kernel_globals(kernel &image, const std::string &path);
 void register_runtime_binary(unsigned fatbin_handle,
                              const std::string &binary_path);

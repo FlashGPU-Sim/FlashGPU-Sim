@@ -148,14 +148,16 @@ bool stream_operation::do_operation(gpgpu_sim *gpu) {
     case stream_memcpy_to_symbol:
       if (g_debug_execution >= 3) printf("memcpy to symbol\n");
       gpu->gpgpu_ctx->func_sim->gpgpu_ptx_sim_memcpy_symbol(
-          m_symbol, m_host_address_src, m_cnt, m_offset, 1, gpu);
+          m_symbol, m_host_address_src, m_cnt, m_offset, 1, gpu,
+          m_symbol_peer_is_device);
       m_stream->record_next_done();
       if (gpu->is_SST_mode()) SST_callback_memcpy_to_symbol_done();
       break;
     case stream_memcpy_from_symbol:
       if (g_debug_execution >= 3) printf("memcpy from symbol\n");
       gpu->gpgpu_ctx->func_sim->gpgpu_ptx_sim_memcpy_symbol(
-          m_symbol, m_host_address_dst, m_cnt, m_offset, 0, gpu);
+          m_symbol, m_host_address_dst, m_cnt, m_offset, 0, gpu,
+          m_symbol_peer_is_device);
       m_stream->record_next_done();
       if (gpu->is_SST_mode()) SST_callback_memcpy_from_symbol_done();
       break;
