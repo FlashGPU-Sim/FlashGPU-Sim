@@ -38,11 +38,27 @@
 
 namespace flash_gpgpu_sim {
 
+namespace {
+
+// Unpack one register of four packed 8-bit MMA inputs. .s8 bytes
+// sign-extend and .u8 bytes zero-extend, per operand.
+void unpack_mma_reg(uint32_t packed, bool is_signed, int32_t *out) {
+  for (unsigned byte = 0; byte < 4; ++byte) {
+    const uint32_t value = (packed >> (byte * 8)) & 0xffu;
+    out[byte] = (is_signed && value >= 0x80u)
+                    ? static_cast<int32_t>(value) - 0x100
+                    : static_cast<int32_t>(value);
+  }
+}
+
+} // namespace
+
 // S8/U8 integer MMA implementation for M16N8K16
 // Implements functional simulation of integer tensor core operations
 void tensor_mma_s8_impl(const ptx_instruction *pI, core_t *core,
                         warp_inst_t inst, int M, int N, int K, bool saturate,
-                        unsigned tid, const operand_info &dst) {
+                        bool a_is_signed, bool b_is_signed, unsigned tid,
+                        const operand_info &dst) {
   // S8/U8 integer MMA implementation for M16N8K16 and M16N8K32
   // Based on PTX ISA spec for integer tensor cores
   //
@@ -63,7 +79,8 @@ void tensor_mma_s8_impl(const ptx_instruction *pI, core_t *core,
   // Matrix A fragment distribution (row-major):
   //   K=16: row = groupID for a[0..3], groupID+8 for a[4..7]
   //         col = (threadID_in_group * 4) + (i & 0x3)
-  //   K=32: row = groupID for a[0..7], groupID+8 for a[8..15]
+  //   K=32: row = groupID for a[0..3] and a[8..11],
+  //               groupID+8 for a[4..7] and a[12..15]
   //         col = (threadID_in_group * 4) + (i & 0x3) for i<8
   //               (threadID_in_group * 4) + (i & 0x3) + 16 for i>=8
   //
@@ -110,10 +127,10 @@ void tensor_mma_s8_impl(const ptx_instruction *pI, core_t *core,
       thread->get_vector_operand_values(src_b, b_regs, 1);
       thread->get_vector_operand_values(src_c, c_regs, 4);
 
-      // Unpack A fragments (8 S8 values packed in 2 U32 registers)
-      int8_t a_vals[8];
-      memcpy(&a_vals[0], &a_regs[0].u32, 4); // a[0..3]
-      memcpy(&a_vals[4], &a_regs[1].u32, 4); // a[4..7]
+      // Unpack A fragments (8 8-bit values packed in 2 U32 registers)
+      int32_t a_vals[8];
+      unpack_mma_reg(a_regs[0].u32, a_is_signed, &a_vals[0]); // a[0..3]
+      unpack_mma_reg(a_regs[1].u32, a_is_signed, &a_vals[4]); // a[4..7]
 
       // A fragment distribution for M16N8K16 (row-major)
       int a_row0 = groupID, a_row1 = groupID + 8;
@@ -129,9 +146,9 @@ void tensor_mma_s8_impl(const ptx_instruction *pI, core_t *core,
         A_mat[a_row1 * K + col] = a_vals[i];
       }
 
-      // Unpack B fragments (4 S8 values packed in 1 U32 register)
-      int8_t b_vals[4];
-      memcpy(&b_vals[0], &b_regs[0].u32, 4);
+      // Unpack B fragments (4 8-bit values packed in 1 U32 register)
+      int32_t b_vals[4];
+      unpack_mma_reg(b_regs[0].u32, b_is_signed, b_vals);
 
       // B fragment distribution for M16N8K16 (column-major)
       int b_col = groupID;
@@ -159,35 +176,29 @@ void tensor_mma_s8_impl(const ptx_instruction *pI, core_t *core,
       thread->get_vector_operand_values(src_b, b_regs, 2);
       thread->get_vector_operand_values(src_c, c_regs, 4);
 
-      // Unpack A fragments (16 S8 values packed in 4 U32 registers)
-      int8_t a_vals[16];
+      // Unpack A fragments (16 8-bit values packed in 4 U32 registers)
+      int32_t a_vals[16];
       for (int i = 0; i < 4; i++) {
-        memcpy(&a_vals[i * 4], &a_regs[i].u32, 4);
+        unpack_mma_reg(a_regs[i].u32, a_is_signed, &a_vals[i * 4]);
       }
 
-      // A fragment distribution for M16N8K32 (row-major)
-      // a[0..7] in row=groupID, a[8..15] in row=groupID+8
-      int a_row0 = groupID, a_row1 = groupID + 8;
+      // A fragment distribution for M16N8K32 (row-major), per the PTX ISA
+      // 8-bit m16n8k32 fragment layout: a[0..3] and a[8..11] are in
+      // row=groupID, a[4..7] and a[12..15] in row=groupID+8. The first
+      // eight elements cover columns [0,16), the last eight [16,32).
       int col_base = threadID_in_group * 4;
 
       // A is row-major: A[row][col] = A[row * K + col]
-      // Place a[0..7] in row=groupID
-      for (int i = 0; i < 8; i++) {
-        int col =
-            (i < 4) ? (col_base + (i & 0x3)) : (col_base + (i & 0x3) + 16);
-        A_mat[a_row0 * K + col] = a_vals[i];
-      }
-      // Place a[8..15] in row=groupID+8
-      for (int i = 8; i < 16; i++) {
-        int col =
-            (i < 12) ? (col_base + (i & 0x3)) : (col_base + (i & 0x3) + 16);
-        A_mat[a_row1 * K + col] = a_vals[i];
+      for (int i = 0; i < 16; i++) {
+        int row = ((i & 0x4) == 0) ? (int)groupID : (int)groupID + 8;
+        int col = col_base + (i & 0x3) + ((i >= 8) ? 16 : 0);
+        A_mat[row * K + col] = a_vals[i];
       }
 
-      // Unpack B fragments (8 S8 values packed in 2 U32 registers)
-      int8_t b_vals[8];
+      // Unpack B fragments (8 8-bit values packed in 2 U32 registers)
+      int32_t b_vals[8];
       for (int i = 0; i < 2; i++) {
-        memcpy(&b_vals[i * 4], &b_regs[i].u32, 4);
+        unpack_mma_reg(b_regs[i].u32, b_is_signed, &b_vals[i * 4]);
       }
 
       // B fragment distribution for M16N8K32 (column-major)
@@ -269,8 +280,9 @@ void tensor_mma_s8_impl(const ptx_instruction *pI, core_t *core,
 // Per PTX ISA: M8N8K16 with S8/U8 uses 8×8 output instead of 16×8
 // Fragment distribution adapted for M=8 matrix dimension
 void tensor_mma_s8_m8n8k16_impl(const ptx_instruction *pI, core_t *core,
-                                warp_inst_t inst, bool saturate, unsigned tid,
-                                const operand_info &dst) {
+                                warp_inst_t inst, bool saturate,
+                                bool a_is_signed, bool b_is_signed,
+                                unsigned tid, const operand_info &dst) {
   // Constants for M8N8K16
   const int M = 8, N = 8, K = 16;
 
@@ -326,9 +338,9 @@ void tensor_mma_s8_m8n8k16_impl(const ptx_instruction *pI, core_t *core,
     thread->get_vector_operand_values(src_b, b_regs, 1);
     thread->get_vector_operand_values(src_c, c_regs, 2);
 
-    // Unpack A fragments (4 S8 values packed in 1 U32 register)
-    int8_t a_vals[4];
-    memcpy(&a_vals[0], &a_regs[0].u32, 4);
+    // Unpack A fragments (4 8-bit values packed in 1 U32 register)
+    int32_t a_vals[4];
+    unpack_mma_reg(a_regs[0].u32, a_is_signed, a_vals);
 
     // A fragment distribution for M8N8K16 (row-major)
     int a_row = groupID; // Only 0-7, no +8 offset
@@ -340,9 +352,9 @@ void tensor_mma_s8_m8n8k16_impl(const ptx_instruction *pI, core_t *core,
       A_mat[a_row * K + col] = a_vals[i];
     }
 
-    // Unpack B fragments (4 S8 values packed in 1 U32 register)
-    int8_t b_vals[4];
-    memcpy(&b_vals[0], &b_regs[0].u32, 4);
+    // Unpack B fragments (4 8-bit values packed in 1 U32 register)
+    int32_t b_vals[4];
+    unpack_mma_reg(b_regs[0].u32, b_is_signed, b_vals);
 
     // B fragment distribution for M8N8K16 (column-major)
     int b_col = groupID;

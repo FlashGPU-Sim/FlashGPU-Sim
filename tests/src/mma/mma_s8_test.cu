@@ -369,10 +369,12 @@ __global__ void mma_m16n8k32_s8_kernel(const int8_t* A, const int8_t* B, const i
     int lane_id = threadIdx.x % 32;
     unsigned A_frag[4], B_frag[2]; int32_t C_frag[4], D_frag[4];
     int groupID = lane_id >> 2, threadID_in_group = lane_id % 4;
+    // PTX ISA 8-bit m16n8k32 A fragment: registers 0/2 hold row groupID
+    // (columns [0,16) / [16,32)), registers 1/3 hold row groupID + 8.
     for (int i = 0; i < 4; i++) {
         uint8_t a_vals[4];
-        int a_row = (i < 2) ? groupID : (groupID + 8);
-        int col_base = threadID_in_group * 4 + ((i & 1) ? 16 : 0);
+        int a_row = (i & 1) ? (groupID + 8) : groupID;
+        int col_base = threadID_in_group * 4 + ((i >= 2) ? 16 : 0);
         for (int j = 0; j < 4; j++) a_vals[j] = A[a_row * 32 + col_base + j];
         A_frag[i] = *reinterpret_cast<unsigned*>(a_vals);
     }
@@ -409,6 +411,28 @@ void MMAS8M16N8K32IntegrationTest::run_mma_kernel() {
     mma_m16n8k32_s8_kernel<<<1, 32>>>(d_A, d_B, d_C, d_D);
     ASSERT_EQ(cudaGetLastError(), cudaSuccess);
     cudaMemcpy(h_D, d_D, M * N * sizeof(int32_t), cudaMemcpyDeviceToHost);
+}
+
+// Distinct per-element values: an all-ones input cannot distinguish the
+// A-fragment row placement, so every element of A and B differs (in sign
+// and magnitude) across rows and across the two K halves, and C is
+// non-zero. Compared exactly against the CPU reference.
+TEST_F(MMAS8M16N8K32IntegrationTest, DistinctValuesTest) {
+    for (int i = 0; i < M; i++) {
+        for (int k = 0; k < K; k++) {
+            h_A[i * K + k] = static_cast<int8_t>(((i * 7 + k * 3) % 23) - 11);
+        }
+    }
+    for (int j = 0; j < N; j++) {
+        for (int k = 0; k < K; k++) {
+            h_B[j * K + k] = static_cast<int8_t>(((j * 5 + k * 11) % 19) - 9);
+        }
+    }
+    for (int i = 0; i < M * N; i++) h_C[i] = (i % 13) - 6;
+    compute_reference(); run_mma_kernel();
+    for (int i = 0; i < M * N; i++) {
+        EXPECT_EQ(h_D[i], h_D_ref[i]) << "Mismatch at " << i;
+    }
 }
 
 TEST_F(MMAS8M16N8K32IntegrationTest, BasicTest) {
