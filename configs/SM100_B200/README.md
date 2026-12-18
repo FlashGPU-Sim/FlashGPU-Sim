@@ -11,7 +11,7 @@ microarchitecture.
 | Property | Configuration |
 | --- | --- |
 | Compute capability | 10.0 |
-| SMs | 148 |
+| SMs | 148 (cluster-visible GPC groups: 20,20,20,18,18,18,18,10,2,2,2; see below) |
 | Resident threads / warps per SM | 2048 / 64 |
 | Shared memory per SM | 228 KiB |
 | Default / opt-in shared memory per block | 48 / 227 KiB |
@@ -21,6 +21,35 @@ microarchitecture.
 | Core / interconnect / L2 / DRAM clocks | 1080 / 1080 / 1155 / 3996 MHz |
 
 See [gpgpusim.config](gpgpusim.config) for the complete parameter set.
+
+The full Blackwell implementation has 160 SMs in 8 GPCs (4 per die,
+10 TPCs of 2 SMs per GPC); B200 SXM enables 148 SMs. Floorsweeping makes
+the enabled distribution uneven, and the grouping thread-block clusters
+can actually use -- the "skyline" -- has been measured on B200 SXM by
+cluster probing as TPC groups 10,10,10,9,9,9,9,5,1,1,1, i.e. SM groups
+20,20,20,18,18,18,18,10,2,2,2: eight larger groups plus three
+standalone SM pairs that only participate in clusters of at most 2 CTAs.
+This configuration models that measured skyline for B200 SXM (GB200
+enables 152 SMs with a different skyline and is not modeled here), so
+cluster placement capacity matches the measured grouping (at one CTA
+per SM, 7 clusters of 16, 15 of 8, 33 of 4, and 74 of 2 fit at once;
+`cudaOccupancyMaxActiveClusters` is not yet derived from the topology).
+The physical parent GPC of the standalone pairs, the exact
+SM-ID-to-group assignment, and the per-chip physical floorsweep split
+are not modeled. The CPC count is slot capacity for the topology model
+(20 SMs exceed 3 CPCs of 6 slots), not a measured Blackwell fabric
+structure. DSM and
+mbarrier-cluster support are enabled with the simulator's default
+(effectively zero-latency) transport parameters, so cluster/DSM timing
+remains provisional until measured latencies replace those values.
+
+Sources: NVIDIA, "Inside NVIDIA Blackwell Ultra" (160 SMs in 8 GPCs in
+the full implementation, enabled count varies by SKU),
+<https://developer.nvidia.com/blog/inside-nvidia-blackwell-ultra-the-chip-powering-the-ai-factory-era>;
+SemiAnalysis InferenceX measured TPC groupings for B200 SXM,
+<https://inferencex.semianalysis.com/ubx/tpc-skyline>; independent
+cluster-probing map of two B200s with the same grouping,
+<https://scottzh8.github.io/posts/gpu-kernel-study-cuda-graphs/>.
 
 ## Compute timing
 

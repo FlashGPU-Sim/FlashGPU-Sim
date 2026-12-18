@@ -9252,6 +9252,20 @@ unsigned simt_core_cluster::count_free_cta_slots(kernel_info_t &kernel) const {
   return free_slots;
 }
 
+unsigned simt_core_cluster::count_free_sms(kernel_info_t &kernel) const {
+  unsigned free_sms = 0;
+  for (unsigned i = 0; i < num_cores(); i++)
+    if (m_core[i]->count_free_cta_slots(kernel) > 0) free_sms++;
+  return free_sms;
+}
+
+bool shader_core_ctx::has_cta_cluster_group(unsigned group) const {
+  for (unsigned slot = 0; slot < MAX_CTA_PER_SHADER; slot++)
+    if (is_cta_slot_active(slot) && get_cta_cluster_group(slot) == group)
+      return true;
+  return false;
+}
+
 void simt_core_cluster::dump_live_cta_waits(FILE *fp) {
   for (unsigned i = 0; i < num_cores(); i++)
     m_core[i]->dump_live_cta_waits(fp);
@@ -9291,6 +9305,12 @@ unsigned simt_core_cluster::issue_block2core_for_kernel(
       }
     }
 
+    // Cluster CTAs occupy distinct SMs: never place a second CTA of the
+    // same thread-block cluster on an SM that already hosts one.
+    if (kernel->is_cluster_launch() && force_group != (unsigned)-1 &&
+        m_core[core]->has_cta_cluster_group(force_group)) {
+      continue;
+    }
     if (m_core[core]->can_issue_1block(*kernel)) {
       if (m_config->gpgpu_cta_load_balance && !kernel->is_cluster_launch()) {
         unsigned n_cores = m_config->num_shader();
