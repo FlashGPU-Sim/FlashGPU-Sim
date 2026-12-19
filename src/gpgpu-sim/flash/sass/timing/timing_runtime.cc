@@ -220,8 +220,12 @@ struct timing_cta_state {
   timing_cta_state(const timing_kernel_image &image, kernel_info_t &launch,
                    ::memory_space *global_memory, unsigned first_warp,
                    unsigned count, uint64_t linear_id, dim3 cta_id,
-                   unsigned virtual_smid)
-      : first_hardware_warp(first_warp), linear_cta_id(linear_id), cta(count),
+                   unsigned virtual_smid,
+                   std::shared_ptr<cluster_broadcast_state> cluster,
+                   uint32_t cluster_rank)
+      : first_hardware_warp(first_warp), linear_cta_id(linear_id),
+        clc_cluster(std::move(cluster)), clc_cluster_rank(cluster_rank),
+        cta(count),
         warps(count), contexts(count), exited(count, false),
         async_proxy(count,
                     {image.profile().async_proxy_fence_extra_stall,
@@ -244,6 +248,17 @@ struct timing_cta_state {
       context.cta = &cta;
       context.warp_id = local_warp;
       context.virtual_smid = virtual_smid;
+      context.cluster_launch_control =
+          [&launch](bool /*broadcast*/, std::array<uint32_t, 3> &first_ctaid) {
+            dim3 first;
+            if (!launch.try_cancel_next_cluster(&first))
+              return false;
+            first_ctaid = {first.x, first.y, first.z};
+            return true;
+          };
+      context.cga_cta_id = clc_cluster_rank;
+      context.clc_cluster = clc_cluster;
+      context.clc_cluster_rank = clc_cluster_rank;
       context.cta_id_x = cta_id.x;
       context.cta_id_y = cta_id.y;
       context.cta_id_z = cta_id.z;
@@ -269,6 +284,12 @@ struct timing_cta_state {
 
   unsigned first_hardware_warp = 0;
   uint64_t linear_cta_id = 0;
+  // Shared with the other CTAs of this thread-block cluster (which
+  // may be resident on other SMs) for UGETNEXTWORKID.BROADCAST
+  // peer replication; registered in start_cta, unregistered on
+  // release/reset.
+  std::shared_ptr<cluster_broadcast_state> clc_cluster;
+  uint32_t clc_cluster_rank = 0;
   cta_execution_state cta;
   std::vector<warp_state> warps;
   std::vector<execution_context> contexts;
@@ -442,10 +463,23 @@ void timing_runtime::start_cta(unsigned hardware_cta_id,
   timing_debug("creating CTA architectural state");
   const dim3 cta_id =
       linear_to_cta(linear_cta_id, impl_->launch_->get_grid_dim());
+  const dim3 cluster_dim = impl_->launch_->get_cluster_dim();
+  const runtime_detail::cluster_geometry geometry =
+      runtime_detail::cluster_geometry_for(
+          {cta_id.x, cta_id.y, cta_id.z},
+          {cluster_dim.x, cluster_dim.y, cluster_dim.z},
+          impl_->launch_->is_cluster_launch());
+  if (geometry.size == 0)
+    panic("unsupported SASS cluster dimensions");
+  std::shared_ptr<cluster_broadcast_state> clc_cluster =
+      runtime_detail::acquire_cluster_broadcast_state(
+          impl_->launch_uid_, geometry.origin, geometry.size);
+  if (!clc_cluster)
+    panic("inconsistent SASS cluster broadcast state for launch");
   auto cta = std::make_shared<timing_cta_state>(
       *impl_->image_, *impl_->launch_, impl_->global_memory_,
       first_hardware_warp, warp_count, linear_cta_id, cta_id,
-      impl_->shader_id_);
+      impl_->shader_id_, clc_cluster, geometry.rank);
   if (impl_->launch_->is_cluster_launch()) {
     const auto shape = impl_->launch_->get_cluster_dim(),
                grid = impl_->launch_->get_grid_dim();
@@ -461,21 +495,27 @@ void timing_runtime::start_cta(unsigned hardware_cta_id,
         (grid.x / shape.x) *
             ((cta_id.y / shape.y) + (grid.y / shape.y) * (cta_id.z / shape.z));
     std::lock_guard<std::mutex> lock(timing_clusters_mutex);
-    auto &cluster =
+    auto &timing_cluster =
         timing_clusters[{impl_->launch_->get_uid(), cta->cluster_id}];
-    if (!cluster)
-      cluster = std::make_shared<timing_cluster_state>(size);
-    if (cluster->ctas[rank])
+    if (!timing_cluster)
+      timing_cluster = std::make_shared<timing_cluster_state>(size);
+    if (timing_cluster->ctas[rank])
       panic("duplicate native cluster rank");
-    cluster->ctas[rank] = cta;
-    cluster->functional.ctas[rank] = &cta->cta;
-    cluster->functional.memories[rank] = cta->memory.get();
-    cta->cluster = cluster;
+    timing_cluster->ctas[rank] = cta;
+    timing_cluster->functional.ctas[rank] = &cta->cta;
+    timing_cluster->functional.memories[rank] = cta->memory.get();
+    cta->cluster = timing_cluster;
     for (auto &context : cta->contexts) {
-      context.cluster = &cluster->functional;
+      context.cluster = &timing_cluster->functional;
       context.cga_cta_id = rank;
     }
   }
+  // Register before the CTA can execute so a peer broadcast either
+  // finds it resident or queues for it; queued deliveries from an
+  // earlier-issued peer are applied here.
+  if (!clc_cluster->register_peer(geometry.rank, cta->memory.get(),
+                                  &cta->cta))
+    panic("cannot register SASS timing CTA with its cluster broadcast state");
   for (unsigned local_warp = 0; local_warp < warp_count; ++local_warp) {
     const unsigned hardware_warp = first_hardware_warp + local_warp;
     if (!impl_->warp_to_cta_.emplace(hardware_warp, hardware_cta_id).second)
@@ -499,6 +539,12 @@ void timing_runtime::release_cta(unsigned hardware_cta_id) {
   for (unsigned local_warp = 0; local_warp < found->second->warps.size();
        ++local_warp)
     impl_->warp_to_cta_.erase(found->second->first_hardware_warp + local_warp);
+  if (found->second->clc_cluster &&
+      !found->second->clc_cluster->unregister_peer(
+          found->second->clc_cluster_rank, found->second->memory.get(),
+          &found->second->cta))
+    panic("cannot unregister SASS timing CTA from its cluster broadcast "
+          "state");
   impl_->ctas_.erase(found);
 }
 
