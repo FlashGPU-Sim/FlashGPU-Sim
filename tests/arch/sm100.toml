@@ -45,6 +45,9 @@ sources = [
   # SM100 simulator TMA integration tests.
   "tma/tma_test.cu",
 
+  # Warp-level MMA tests.
+  "mma/mma_s8_test.cu",
+
   # SM100 standalone calibration microbenchmarks.
   "microbench/tma/tma_throughput_bench.cu",
 
