@@ -33,6 +33,7 @@ sources = [
   "integration/shared_atomic_address_test.cu",
   "integration/cluster_basic_test.cu",
   "integration/cluster_launch_api_test.cu",
+  "integration/cluster_launch_topology_test.cu",
   "integration/cluster_multicast_multicluster_test.cu",
   "integration/cluster_real_shaped_test.cu",
   "integration/cluster_sreg_test.cu",
