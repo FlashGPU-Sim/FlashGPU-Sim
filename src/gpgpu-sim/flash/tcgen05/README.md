@@ -7,6 +7,19 @@ Current scope:
 
 - `cta_group::1` only.
 - Dense `.kind::f16` MMA with f16/bf16 inputs and f32 accumulator output.
+- Dense `.kind::f8f6f4` MMA (E4M3/E5M2/E3M2/E2M3/E2M1 inputs, mixed
+  A/B formats, negate, f32 accumulator, K=32) and `.kind::i8` MMA
+  (s8/u8 inputs, s32 accumulator, optional saturation, K=32).
+- Dense block-scaled MMA: `.kind::mxf8f6f4` (UE8M0 scales,
+  `.scale_vec::1X`/`.block32`, K=32), `.kind::mxf4` (E2M1, UE8M0,
+  `.scale_vec::2X`/`.block32`, K=64) and `.kind::mxf4nvf4` (E2M1,
+  UE4M3 scales with `.scale_vec::4X`/`.block16`, or UE8M0 with
+  `.scale_vec::2X`/`.block32` or `.scale_vec::4X`/`.block16`, K=64).
+  Scale factors are read from TMEM in the PTX scale-factor layout
+  (32 lanes per subpartition, SFA_ID/SFB_ID byte sub-columns).
+- Narrow operands are gathered from shared memory through the matrix
+  descriptor in K-major core-matrix layout, with no-swizzle and
+  32B/64B/128B swizzle modes.
 - TMEM allocation, deallocation, register load/store, and accumulator storage.
 - Parsing and validation for the TCGen05 instruction family; functional
   support is limited to the variants described here.
@@ -17,7 +30,8 @@ Current scope:
   config uses 8192 FLOP/SM-cycle, a one-cycle issue interval, and a 160-cycle
   completion tail. These combine a counter-informed service rate with an
   effective completion overhead; they do not establish timing accuracy for
-  every TCGen05 variant.
+  every TCGen05 variant. Narrow and block-scaled kinds reuse the same
+  work-based service time; their relative throughput is not calibrated.
 
 Model limits:
 
@@ -32,6 +46,8 @@ Model limits:
 Unsupported execution variants:
 
 - `cta_group::2`.
-- Sparse, warp-specialized MMA variants, block scaling, and narrow precision
-  kinds beyond the parser surface needed to reject unsupported instructions
-  cleanly.
+- Sparse and warp-specialized (`.ws`) MMA variants, `.kind::tf32`, the
+  mxf4 K=96 form, MN-major (transposed) narrow operands, narrow A operand
+  in TMEM, disable-output-lane masks, and the 128B-with-32B-atomicity
+  shared swizzle mode. These are rejected with assertions rather than
+  silently approximated.
