@@ -173,6 +173,8 @@ typedef cudaKernel_t CUkernel;
 #include <pthread.h>
 #include <cstdlib>
 #include <algorithm>
+#include <dlfcn.h>
+#include <set>
 #include <semaphore.h>
 
 #ifdef __APPLE__
@@ -8716,6 +8718,465 @@ __host__ cudaError_t CUDARTAPI cudaStreamGetCaptureInfo_v2(cudaStream_t stream, 
   cuda_error_not_impl;
 }
 
+
+// ---------------------------------------------------------------------------
+// Driver entry points that were missing entirely (no symbol exported):
+// device identity, context id/flags/event helpers, function/module
+// introspection, occupancy cluster queries, stream attributes, cooperative
+// and host-function launch, memory pools and stream-ordered allocation,
+// tensor-map address replacement, and cuGetProcAddress.  Types newer than
+// the vendored header are spelled with ABI-compatible local definitions.
+namespace {
+struct DriverSymbolState {
+  unsigned ctx_flags = 0;
+  std::map<void *, std::map<int, unsigned long long>> stream_attrs;
+  std::map<void *, unsigned long long> stream_ids;
+  unsigned long long next_stream_id = 1;
+  struct Pool {
+    unsigned long long reserved[8] = {};
+    std::map<int, unsigned long long> attrs;
+    std::set<void *> allocations;
+  };
+  std::set<Pool *> pools;
+  Pool *default_pool = nullptr;
+  Pool *current_pool = nullptr;
+};
+DriverSymbolState &driver_symbol_state() {
+  static DriverSymbolState state;
+  return state;
+}
+DriverSymbolState::Pool *driver_default_pool() {
+  auto &state = driver_symbol_state();
+  if (!state.default_pool) {
+    state.default_pool = new DriverSymbolState::Pool();
+    state.pools.insert(state.default_pool);
+    state.current_pool = state.default_pool;
+  }
+  return state.default_pool;
+}
+bool driver_valid_pool(void *pool) {
+  return pool && driver_symbol_state().pools.count(
+                     (DriverSymbolState::Pool *)pool);
+}
+function_info *driver_function_entry(CUfunction func) {
+  if (!func) return nullptr;
+  gpgpu_context *ctx = GPGPU_Context();
+  if (!ctx) return nullptr;
+  CUctx_st *context = GPGPUSim_Context(ctx);
+  return context->get_kernel((const char *)func);
+}
+}  // namespace
+
+extern "C" CUresult CUDAAPI cuDeviceGetUuid(CUuuid *uuid, CUdevice dev) {
+  if (!uuid) return CUDA_ERROR_INVALID_VALUE;
+  if (dev != 0) return CUDA_ERROR_INVALID_DEVICE;
+  // Deterministic simulator device UUID.
+  static const unsigned char kUuid[16] = {0x47, 0x50, 0x47, 0x50, 0x55, 0x2d,
+                                          0x53, 0x69, 0x6d, 0x2d, 0x44, 0x65,
+                                          0x76, 0x69, 0x63, 0x65};
+  memcpy(uuid->bytes, kUuid, 16);
+  return CUDA_SUCCESS;
+}
+extern "C" CUresult CUDAAPI cuDeviceGetUuid_v2(CUuuid *uuid, CUdevice dev) {
+  return cuDeviceGetUuid(uuid, dev);
+}
+extern "C" CUresult CUDAAPI cuDeviceGetLuid(char *luid,
+                                            unsigned int *deviceNodeMask,
+                                            CUdevice dev) {
+  if (!luid || !deviceNodeMask) return CUDA_ERROR_INVALID_VALUE;
+  if (dev != 0) return CUDA_ERROR_INVALID_DEVICE;
+  memset(luid, 0, 8);
+  memcpy(luid, "GPGPUSim", 8);
+  *deviceNodeMask = 1;
+  return CUDA_SUCCESS;
+}
+extern "C" CUresult CUDAAPI cuCtxGetId(CUcontext ctx,
+                                       unsigned long long *ctxId) {
+  if (!ctxId) return CUDA_ERROR_INVALID_VALUE;
+  gpgpu_context *gctx = GPGPU_Context();
+  if (!ctx || ctx != GPGPUSim_Context(gctx))
+    return CUDA_ERROR_INVALID_CONTEXT;
+  *ctxId = 1;
+  return CUDA_SUCCESS;
+}
+extern "C" CUresult CUDAAPI cuCtxSetFlags(unsigned int flags) {
+  driver_symbol_state().ctx_flags = flags;
+  return CUDA_SUCCESS;
+}
+extern "C" CUresult CUDAAPI cuCtxRecordEvent(CUcontext hCtx, CUevent hEvent) {
+  if (!hEvent) return CUDA_ERROR_INVALID_HANDLE;
+  gpgpu_context *gctx = GPGPU_Context();
+  if (!hCtx || hCtx != GPGPUSim_Context(gctx))
+    return CUDA_ERROR_INVALID_CONTEXT;
+  return cuEventRecord(hEvent, nullptr);
+}
+extern "C" CUresult CUDAAPI cuCtxWaitEvent(CUcontext hCtx, CUevent hEvent) {
+  if (!hEvent) return CUDA_ERROR_INVALID_HANDLE;
+  gpgpu_context *gctx = GPGPU_Context();
+  if (!hCtx || hCtx != GPGPUSim_Context(gctx))
+    return CUDA_ERROR_INVALID_CONTEXT;
+  return cuEventSynchronize(hEvent);
+}
+extern "C" CUresult CUDAAPI cuCtxResetPersistingL2Cache(void) {
+  return CUDA_SUCCESS;
+}
+extern "C" CUresult CUDAAPI cuEventRecordWithFlags(CUevent hEvent,
+                                                   CUstream hStream,
+                                                   unsigned int flags) {
+  if (flags & ~1u) return CUDA_ERROR_INVALID_VALUE;
+  return cuEventRecord(hEvent, hStream);
+}
+extern "C" CUresult CUDAAPI cuEventElapsedTime_v2(float *pMilliseconds,
+                                                  CUevent hStart,
+                                                  CUevent hEnd) {
+  return cuEventElapsedTime(pMilliseconds, hStart, hEnd);
+}
+extern "C" CUresult CUDAAPI cuFuncGetName(const char **name,
+                                          CUfunction hfunc) {
+  if (!name) return CUDA_ERROR_INVALID_VALUE;
+  function_info *entry = driver_function_entry(hfunc);
+  if (!entry) return CUDA_ERROR_INVALID_HANDLE;
+  static thread_local std::string stored_name;
+  stored_name = entry->get_name();
+  *name = stored_name.c_str();
+  return CUDA_SUCCESS;
+}
+extern "C" CUresult CUDAAPI cuFuncGetParamInfo(CUfunction func,
+                                               size_t paramIndex,
+                                               size_t *paramOffset,
+                                               size_t *paramSize) {
+  if (!paramOffset || !paramSize) return CUDA_ERROR_INVALID_VALUE;
+  function_info *entry = driver_function_entry(func);
+  if (!entry) return CUDA_ERROR_INVALID_HANDLE;
+  if (paramIndex >= entry->num_args()) return CUDA_ERROR_INVALID_VALUE;
+  std::pair<size_t, unsigned> cfg = entry->get_param_config(paramIndex);
+  *paramSize = cfg.first;
+  *paramOffset = cfg.second;
+  return CUDA_SUCCESS;
+}
+extern "C" CUresult CUDAAPI cuKernelGetParamInfo(CUkernel kernel,
+                                                 size_t paramIndex,
+                                                 size_t *paramOffset,
+                                                 size_t *paramSize) {
+  return cuFuncGetParamInfo((CUfunction)kernel, paramIndex, paramOffset,
+                            paramSize);
+}
+extern "C" CUresult CUDAAPI cuFuncIsLoaded(int *state, CUfunction function) {
+  if (!state) return CUDA_ERROR_INVALID_VALUE;
+  if (!driver_function_entry(function)) return CUDA_ERROR_INVALID_HANDLE;
+  *state = 1;  // CU_FUNCTION_LOADING_STATE_LOADED
+  return CUDA_SUCCESS;
+}
+extern "C" CUresult CUDAAPI cuFuncLoad(CUfunction function) {
+  if (!driver_function_entry(function)) return CUDA_ERROR_INVALID_HANDLE;
+  return CUDA_SUCCESS;
+}
+extern "C" CUresult CUDAAPI cuFuncGetModule(CUmodule *hmod,
+                                            CUfunction hfunc) {
+  if (!hmod) return CUDA_ERROR_INVALID_VALUE;
+  if (!driver_function_entry(hfunc)) return CUDA_ERROR_INVALID_HANDLE;
+  // Runtime-registered functions have no owning CUmodule handle.
+  *hmod = nullptr;
+  return CUDA_SUCCESS;
+}
+extern "C" CUresult CUDAAPI cuModuleGetFunctionCount(unsigned int *count,
+                                                     CUmodule mod) {
+  if (!count) return CUDA_ERROR_INVALID_VALUE;
+  gpgpu_context *ctx = GPGPU_Context();
+  CUctx_st *context = GPGPUSim_Context(ctx);
+  symbol_table *symtab = context->get_symbol_table((unsigned)(size_t)mod);
+  if (!symtab) return CUDA_ERROR_INVALID_HANDLE;
+  *count = 0;
+  return CUDA_SUCCESS;
+}
+extern "C" CUresult CUDAAPI cuModuleEnumerateFunctions(CUfunction *functions,
+                                                       unsigned int numFunctions,
+                                                       CUmodule mod) {
+  if (numFunctions && !functions) return CUDA_ERROR_INVALID_VALUE;
+  unsigned int count = 0;
+  CUresult r = cuModuleGetFunctionCount(&count, mod);
+  if (r != CUDA_SUCCESS) return r;
+  return CUDA_SUCCESS;
+}
+extern "C" CUresult CUDAAPI cuModuleGetLoadingMode(int *mode) {
+  if (!mode) return CUDA_ERROR_INVALID_VALUE;
+  *mode = 1;  // CU_MODULE_LAZY_LOADING
+  return CUDA_SUCCESS;
+}
+extern "C" CUresult CUDAAPI cuOccupancyAvailableDynamicSMemPerBlock(
+    size_t *dynamicSmemSize, CUfunction func, int numBlocks, int blockSize) {
+  if (!dynamicSmemSize || numBlocks <= 0 || blockSize <= 0)
+    return CUDA_ERROR_INVALID_VALUE;
+  function_info *entry = driver_function_entry(func);
+  if (!entry) return CUDA_ERROR_INVALID_HANDLE;
+  gpgpu_context *ctx = GPGPU_Context();
+  CUctx_st *context = GPGPUSim_Context(ctx);
+  size_t optin = context->get_device()->get_gpgpu()->shared_mem_per_block_optin();
+  size_t per_block = optin / (size_t)numBlocks;
+  struct cudaFuncAttributes attrs = {};
+  size_t static_smem =
+      cudaFuncGetAttributesInternal(&attrs, (const char *)func) == cudaSuccess
+          ? attrs.sharedSizeBytes
+          : 0;
+  *dynamicSmemSize = per_block > static_smem ? per_block - static_smem : 0;
+  return CUDA_SUCCESS;
+}
+extern "C" CUresult CUDAAPI cuOccupancyMaxActiveClusters(int *numClusters,
+                                                         CUfunction func,
+                                                         const void *config) {
+  if (!numClusters || !config) return CUDA_ERROR_INVALID_VALUE;
+  if (!driver_function_entry(func)) return CUDA_ERROR_INVALID_HANDLE;
+  *numClusters = 1;
+  return CUDA_SUCCESS;
+}
+extern "C" CUresult CUDAAPI cuOccupancyMaxPotentialClusterSize(
+    int *clusterSize, CUfunction func, const void *config) {
+  if (!clusterSize || !config) return CUDA_ERROR_INVALID_VALUE;
+  if (!driver_function_entry(func)) return CUDA_ERROR_INVALID_HANDLE;
+  *clusterSize = 1;
+  return CUDA_SUCCESS;
+}
+extern "C" CUresult CUDAAPI cuStreamGetCtx(CUstream hStream,
+                                           CUcontext *pctx) {
+  if (!pctx) return CUDA_ERROR_INVALID_VALUE;
+  (void)hStream;
+  *pctx = GPGPUSim_Context(GPGPU_Context());
+  return CUDA_SUCCESS;
+}
+extern "C" CUresult CUDAAPI cuStreamGetCtx_v2(CUstream hStream,
+                                              CUcontext *pctx) {
+  return cuStreamGetCtx(hStream, pctx);
+}
+extern "C" CUresult CUDAAPI cuStreamGetDevice(CUstream hStream,
+                                              CUdevice *device) {
+  if (!device) return CUDA_ERROR_INVALID_VALUE;
+  (void)hStream;
+  *device = 0;
+  return CUDA_SUCCESS;
+}
+extern "C" CUresult CUDAAPI cuStreamGetId(CUstream hStream,
+                                          unsigned long long *streamId) {
+  if (!streamId) return CUDA_ERROR_INVALID_VALUE;
+  auto &ids = driver_symbol_state().stream_ids;
+  auto it = ids.find((void *)hStream);
+  if (it == ids.end()) {
+    unsigned long long id = driver_symbol_state().next_stream_id++;
+    ids[(void *)hStream] = id;
+    *streamId = id;
+  } else {
+    *streamId = it->second;
+  }
+  return CUDA_SUCCESS;
+}
+extern "C" CUresult CUDAAPI cuStreamGetAttribute(CUstream hStream, int attr,
+                                                 void *value_out) {
+  if (!value_out || attr < 1 || attr > 16) return CUDA_ERROR_INVALID_VALUE;
+  auto &attrs = driver_symbol_state().stream_attrs[(void *)hStream];
+  auto it = attrs.find(attr);
+  unsigned long long value = it == attrs.end() ? 0 : it->second;
+  memcpy(value_out, &value, sizeof(value));
+  return CUDA_SUCCESS;
+}
+extern "C" CUresult CUDAAPI cuStreamSetAttribute(CUstream hStream, int attr,
+                                                 const void *value_in) {
+  if (!value_in || attr < 1 || attr > 16) return CUDA_ERROR_INVALID_VALUE;
+  unsigned long long value = 0;
+  memcpy(&value, value_in, sizeof(value));
+  driver_symbol_state().stream_attrs[(void *)hStream][attr] = value;
+  return CUDA_SUCCESS;
+}
+extern "C" CUresult CUDAAPI cuStreamCopyAttributes(CUstream dst,
+                                                   CUstream src) {
+  driver_symbol_state().stream_attrs[(void *)dst] =
+      driver_symbol_state().stream_attrs[(void *)src];
+  return CUDA_SUCCESS;
+}
+extern "C" CUresult CUDAAPI cuLaunchCooperativeKernel(
+    CUfunction f, unsigned int gridDimX, unsigned int gridDimY,
+    unsigned int gridDimZ, unsigned int blockDimX, unsigned int blockDimY,
+    unsigned int blockDimZ, unsigned int sharedMemBytes, CUstream hStream,
+    void **kernelParams) {
+  return cuLaunchKernelInternal(f, gridDimX, gridDimY, gridDimZ, blockDimX,
+                                blockDimY, blockDimZ, sharedMemBytes, hStream,
+                                kernelParams, nullptr);
+}
+extern "C" CUresult CUDAAPI cuLaunchCooperativeKernelMultiDevice(
+    CUDA_LAUNCH_PARAMS *launchParamsList, unsigned int numDevices,
+    unsigned int flags) {
+  (void)launchParamsList; (void)numDevices; (void)flags;
+  return CUDA_ERROR_NOT_SUPPORTED;
+}
+extern "C" CUresult CUDAAPI cuLaunchHostFunc(CUstream hStream, CUhostFn fn,
+                                             void *userData) {
+  if (!fn) return CUDA_ERROR_INVALID_VALUE;
+  (void)hStream;
+  gpgpu_context *ctx = GPGPU_Context();
+  if (ctx) ctx->synchronize();
+  fn(userData);
+  return CUDA_SUCCESS;
+}
+extern "C" CUresult CUDAAPI cuMemPoolCreate(void **pool,
+                                            const void *poolProps) {
+  if (!pool || !poolProps) return CUDA_ERROR_INVALID_VALUE;
+  auto *created = new DriverSymbolState::Pool();
+  memcpy(created->reserved, poolProps,
+         sizeof(created->reserved) < 64 ? sizeof(created->reserved) : 64);
+  driver_symbol_state().pools.insert(created);
+  *pool = created;
+  return CUDA_SUCCESS;
+}
+extern "C" CUresult CUDAAPI cuMemPoolDestroy(void *pool) {
+  if (!driver_valid_pool(pool)) return CUDA_ERROR_INVALID_HANDLE;
+  auto *p = (DriverSymbolState::Pool *)pool;
+  if (p == driver_symbol_state().default_pool)
+    return CUDA_ERROR_INVALID_VALUE;
+  driver_symbol_state().pools.erase(p);
+  delete p;
+  return CUDA_SUCCESS;
+}
+extern "C" CUresult CUDAAPI cuDeviceGetDefaultMemPool(void **pool_out,
+                                                      CUdevice dev) {
+  if (!pool_out) return CUDA_ERROR_INVALID_VALUE;
+  if (dev != 0) return CUDA_ERROR_INVALID_DEVICE;
+  *pool_out = driver_default_pool();
+  return CUDA_SUCCESS;
+}
+extern "C" CUresult CUDAAPI cuDeviceGetMemPool(void **pool, CUdevice dev) {
+  if (!pool) return CUDA_ERROR_INVALID_VALUE;
+  if (dev != 0) return CUDA_ERROR_INVALID_DEVICE;
+  *pool = driver_symbol_state().current_pool
+              ? (void *)driver_symbol_state().current_pool
+              : (void *)driver_default_pool();
+  return CUDA_SUCCESS;
+}
+extern "C" CUresult CUDAAPI cuDeviceSetMemPool(CUdevice dev, void *pool) {
+  if (dev != 0) return CUDA_ERROR_INVALID_DEVICE;
+  if (!driver_valid_pool(pool)) return CUDA_ERROR_INVALID_HANDLE;
+  driver_symbol_state().current_pool = (DriverSymbolState::Pool *)pool;
+  return CUDA_SUCCESS;
+}
+extern "C" CUresult CUDAAPI cuMemPoolSetAttribute(void *pool, int attr,
+                                                  void *value) {
+  if (!driver_valid_pool(pool) || !value)
+    return CUDA_ERROR_INVALID_HANDLE;
+  unsigned long long v = 0;
+  memcpy(&v, value, sizeof(v));
+  ((DriverSymbolState::Pool *)pool)->attrs[attr] = v;
+  return CUDA_SUCCESS;
+}
+extern "C" CUresult CUDAAPI cuMemPoolGetAttribute(void *pool, int attr,
+                                                  void *value) {
+  if (!driver_valid_pool(pool) || !value)
+    return CUDA_ERROR_INVALID_HANDLE;
+  auto &attrs = ((DriverSymbolState::Pool *)pool)->attrs;
+  auto it = attrs.find(attr);
+  unsigned long long v = it == attrs.end() ? 0 : it->second;
+  memcpy(value, &v, sizeof(v));
+  return CUDA_SUCCESS;
+}
+extern "C" CUresult CUDAAPI cuMemPoolSetAccess(void *pool,
+                                               const void *desc_list,
+                                               size_t count) {
+  if (!driver_valid_pool(pool)) return CUDA_ERROR_INVALID_HANDLE;
+  if (count && !desc_list) return CUDA_ERROR_INVALID_VALUE;
+  return CUDA_SUCCESS;
+}
+extern "C" CUresult CUDAAPI cuMemPoolGetAccess(int *flags, void *pool,
+                                               void *location) {
+  if (!flags || !location) return CUDA_ERROR_INVALID_VALUE;
+  if (!driver_valid_pool(pool)) return CUDA_ERROR_INVALID_HANDLE;
+  *flags = 3;  // CU_MEM_ACCESS_FLAGS_PROT_READWRITE
+  return CUDA_SUCCESS;
+}
+extern "C" CUresult CUDAAPI cuMemPoolTrimTo(void *pool, size_t minBytesToKeep) {
+  (void)minBytesToKeep;
+  if (!driver_valid_pool(pool)) return CUDA_ERROR_INVALID_HANDLE;
+  return CUDA_SUCCESS;
+}
+extern "C" CUresult CUDAAPI cuMemAllocAsync(CUdeviceptr *dptr, size_t bytesize,
+                                            CUstream hStream) {
+  if (!dptr || bytesize == 0) return CUDA_ERROR_INVALID_VALUE;
+  (void)hStream;
+  void *ptr = nullptr;
+  cudaError_t err = cudaMalloc(&ptr, bytesize);
+  if (err != cudaSuccess) return CUDA_ERROR_OUT_OF_MEMORY;
+  *dptr = (CUdeviceptr)ptr;
+  driver_default_pool()->allocations.insert(ptr);
+  return CUDA_SUCCESS;
+}
+extern "C" CUresult CUDAAPI cuMemAllocFromPoolAsync(CUdeviceptr *dptr,
+                                                    size_t bytesize,
+                                                    void *pool,
+                                                    CUstream hStream) {
+  if (!driver_valid_pool(pool)) return CUDA_ERROR_INVALID_HANDLE;
+  CUresult r = cuMemAllocAsync(dptr, bytesize, hStream);
+  if (r == CUDA_SUCCESS)
+    ((DriverSymbolState::Pool *)pool)->allocations.insert((void *)(size_t)*dptr);
+  return r;
+}
+extern "C" CUresult CUDAAPI cuMemFreeAsync(CUdeviceptr dptr, CUstream hStream) {
+  if (!dptr) return CUDA_ERROR_INVALID_VALUE;
+  (void)hStream;
+  return cudaFree((void *)(size_t)dptr) == cudaSuccess
+             ? CUDA_SUCCESS
+             : CUDA_ERROR_INVALID_VALUE;
+}
+extern "C" CUresult CUDAAPI cuFreeAsync(CUdeviceptr dptr, CUstream hStream) {
+  return cuMemFreeAsync(dptr, hStream);
+}
+extern "C" CUresult CUDAAPI cuTensorMapReplaceAddress(void *tensorMap,
+                                                      void *globalAddress) {
+  if (!tensorMap || !globalAddress) return CUDA_ERROR_INVALID_VALUE;
+  // CUtensorMap layout: the global address is the first 64-bit field after
+  // the 16-byte header in the tensormap encoding used by the simulator.
+  memcpy((char *)tensorMap + 16, &globalAddress, sizeof(globalAddress));
+  return CUDA_SUCCESS;
+}
+extern "C" CUresult CUDAAPI cuFlushGPUDirectRDMAWrites(int target, int scope) {
+  if (target != 0 || (scope != 100 && scope != 200))
+    return CUDA_ERROR_INVALID_VALUE;
+  return CUDA_SUCCESS;
+}
+extern "C" CUresult CUDAAPI cuDeviceGetTexture1DLinearMaxWidth(
+    size_t *maxWidthInElements, int format, unsigned numChannels,
+    CUdevice dev) {
+  if (!maxWidthInElements || numChannels == 0 || numChannels > 4)
+    return CUDA_ERROR_INVALID_VALUE;
+  if (dev != 0) return CUDA_ERROR_INVALID_DEVICE;
+  (void)format;
+  *maxWidthInElements = 1u << 27;
+  return CUDA_SUCCESS;
+}
+extern "C" CUresult CUDAAPI cuGetProcAddress(const char *symbol, void **pfn,
+                                             int cudaVersion,
+                                             unsigned long long flags,
+                                             int *symbolStatus) {
+  (void)flags;
+  if (!symbol || !pfn) return CUDA_ERROR_INVALID_VALUE;
+  if (cudaVersion < 0) return CUDA_ERROR_INVALID_VALUE;
+  void *addr = nullptr;
+  if (strncmp(symbol, "cu", 2) == 0) {
+    addr = dlsym(RTLD_DEFAULT, symbol);
+    // Versioned/stream variants are the exported spellings for many names.
+    const char *suffixes[] = {"_v2", "_ptsz", "_v2_ptsz", "_ptds",
+                              "_v2_ptds"};
+    for (const char *suffix : suffixes) {
+      if (addr) break;
+      std::string candidate = std::string(symbol) + suffix;
+      addr = dlsym(RTLD_DEFAULT, candidate.c_str());
+    }
+  }
+  *pfn = addr;
+  if (symbolStatus) *symbolStatus = addr ? 0 : 1;
+  return CUDA_SUCCESS;
+}
+extern "C" CUresult CUDAAPI cuGetProcAddress_v2(const char *symbol, void **pfn,
+                                                int cudaVersion,
+                                                unsigned long long flags,
+                                                int *symbolStatus) {
+  return cuGetProcAddress(symbol, pfn, cudaVersion, flags, symbolStatus);
+}
+
 __host__ cudaError_t CUDARTAPI cudaGetDriverEntryPoint(
     const char *symbol, void **funcPtr, unsigned long long flags,
     enum cudaDriverEntryPointQueryResult *driverStatus = NULL) {
@@ -8731,23 +9192,24 @@ __host__ cudaError_t CUDARTAPI cudaGetDriverEntryPoint(
     return cudaErrorInvalidValue;
   }
 
-  if (strcmp(symbol, "cuDeviceGet") == 0 ||
-      strcmp(symbol, "cuKernelGetAttribute") == 0) {
-    *funcPtr = strcmp(symbol, "cuDeviceGet") == 0
-                   ? reinterpret_cast<void *>(&cuDeviceGet)
-                   : reinterpret_cast<void *>(&cuKernelGetAttribute);
-    if (driverStatus) {
-      *driverStatus = cudaDriverEntryPointSuccess;
+  // Resolve any driver entry point the simulator exports.  Only cu*
+  // symbols are driver entry points; anything else is not found.
+  if (strncmp(symbol, "cu", 2) == 0) {
+    void *addr = dlsym(RTLD_DEFAULT, symbol);
+    const char *suffixes[] = {"_v2", "_ptsz", "_v2_ptsz", "_ptds",
+                              "_v2_ptds"};
+    for (const char *suffix : suffixes) {
+      if (addr) break;
+      std::string candidate = std::string(symbol) + suffix;
+      addr = dlsym(RTLD_DEFAULT, candidate.c_str());
     }
-    return cudaSuccess;
-  }
-
-  if (strcmp(symbol, "cuTensorMapEncodeTiled") == 0) {
-    *funcPtr = reinterpret_cast<void *>(&cuTensorMapEncodeTiled);
-    if (driverStatus) {
-      *driverStatus = cudaDriverEntryPointSuccess;
+    if (addr) {
+      *funcPtr = addr;
+      if (driverStatus) {
+        *driverStatus = cudaDriverEntryPointSuccess;
+      }
+      return cudaSuccess;
     }
-    return cudaSuccess;
   }
 
   *funcPtr = NULL;
