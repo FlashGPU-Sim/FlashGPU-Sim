@@ -27,10 +27,20 @@ coverage using the smallest documented `m64n8` shape for each type family:
 - `wgmma_fp8_test.cu`: `m64n8k32.f32.e4m3/e5m2`
 - `wgmma_s8_test.cu`: `m64n8k32.s32.s8/u8`
 - `wgmma_b1_test.cu`: `m64n8k256.s32.b1.b1.and.popc`
+- `wgmma_sparse_test.cu`: `wgmma.mma_async.sp` F16/BF16/TF32/FP8/INT8, RS and SS A, wide N, transposed A/B, scale-d/scale-a/scale-b, F16 accumulator, INT8 `.satfinite`
 
 Uniform-input cases compare every accumulator register with the same CPU
 reference. The data-type cases also exercise their respective operand formats
 and accumulation behavior.
+
+The sparse tests build a dense A matrix with a known 2:4 (TF32: 1:2)
+structured-sparsity pattern, feed the packed A (registers or shared
+memory) plus per-warp sparsity metadata, and compare against a dense
+CPU reference.  Non-contributor lanes carry an invalid metadata
+word, so reading metadata from the wrong lanes aborts.  There is no
+sparse B1 form in PTX; it and other unsupported combinations abort
+with an explicit diagnostic.  Strict SASS sparse forms are not
+implemented and fail closed as unsupported.
 
 ## Running On Hopper
 

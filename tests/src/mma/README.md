@@ -12,10 +12,23 @@ The SM120 architecture manifest selects this test group.
 | `mma_bf16_test.cu` | BF16 | `m16n8k8`, `m16n8k16` |
 | `mma_tf32_test.cu` | TF32 | `m16n8k4`, `m16n8k8` |
 | `mma_s8_test.cu` | S8 | `m16n8k16`, `m16n8k32`, `m8n8k16` |
+| `mma_sparse_test.cu` | F16/BF16/TF32/FP8/INT8 sparse | `mma.sp` / `mma.sp::ordered_metadata` `m16n8k8`..`m16n8k64` |
 
 The floating-point tests round inputs to the instruction format before
 computing their references and compare with a format-appropriate tolerance.
 The integer tests use exact S32 accumulation checks.
+
+The sparse tests build a dense A matrix with a known 2:4 (TF32: 1:2)
+structured-sparsity pattern, pack the stored non-zero elements plus
+sparsity metadata, and compare against a dense CPU reference.  They
+cover every selector mode (single lane, lane pair, all lanes),
+ordered and unordered metadata indices, F16 and F32 accumulators, and
+INT8 `.satfinite` saturation versus wrap-around.  Non-contributor
+lanes carry an invalid metadata word, so reading metadata from the
+wrong lanes aborts.  Unsupported sparse forms (S4/U4 pair-wise
+sparsity, `.kind::*` block-scaled forms, F64, B1) abort with an
+explicit diagnostic in the simulator; strict SASS sparse forms are
+not implemented and fail closed as unsupported.
 
 ## Run
 

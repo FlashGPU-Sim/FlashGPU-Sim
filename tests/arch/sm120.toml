@@ -114,6 +114,7 @@ sources = [
   "mma/mma_bf16_test.cu",
   "mma/mma_tf32_test.cu",
   "mma/mma_s8_test.cu",
+  "mma/mma_sparse_test.cu",
 
   # FlashAttention build variants.
   "fa2/fa2_fwd_fp16_test.cu",

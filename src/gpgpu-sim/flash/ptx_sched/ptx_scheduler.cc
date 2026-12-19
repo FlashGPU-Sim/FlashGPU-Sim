@@ -1257,6 +1257,9 @@ void collect_inst_regs(const ptx_instruction *inst, reg_set_t &uses,
   const bool has_dst = ptx_opcode_has_dst(inst->get_opcode());
   const bool dst_is_accumulator = inst->get_opcode() == MMA_OP ||
                                   inst->get_opcode() == TENSOR_MMA_OP ||
+                                  inst->get_opcode() == TENSOR_MMA_SP_OP ||
+                                  inst->get_opcode() ==
+                                      TENSOR_MMA_SP_ORDERED_METADATA_OP ||
                                   inst->get_opcode() == WGMMA_MMA_ASYNC_OP ||
                                   inst->get_opcode() == WGMMA_MMA_ASYNC_SP_OP;
 
@@ -1323,6 +1326,8 @@ inst_class_t classify_inst(const ptx_instruction *inst) {
   switch (inst->get_opcode()) {
   case MMA_OP:
   case TENSOR_MMA_OP:
+  case TENSOR_MMA_SP_OP:
+  case TENSOR_MMA_SP_ORDERED_METADATA_OP:
     return inst_class_t::tensor;
 
   case LDMATRIX_OP:
