@@ -11,7 +11,9 @@ starting points for simulation and architecture studies.
 [`SM90_H100`](SM90_H100/gpgpusim.config) models an H100 GPU with:
 
 - **Compute capability:** 9.0
-- **Resources:** 132 SMs, 80 memory channels, and 160 L2/memory subpartitions
+- **Resources:** 132 SMs (cluster-visible GPC groups
+  18,18,16,16,16,16,16,8,2,2,2,2; see below), 80 memory channels, and
+  160 L2/memory subpartitions
 - **Timing models:** TMA, ordinary `cp.async`, `mbarrier`, MMA, and WGMMA
 - **PTX transformation:** Register allocation and SASS-guided conservative
   instruction reordering
@@ -22,6 +24,35 @@ The H100 L2 model represents 50 MiB with 160 service instances. This is a
 service/capacity abstraction. WGMMA register-file pressure uses traffic tokens
 sharing the operand-collector read budget; RF write bandwidth is not modeled
 separately.
+
+This config models H100 SXM. The full GH100 implementation has 144 SMs in
+8 GPCs (72 TPCs of 2 SMs, 9 TPCs per GPC); H100 SXM enables 132 SMs
+(66 TPCs), while H100 PCIe enables 114 SMs and is not modeled here.
+Floorsweeping makes the enabled distribution uneven, and the grouping
+thread-block clusters can actually use -- the "skyline" -- has been
+measured on H100 SXM by cluster probing as SM groups
+18,18,16,16,16,16,16,8,2,2,2,2: seven larger groups, one 8-SM group, and
+four standalone SM pairs that only participate in clusters of at most
+2 CTAs. The 12 groups are cluster-visible domains, not physical GPCs
+(there are 8); the physical parent GPC of the smaller domains, the exact
+SM-ID-to-group assignment, and the per-chip physical floorsweep split
+are not modeled. Cluster placement capacity matches the measured
+grouping (at one CTA per SM, 7 clusters of 16, 15 of 8, 30 of 4, and
+66 of 2 fit at once; `cudaOccupancyMaxActiveClusters` is not yet
+derived from the topology). Portable 8-CTA clusters fit in the eight
+groups of 8+ SMs and nonportable 16-CTA clusters in the seven groups
+of 16+ SMs, as on hardware. The CPC count is slot capacity for the
+topology model (3 CPCs of 6 slots = 18, the largest group, as in
+`SM90_H200`), not a measured Hopper fabric structure. DSM and
+mbarrier-cluster support are enabled with the simulator's default
+(effectively zero-latency) transport parameters, so cluster/DSM timing
+remains provisional until measured latencies replace those values.
+
+Sources: NVIDIA, "NVIDIA Hopper Architecture In-Depth" (GH100 full
+implementation and H100 SXM/PCIe enabled counts),
+<https://developer.nvidia.com/blog/nvidia-hopper-architecture-in-depth>;
+SemiAnalysis InferenceX measured TPC groupings for H100 SXM,
+<https://inferencex.semianalysis.com/ubx/tpc-skyline>.
 
 ### SM100_B200
 
@@ -65,11 +96,12 @@ enable SASS-guided PTX reordering.
 
 ### Cluster and DSM presets
 
-Design: `docs/cluster_noc/README.md`. `SM120_RTX5090` and `SM90_H100` stay
-the flash defaults, with DSM off.
+Design: `docs/cluster_noc/README.md`. `SM120_RTX5090` stays the flash
+default, with DSM off.
 
 | Config | Role |
 | --- | --- |
+| `SM90_H100` | 132 SMs in the measured H100 SXM cluster-visible GPC skyline (18,18,16,16,16,16,16,8,2,2,2,2). DSM and remote mbarrier are on with default transport parameters. |
 | `SM90_H200` | H200 packing for calibration. DSM and remote mbarrier are on. Not a default CI config. |
 
 
@@ -96,7 +128,7 @@ mapping, and interconnects must be changed consistently.
 | --- | --- |
 | `-gpgpu_compute_capability_major`, `-gpgpu_compute_capability_minor` | Compute capability exposed by the simulated device |
 | `-gpgpu_n_clusters` | Number of processing clusters |
-| `-gpgpu_n_cores_per_cluster` | SMs per cluster; total SMs are the product of this value and `-gpgpu_n_clusters` |
+| `-gpgpu_n_cores_per_cluster` | SMs per cluster (the maximum group size when `-gpgpu_gpc_sms` gives heterogeneous groups, whose entries then sum to the total SM count; otherwise total SMs are the product of this value and `-gpgpu_n_clusters`) |
 | `-gpgpu_clock_domains` | Core, interconnect, L2, and DRAM clocks in MHz |
 
 Changing the compute capability also requires compiling the workload for the
