@@ -1559,11 +1559,14 @@ __host__ cudaError_t CUDARTAPI cudaMallocArrayInternal(
   (*array)->num_levels = 1;
   (*array)->size = size;
   (*array)->dimensions = height > 1 ? 2 : 1;
-  ((*array)->devPtr32) =
-      (int)(long long)context->get_device()->get_gpgpu()->gpu_mallocarray(size);
+  // Keep the full device address in devPtr: the heap base does not fit
+  // in 32 bits, so deriving devPtr from the truncated devPtr32 would
+  // alias the first array to address 0 (and report allocation failure).
+  ((*array)->devPtr) =
+      context->get_device()->get_gpgpu()->gpu_mallocarray(size);
+  ((*array)->devPtr32) = (int)(long long)((*array)->devPtr);
   printf("GPGPU-Sim PTX: cudaMallocArray: devPtr32 = %d\n",
          ((*array)->devPtr32));
-  ((*array)->devPtr) = (void *)(long long)((*array)->devPtr32);
   if (((*array)->devPtr)) {
     return g_last_cudaError = cudaSuccess;
   } else {
@@ -1723,7 +1726,11 @@ void ts_resource_desc(const tex_surf_object *obj,
 
 }  // namespace
 
-__host__ cudaError_t CUDARTAPI cudaCreateTextureObject(
+// The texture/surface runtime entry points below sit outside the
+// extern "C" block further down, so each carries its own extern "C";
+// without it they export C++-mangled names and applications fail to
+// resolve them against the simulator's libcudart.
+extern "C" __host__ cudaError_t CUDARTAPI cudaCreateTextureObject(
     cudaTextureObject_t *pTexObject, const struct cudaResourceDesc *pResDesc,
     const struct cudaTextureDesc *pTexDesc,
     const struct cudaResourceViewDesc *pResViewDesc) {
@@ -1737,7 +1744,7 @@ __host__ cudaError_t CUDARTAPI cudaCreateTextureObject(
   return g_last_cudaError = cudaSuccess;
 }
 
-__host__ cudaError_t CUDARTAPI
+extern "C" __host__ cudaError_t CUDARTAPI
 cudaDestroyTextureObject(cudaTextureObject_t texObject) {
   if (g_debug_execution >= 3) announce_call(__my_func__);
   return g_last_cudaError =
@@ -1746,7 +1753,7 @@ cudaDestroyTextureObject(cudaTextureObject_t texObject) {
                  : cudaErrorInvalidValue;
 }
 
-__host__ cudaError_t CUDARTAPI cudaGetTextureObjectResourceDesc(
+extern "C" __host__ cudaError_t CUDARTAPI cudaGetTextureObjectResourceDesc(
     struct cudaResourceDesc *pResDesc, cudaTextureObject_t texObject) {
   if (g_debug_execution >= 3) announce_call(__my_func__);
   const tex_surf_object *obj = ts_gpu()->lookup_tex_surf_object(texObject);
@@ -1756,7 +1763,7 @@ __host__ cudaError_t CUDARTAPI cudaGetTextureObjectResourceDesc(
   return g_last_cudaError = cudaSuccess;
 }
 
-__host__ cudaError_t CUDARTAPI cudaGetTextureObjectTextureDesc(
+extern "C" __host__ cudaError_t CUDARTAPI cudaGetTextureObjectTextureDesc(
     struct cudaTextureDesc *pTexDesc, cudaTextureObject_t texObject) {
   if (g_debug_execution >= 3) announce_call(__my_func__);
   const tex_surf_object *obj = ts_gpu()->lookup_tex_surf_object(texObject);
@@ -1781,7 +1788,7 @@ __host__ cudaError_t CUDARTAPI cudaGetTextureObjectTextureDesc(
   return g_last_cudaError = cudaSuccess;
 }
 
-__host__ cudaError_t CUDARTAPI cudaGetTextureObjectResourceViewDesc(
+extern "C" __host__ cudaError_t CUDARTAPI cudaGetTextureObjectResourceViewDesc(
     struct cudaResourceViewDesc *pResViewDesc,
     cudaTextureObject_t texObject) {
   if (g_debug_execution >= 3) announce_call(__my_func__);
@@ -1800,7 +1807,7 @@ __host__ cudaError_t CUDARTAPI cudaGetTextureObjectResourceViewDesc(
   return g_last_cudaError = cudaSuccess;
 }
 
-__host__ cudaError_t CUDARTAPI cudaCreateSurfaceObject(
+extern "C" __host__ cudaError_t CUDARTAPI cudaCreateSurfaceObject(
     cudaSurfaceObject_t *pSurfObject,
     const struct cudaResourceDesc *pResDesc) {
   if (g_debug_execution >= 3) announce_call(__my_func__);
@@ -1812,7 +1819,7 @@ __host__ cudaError_t CUDARTAPI cudaCreateSurfaceObject(
   return g_last_cudaError = cudaSuccess;
 }
 
-__host__ cudaError_t CUDARTAPI
+extern "C" __host__ cudaError_t CUDARTAPI
 cudaDestroySurfaceObject(cudaSurfaceObject_t surfObject) {
   if (g_debug_execution >= 3) announce_call(__my_func__);
   return g_last_cudaError =
@@ -1821,7 +1828,7 @@ cudaDestroySurfaceObject(cudaSurfaceObject_t surfObject) {
                  : cudaErrorInvalidValue;
 }
 
-__host__ cudaError_t CUDARTAPI cudaGetSurfaceObjectResourceDesc(
+extern "C" __host__ cudaError_t CUDARTAPI cudaGetSurfaceObjectResourceDesc(
     struct cudaResourceDesc *pResDesc, cudaSurfaceObject_t surfObject) {
   if (g_debug_execution >= 3) announce_call(__my_func__);
   const tex_surf_object *obj = ts_gpu()->lookup_tex_surf_object(surfObject);
@@ -1831,7 +1838,7 @@ __host__ cudaError_t CUDARTAPI cudaGetSurfaceObjectResourceDesc(
   return g_last_cudaError = cudaSuccess;
 }
 
-__host__ cudaError_t CUDARTAPI cudaMalloc3DArray(
+extern "C" __host__ cudaError_t CUDARTAPI cudaMalloc3DArray(
     cudaArray_t *array, const struct cudaChannelFormatDesc *desc,
     struct cudaExtent extent, unsigned int flags) {
   if (g_debug_execution >= 3) announce_call(__my_func__);
@@ -1842,7 +1849,7 @@ __host__ cudaError_t CUDARTAPI cudaMalloc3DArray(
              (*array)->devPtr ? cudaSuccess : cudaErrorMemoryAllocation;
 }
 
-__host__ cudaError_t CUDARTAPI cudaMallocMipmappedArray(
+extern "C" __host__ cudaError_t CUDARTAPI cudaMallocMipmappedArray(
     cudaMipmappedArray_t *mipmappedArray,
     const struct cudaChannelFormatDesc *desc, struct cudaExtent extent,
     unsigned int numLevels, unsigned int flags) {
@@ -1876,7 +1883,7 @@ __host__ cudaError_t CUDARTAPI cudaMallocMipmappedArray(
   return g_last_cudaError = cudaSuccess;
 }
 
-__host__ cudaError_t CUDARTAPI cudaGetMipmappedArrayLevel(
+extern "C" __host__ cudaError_t CUDARTAPI cudaGetMipmappedArrayLevel(
     cudaArray_t *levelArray, cudaMipmappedArray_const_t mipmappedArray,
     unsigned int level) {
   if (g_debug_execution >= 3) announce_call(__my_func__);
@@ -1887,7 +1894,7 @@ __host__ cudaError_t CUDARTAPI cudaGetMipmappedArrayLevel(
   return g_last_cudaError = cudaSuccess;
 }
 
-__host__ cudaError_t CUDARTAPI
+extern "C" __host__ cudaError_t CUDARTAPI
 cudaFreeMipmappedArray(cudaMipmappedArray_t mipmappedArray) {
   if (g_debug_execution >= 3) announce_call(__my_func__);
   struct cudaArray *top = (struct cudaArray *)mipmappedArray;
@@ -1901,7 +1908,7 @@ cudaFreeMipmappedArray(cudaMipmappedArray_t mipmappedArray) {
   return g_last_cudaError = cudaSuccess;
 }
 
-__host__ cudaError_t CUDARTAPI cudaArrayGetInfo(
+extern "C" __host__ cudaError_t CUDARTAPI cudaArrayGetInfo(
     struct cudaChannelFormatDesc *desc, struct cudaExtent *extent,
     unsigned int *flags, cudaArray_const_t array) {
   if (g_debug_execution >= 3) announce_call(__my_func__);
@@ -1966,7 +1973,7 @@ char *ts_array_ptr(const struct cudaArray *array, size_t w_offset_bytes,
 
 }  // namespace
 
-__host__ cudaError_t CUDARTAPI cudaMemcpy3D(
+extern "C" __host__ cudaError_t CUDARTAPI cudaMemcpy3D(
     const struct cudaMemcpy3DParms *p) {
   if (g_debug_execution >= 3) announce_call(__my_func__);
   if (!p) return g_last_cudaError = cudaErrorInvalidValue;
@@ -2017,7 +2024,7 @@ __host__ cudaError_t CUDARTAPI cudaMemcpy3D(
   return g_last_cudaError = cudaSuccess;
 }
 
-__host__ cudaError_t CUDARTAPI cudaMemcpy3DAsync(
+extern "C" __host__ cudaError_t CUDARTAPI cudaMemcpy3DAsync(
     const struct cudaMemcpy3DParms *p, cudaStream_t stream) {
   (void)stream;
   return cudaMemcpy3D(p);
@@ -2026,9 +2033,11 @@ __host__ cudaError_t CUDARTAPI cudaMemcpy3DAsync(
 // Legacy surface references.  The surfaceReference type was removed
 // from the runtime headers, so these take the reference as an opaque
 // pointer; the registry keys bindings by that pointer and by name.
-void __cudaRegisterSurface(void **fatCubinHandle, const void *hostVar,
-                           const void **deviceAddress,
-                           const char *deviceName, int dim, int ext) {
+extern "C" void __cudaRegisterSurface(void **fatCubinHandle,
+                                      const void *hostVar,
+                                      const void **deviceAddress,
+                                      const char *deviceName, int dim,
+                                      int ext) {
   (void)fatCubinHandle;
   (void)deviceAddress;
   if (g_debug_execution >= 3) announce_call(__my_func__);
@@ -2038,7 +2047,7 @@ void __cudaRegisterSurface(void **fatCubinHandle, const void *hostVar,
   ts_gpu()->gpgpu_ptx_sim_bindNameToSurface(devStr.c_str(), hostVar, dim, ext);
 }
 
-__host__ cudaError_t CUDARTAPI cudaBindSurfaceToArray(
+extern "C" __host__ cudaError_t CUDARTAPI cudaBindSurfaceToArray(
     const struct surfaceReference *surfref, const struct cudaArray *array,
     const struct cudaChannelFormatDesc *desc) {
   (void)desc;
@@ -2048,7 +2057,7 @@ __host__ cudaError_t CUDARTAPI cudaBindSurfaceToArray(
   return g_last_cudaError = cudaSuccess;
 }
 
-__host__ cudaError_t CUDARTAPI cudaGetSurfaceReference(
+extern "C" __host__ cudaError_t CUDARTAPI cudaGetSurfaceReference(
     const struct surfaceReference **surfref, const char *symbol) {
   if (g_debug_execution >= 3) announce_call(__my_func__);
   if (!surfref || !symbol) return g_last_cudaError = cudaErrorInvalidValue;

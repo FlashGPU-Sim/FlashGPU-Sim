@@ -2716,7 +2716,9 @@ static unsigned get_tex_datasize(const ptx_instruction *pI,
           : pI->src1();
   gpgpu_t *gpu = thread->get_gpu();
   const tex_surf_object *obj = NULL;
-  if (src1.is_reg()) {
+  if (src1.is_reg() ||
+      (src1.is_memory_operand() && src1.get_symbol() &&
+       src1.get_symbol()->is_reg())) {
     ptx_reg_t v =
         thread->get_operand_value(src1, pI->dst(), B64_TYPE, thread, 1);
     obj = gpu->lookup_tex_surf_object(v.u64);
@@ -3029,8 +3031,14 @@ using flash_gpgpu_sim::wgmma_wait_group_impl;
           if (pI->get_vector() == V4_TYPE) vector_width = 4;
           if (pI->get_vector() == V8_TYPE) vector_width = 8;
           assert(vector_width != 0);
+          // Surface stores carry the object handle and coordinates
+          // before the source vector, unlike st's [addr], {data}.
           const operand_info &vector =
-              pI->has_memory_read() ? pI->dst() : pI->src1();
+              pI->has_memory_read()
+                  ? pI->dst()
+                  : (inst_opcode == SUST_OP || inst_opcode == SURED_OP)
+                        ? pI->src2()
+                        : pI->src1();
           new_addr_type addresses[MAX_ACCESSES_PER_INSN_PER_THREAD] = {};
           unsigned live_elements = 0;
           for (unsigned i = 0; i < vector_width; ++i) {

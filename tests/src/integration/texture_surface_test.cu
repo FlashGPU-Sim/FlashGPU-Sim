@@ -40,36 +40,59 @@ __global__ void surf_boundary_kernel(cudaSurfaceObject_t surf, float *out) {
 }
 
 __global__ void surf_ptx_kernel(cudaSurfaceObject_t surf, int *out) {
-  // sured.add, suq.width/height, suld.p predicate form.
-  unsigned int old;
-  asm volatile("sured.b.2d.b32.add.clamp [%0, {%1, %2}], %3;"
+  // sured.b.add (typed .u32: .b32 is only valid for and/or), suq
+  // queries, and suld.b boundary modes.  Surface loads have no
+  // predicate-destination form in PTX; out-of-bounds behaviour is
+  // selected by .trap/.clamp/.zero alone.
+  asm volatile("sured.b.add.2d.u32.clamp [%0, {%1, %2}], %3;"
                :
                : "l"(surf), "r"(0), "r"(0), "r"(7u));
   asm volatile("suq.width.b32 %0, [%1];" : "=r"(out[0]) : "l"(surf));
   asm volatile("suq.height.b32 %0, [%1];" : "=r"(out[1]) : "l"(surf));
   asm volatile("suq.channel_order.b32 %0, [%1];" : "=r"(out[2]) : "l"(surf));
   unsigned int v;
-  unsigned int pred;
-  asm volatile(
-      "{\n"
-      ".reg .pred %%p;\n"
-      "suld.b.2d.b32.p.trap %0|%%p, [%2, {%3, %4}];\n"
-      "selp.u32 %1, 1, 0, %%p;\n"
-      "}\n"
-      : "=r"(v), "=r"(pred)
-      : "l"(surf), "r"(0), "r"(0));
+  // In bounds under .trap: texel (0,0) now holds bit pattern 7.
+  asm volatile("suld.b.2d.b32.trap %0, [%1, {%2, %3}];"
+               : "=r"(v)
+               : "l"(surf), "r"(0), "r"(0));
   out[3] = (int)v;
-  out[4] = (int)pred;
+  // Out of bounds under .zero reads zero.
+  asm volatile("suld.b.2d.b32.zero %0, [%1, {%2, %3}];"
+               : "=r"(v)
+               : "l"(surf), "r"(-4), "r"(0));
+  out[4] = (int)v;
+  // Out of bounds under .clamp reads the edge texel (0,0) == 7.
+  asm volatile("suld.b.2d.b32.clamp %0, [%1, {%2, %3}];"
+               : "=r"(v)
+               : "l"(surf), "r"(-4), "r"(0));
+  out[5] = (int)v;
+  // sust.p is a formatted store: x is a sample (texel) offset, the
+  // source vector maps to R,G,B,A, and elements with no matching
+  // surface channel are ignored.  This surface has one float
+  // channel, so only 9.0f lands, at texel (2,0); texel (3,0) keeps
+  // its previous value instead of receiving the G element.
   asm volatile(
-      "{\n"
-      ".reg .pred %%p;\n"
-      "suld.b.2d.b32.p.trap %0|%%p, [%2, {%3, %4}];\n"
-      "selp.u32 %1, 1, 0, %%p;\n"
-      "}\n"
-      : "=r"(v), "=r"(pred)
-      : "l"(surf), "r"(-4), "r"(0));
-  out[5] = (int)pred;
-  (void)old;
+      "sust.p.2d.v4.b32.clamp [%0, {%1, %2}], {%3, %4, %5, %6};"
+      :
+      : "l"(surf), "r"(2), "r"(0), "f"(9.0f), "f"(8.0f), "f"(7.0f),
+        "f"(6.0f));
+  float f;
+  surf2Dread(&f, surf, 2 * 4, 0);
+  out[6] = (int)f;
+  surf2Dread(&f, surf, 3 * 4, 0);
+  out[7] = (int)f;
+}
+
+__global__ void surf_sured_p_kernel(cudaSurfaceObject_t surf) {
+  // sured.p: sample-addressed reduction.  The .b32 data is
+  // interpreted from the surface format; this surface is signed
+  // int, so .min below is a signed minimum.
+  asm volatile("sured.p.add.2d.b32.clamp [%0, {%1, %2}], %3;"
+               :
+               : "l"(surf), "r"(1), "r"(0), "r"(5));
+  asm volatile("sured.p.min.2d.b32.clamp [%0, {%1, %2}], %3;"
+               :
+               : "l"(surf), "r"(2), "r"(0), "r"(-1));
 }
 
 __global__ void tex_point_kernel(cudaTextureObject_t tex, float4 *out,
@@ -191,17 +214,44 @@ TEST(TextureSurfaceTest, SurfaceWriteReadAndBoundary) {
   EXPECT_FLOAT_EQ(after[0], 0.0f);
 
   int *d_q = nullptr;
-  ASSERT_EQ(cudaMalloc(&d_q, 6 * sizeof(int)), cudaSuccess);
+  ASSERT_EQ(cudaMalloc(&d_q, 8 * sizeof(int)), cudaSuccess);
   surf_ptx_kernel<<<1, 1>>>(surf, d_q);
-  int q[6];
+  int q[8];
   ASSERT_EQ(cudaMemcpy(q, d_q, sizeof(q), cudaMemcpyDeviceToHost),
             cudaSuccess);
   EXPECT_EQ(q[0], w);
   EXPECT_EQ(q[1], h);
-  EXPECT_EQ(q[2], 0);        // one channel
-  EXPECT_EQ(q[3], 7);        // sured.add: 0 + 7 (bit pattern of int 7)
-  EXPECT_EQ(q[4], 1);        // in-bounds predicate
-  EXPECT_EQ(q[5], 0);        // out-of-bounds predicate
+  EXPECT_EQ(q[2], 0);  // one channel
+  EXPECT_EQ(q[3], 7);  // sured.b.add.u32: 0 + 7, read back under .trap
+  EXPECT_EQ(q[4], 0);  // suld.b.zero out of bounds
+  EXPECT_EQ(q[5], 7);  // suld.b.clamp out of bounds reads edge texel
+  EXPECT_EQ(q[6], 9);  // sust.p formatted store at sample x=2
+  EXPECT_EQ(q[7], 3);  // G element ignored: texel (3,0) untouched
+
+  // Sample-addressed reduction on a signed-int surface.
+  cudaChannelFormatDesc idesc = cudaCreateChannelDesc<int>();
+  cudaArray_t iarray = nullptr;
+  ASSERT_EQ(cudaMallocArray(&iarray, &idesc, 4, 1,
+                            cudaArraySurfaceLoadStore),
+            cudaSuccess);
+  int ihost[4] = {10, 20, 30, 40};
+  ASSERT_EQ(cudaMemcpy2DToArray(iarray, 0, 0, ihost, sizeof(ihost),
+                                sizeof(ihost), 1, cudaMemcpyHostToDevice),
+            cudaSuccess);
+  cudaSurfaceObject_t isurf = make_surface(iarray);
+  surf_sured_p_kernel<<<1, 1>>>(isurf);
+  ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+  int iback[4] = {};
+  ASSERT_EQ(cudaMemcpy2DFromArray(iback, sizeof(iback), iarray, 0, 0,
+                                  sizeof(iback), 1,
+                                  cudaMemcpyDeviceToHost),
+            cudaSuccess);
+  EXPECT_EQ(iback[0], 10);
+  EXPECT_EQ(iback[1], 25);  // sured.p.add at sample x=1: 20 + 5
+  EXPECT_EQ(iback[2], -1);  // sured.p.min, signed: min(30, -1)
+  EXPECT_EQ(iback[3], 40);
+  EXPECT_EQ(cudaDestroySurfaceObject(isurf), cudaSuccess);
+  cudaFreeArray(iarray);
 
   cudaResourceDesc got{};
   ASSERT_EQ(cudaGetSurfaceObjectResourceDesc(&got, surf), cudaSuccess);

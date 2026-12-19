@@ -1326,8 +1326,8 @@ static std::list<operand_info> check_operands(
     const std::list<operand_info> &operands, gpgpu_context *ctx) {
   static int g_warn_literal_operands_two_type_inst;
   if ((opcode == CVT_OP) || (opcode == SET_OP) || (opcode == SLCT_OP) ||
-      (opcode == TEX_OP) || (opcode == MMA_OP) || (opcode == TENSOR_MMA_OP) ||
-      (opcode == FMA_OP) ||
+      (opcode == TEX_OP) || (opcode == TLD4_OP) || (opcode == MMA_OP) ||
+      (opcode == TENSOR_MMA_OP) || (opcode == FMA_OP) ||
       (opcode == WGMMA_MMA_ASYNC_OP) ||
       (opcode == WGMMA_MMA_ASYNC_SP_OP) ||
       (opcode == DP4A_OP) || (opcode == VMIN_OP) || (opcode == VMAX_OP)) {
@@ -1652,9 +1652,10 @@ ptx_instruction::ptx_instruction(
         break;
       case BYTE_COORD_OPTION:
         m_byte_coord = true;
-        // tld4.b selects the blue channel; suld.b/sust.b mark byte
-        // coordinates.  Both readings are recorded; each instruction
-        // uses the one that applies to it.
+        m_sample_coord = false;
+        // tld4.b selects the blue channel; suld.b/sust.b/sured.b mark
+        // byte coordinates.  Both readings are recorded; each
+        // instruction uses the one that applies to it.
         m_channel = 2;
         break;
       case CHANNEL_R_OPTION:
@@ -1666,8 +1667,13 @@ ptx_instruction::ptx_instruction(
       case CHANNEL_A_OPTION:
         m_channel = 3;
         break;
-      case PRED_DST_OPTION:
-        m_pred_dst = true;
+      case SAMPLE_COORD_OPTION:
+        // sust.p/sured.p (and legacy suld.p): .p is sample/formatted
+        // addressing, the counterpart of .b byte addressing.  It is
+        // not a predicate destination; no PTX surface instruction
+        // writes a predicate.
+        m_sample_coord = true;
+        m_byte_coord = false;
         break;
       case TEX_LEVEL_OPTION:
       case TEX_LEVEL_CLAMP_OPTION:

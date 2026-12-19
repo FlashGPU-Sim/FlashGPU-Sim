@@ -209,7 +209,7 @@ class ptx_recognizer;
 %token QUERY_MAX_MIPMAP_LEVEL_CLAMP_OPTION
 %token QUERY_FORCE_UNNORMALIZED_OPTION
 %token BYTE_COORD_OPTION
-%token PRED_DST_OPTION
+%token SAMPLE_COORD_OPTION
 %token CHANNEL_R_OPTION
 %token CHANNEL_G_OPTION
 %token CHANNEL_A_OPTION
@@ -730,7 +730,7 @@ option: type_spec
 	| QUERY_MAX_MIPMAP_LEVEL_CLAMP_OPTION { recognizer->add_option(QUERY_MAX_MIPMAP_LEVEL_CLAMP_OPTION); }
 	| QUERY_FORCE_UNNORMALIZED_OPTION { recognizer->add_option(QUERY_FORCE_UNNORMALIZED_OPTION); }
 	| BYTE_COORD_OPTION { recognizer->add_option(BYTE_COORD_OPTION); }
-	| PRED_DST_OPTION { recognizer->add_option(PRED_DST_OPTION); }
+	| SAMPLE_COORD_OPTION { recognizer->add_option(SAMPLE_COORD_OPTION); }
 	| CHANNEL_R_OPTION { recognizer->add_option(CHANNEL_R_OPTION); }
 	| CHANNEL_G_OPTION { recognizer->add_option(CHANNEL_G_OPTION); }
 	| CHANNEL_A_OPTION { recognizer->add_option(CHANNEL_A_OPTION); }

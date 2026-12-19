@@ -6890,7 +6890,12 @@ const tex_surf_object *ts_resolve(const ptx_instruction *pI,
                                   const operand_info &op, bool is_surface) {
   gpgpu_t *gpu = thread->get_gpu();
   const tex_surf_object *obj = NULL;
-  if (op.is_reg()) {
+  // Query instructions spell the object as [%rd], which the parser
+  // records as a memory operand over the handle register; the other
+  // forms carry the handle as a plain register operand.
+  if (op.is_reg() ||
+      (op.is_memory_operand() && op.get_symbol() &&
+       op.get_symbol()->is_reg())) {
     ptx_reg_t v = thread->get_operand_value(op, pI->dst(), B64_TYPE, thread, 1);
     obj = gpu->lookup_tex_surf_object(v.u64);
     if (!obj) {
@@ -6950,12 +6955,17 @@ int ts_type_bytes(int type) {
   }
 }
 
-// Surface coordinate decode.  Returns false when the access is out of
-// bounds under .zero (or .trap with a predicate destination); aborts
-// on an unpredicated .trap, matching a hardware trap with no handler.
+// Surface coordinate decode.  x_scale converts the lowest-dimension
+// coordinate to bytes: 1 for .b (byte addressing), the texel size
+// for formatted .p loads/stores (sample addressing), and the
+// reduction type size for sured.p (PTX scales its sample coordinate
+// by the .ctype size).  Returns false when the access is out of
+// bounds under .zero; aborts on an out-of-bounds .trap, matching a
+// hardware trap with no handler.  No surface instruction reports
+// bounds through a predicate destination.
 bool ts_surface_addr(const ptx_instruction *pI, const ts_view &v,
                      const int32_t coords[4], int access_bytes,
-                     addr_t *addr) {
+                     int x_scale, addr_t *addr) {
   unsigned geom = pI->dimension();
   // PTX array geometries put the layer first: a1d {layer, x},
   // a2d {layer, x, y}, acube {layer, x, y, face}; cube is {x, y, face}.
@@ -6963,9 +6973,7 @@ bool ts_surface_addr(const ptx_instruction *pI, const ts_view &v,
             geom == GEOM_MODIFIER_ACUBE)
                ? 1
                : 0;
-  int64_t x_bytes = pI->byte_coord()
-                        ? coords[xi]
-                        : (int64_t)coords[xi] * v.texel_bytes;
+  int64_t x_bytes = (int64_t)coords[xi] * x_scale;
   int64_t y = 0, layer = 0;
   switch (geom) {
     case GEOM_MODIFIER_1D: break;
@@ -6991,8 +6999,8 @@ bool ts_surface_addr(const ptx_instruction *pI, const ts_view &v,
       if (x_bytes < 0) x_bytes = 0;
       y = y < 0 ? 0 : (y >= v.height ? v.height - 1 : y);
       layer = layer < 0 ? 0 : (layer >= v.depth ? v.depth - 1 : layer);
-    } else if (pI->boundary_mode() == 2 || pI->pred_dst()) {
-      return false;  // .zero, or .trap reporting through the predicate
+    } else if (pI->boundary_mode() == 2) {
+      return false;  // .zero: loads return zero, stores are dropped
     } else {
       printf(
           "GPGPU-Sim PTX: ERROR: surface access out of bounds "
@@ -7023,17 +7031,7 @@ void ts_read_coords(const ptx_instruction *pI, ptx_thread_info *thread,
 
 void ts_write_dst(const ptx_instruction *pI, ptx_thread_info *thread,
                   const operand_info &dst, const ptx_reg_t *values,
-                  unsigned nelem, bool in_bounds) {
-  if (pI->pred_dst() && dst.is_vector() && dst.get_vect_nelem() == 2 &&
-      nelem == 1) {
-    // suld.p d|p form: second vector element is the predicate
-    // (PTXPlus convention: 0 = true, 1 = false).
-    thread->set_reg(dst.vec_symbol(0), values[0]);
-    ptx_reg_t pred;
-    pred.pred = in_bounds ? 0 : 1;
-    thread->set_reg(dst.vec_symbol(1), pred);
-    return;
-  }
+                  unsigned nelem) {
   if (dst.is_vector()) {
     thread->set_vector_operand_values(dst, values, nelem);
   } else {
@@ -7041,11 +7039,124 @@ void ts_write_dst(const ptx_instruction *pI, ptx_thread_info *thread,
   }
 }
 
-unsigned ts_dst_nelem(const ptx_instruction *pI, const operand_info &dst) {
+unsigned ts_dst_nelem(const operand_info &dst) {
   if (!dst.is_vector()) return 1;
   unsigned n = dst.get_vect_nelem();
-  if (pI->pred_dst() && n == 2) return 1;
   return n > 4 ? 4 : n;
+}
+
+// Formatted (.p) surface access converts between 32-bit register
+// values and the surface sample format.  The register interpretation
+// follows the format kind: f32 for float/normalized formats, u32 for
+// unsigned integer, s32 for signed integer.  (Plain unsigned/signed
+// channel descriptors are integer formats; normalized formats carry
+// their own descriptor kinds.)
+bool ts_unsigned_normalized(const ts_view &v) {
+  return v.desc.f >= cudaChannelFormatKindUnsignedNormalized8X1 &&
+         v.desc.f <= cudaChannelFormatKindUnsignedNormalized16X4;
+}
+
+bool ts_signed_normalized(const ts_view &v) {
+  return v.desc.f >= cudaChannelFormatKindSignedNormalized8X1 &&
+         v.desc.f <= cudaChannelFormatKindSignedNormalized16X4;
+}
+
+uint64_t ts_formatted_to_channel(const ts_view &v, int bits,
+                                 const ptx_reg_t &value) {
+  if (v.desc.f == cudaChannelFormatKindFloat) {
+    if (bits == 16) return f16_bits_from_f32(value.f32, RN_OPTION);
+    if (bits == 64) {
+      double d = value.f32;
+      uint64_t raw;
+      memcpy(&raw, &d, 8);
+      return raw;
+    }
+    return value.u32;
+  }
+  if (ts_unsigned_normalized(v)) {
+    double f = value.f32;
+    if (!(f > 0.0)) f = 0.0;  // also maps NaN to 0
+    if (f > 1.0) f = 1.0;
+    return (uint64_t)llround(f * (double)((1ULL << bits) - 1));
+  }
+  if (ts_signed_normalized(v)) {
+    double f = value.f32;
+    if (!(f >= -1.0)) f = -1.0;
+    if (f > 1.0) f = 1.0;
+    int64_t scale = (1LL << (bits - 1)) - 1;
+    return (uint64_t)(llround(f * (double)scale) &
+                      (int64_t)((1ULL << bits) - 1));
+  }
+  if (v.desc.f == cudaChannelFormatKindSigned) {
+    int64_t lo = -(1LL << (bits - 1));
+    int64_t hi = (1LL << (bits - 1)) - 1;
+    int64_t s = value.s32;
+    if (s < lo) s = lo;
+    if (s > hi) s = hi;
+    return (uint64_t)s & ((1ULL << bits) - 1);
+  }
+  uint64_t hi = bits >= 32 ? 0xffffffffULL : ((1ULL << bits) - 1);
+  return value.u32 > hi ? hi : value.u32;
+}
+
+// Inverse conversion for a formatted load.  The destination type
+// selects the register interpretation; .b32 takes the format's
+// natural interpretation (f32 bits for float/normalized, s32 for
+// signed, u32 otherwise).
+ptx_reg_t ts_channel_to_formatted(const ts_view &v, int bits, uint64_t raw,
+                                  int type) {
+  ptx_reg_t result;
+  result.u64 = 0;
+  double as_float;
+  int64_t as_signed;
+  uint64_t as_unsigned;
+  if (v.desc.f == cudaChannelFormatKindFloat) {
+    if (bits == 16) {
+      as_float = (double)f32_from_f16_bits((uint16_t)raw);
+    } else if (bits == 64) {
+      memcpy(&as_float, &raw, 8);
+    } else {
+      uint32_t u = (uint32_t)raw;
+      float f;
+      memcpy(&f, &u, 4);
+      as_float = f;
+    }
+    as_signed = (int64_t)as_float;
+    as_unsigned = as_float > 0.0 ? (uint64_t)as_float : 0;
+  } else if (ts_unsigned_normalized(v)) {
+    as_unsigned = raw;
+    as_signed = (int64_t)raw;
+    as_float = (double)raw / (double)((1ULL << bits) - 1);
+  } else if (ts_signed_normalized(v) ||
+             v.desc.f == cudaChannelFormatKindSigned) {
+    as_signed = bits == 8 ? (int8_t)raw
+                : bits == 16 ? (int16_t)raw
+                             : (int32_t)raw;
+    as_unsigned = (uint64_t)(uint32_t)as_signed;
+    as_float = ts_signed_normalized(v)
+                   ? std::max(-1.0, (double)as_signed /
+                                         (double)((1LL << (bits - 1)) - 1))
+                   : (double)as_signed;
+  } else {
+    as_unsigned = raw;
+    as_signed = (int64_t)raw;
+    as_float = (double)raw;
+  }
+  bool float_result =
+      type == F32_TYPE ||
+      (type == B32_TYPE &&
+       (v.desc.f == cudaChannelFormatKindFloat ||
+        ts_unsigned_normalized(v) || ts_signed_normalized(v)));
+  if (float_result) {
+    result.f32 = (float)as_float;
+  } else if (type == S32_TYPE ||
+             (type == B32_TYPE &&
+              v.desc.f == cudaChannelFormatKindSigned)) {
+    result.s32 = (int32_t)as_signed;
+  } else {
+    result.u32 = (uint32_t)as_unsigned;
+  }
+  return result;
 }
 
 }  // namespace
@@ -7057,21 +7168,53 @@ void suld_impl(const ptx_instruction *pI, ptx_thread_info *thread) {
   ptx_reg_t coords[4];
   ts_read_coords(pI, thread, pI->src2(), coords);
   int32_t c[4] = {coords[0].s32, coords[1].s32, coords[2].s32, coords[3].s32};
-  unsigned nelem = ts_dst_nelem(pI, dst);
+  unsigned nelem = ts_dst_nelem(dst);
   int elem_bytes = ts_type_bytes(pI->get_type());
   ptx_reg_t values[4];
   for (int i = 0; i < 4; i++) values[i].u64 = 0;
   addr_t addr = v.base;
-  bool in_bounds =
-      ts_surface_addr(pI, v, c, (int)nelem * elem_bytes, &addr);
-  if (in_bounds) {
-    memory_space *mem = thread->get_global_memory();
-    for (unsigned i = 0; i < nelem; i++)
-      mem->read(addr + i * elem_bytes, elem_bytes, &values[i].u64);
+  if (pI->sample_coord()) {
+    // Legacy formatted load (suld.p.geom.v4.dtype): modern PTX only
+    // has the unformatted suld.b form, but PTX written for older
+    // targets still reaches the simulator's own PTX parser.  The x
+    // coordinate is a sample offset; each present channel is
+    // converted to the destination type and destination elements
+    // for absent channels are left unwritten.
+    if (dst.is_vector())
+      thread->get_vector_operand_values(dst, values, nelem);
+    bool in_bounds =
+        ts_surface_addr(pI, v, c, v.texel_bytes, v.texel_bytes, &addr);
+    if (in_bounds) {
+      memory_space *mem = thread->get_global_memory();
+      int bits[4] = {v.desc.x, v.desc.y, v.desc.z, v.desc.w};
+      size_t offset = 0;
+      for (unsigned ch = 0; ch < nelem && ch < 4; ch++) {
+        if (!bits[ch]) continue;
+        uint64_t raw = 0;
+        mem->read(addr + offset, bits[ch] / 8, &raw);
+        offset += bits[ch] / 8;
+        values[ch] =
+            ts_channel_to_formatted(v, bits[ch], raw, pI->get_type());
+      }
+    } else {
+      // .zero boundary: present channels read as zero.
+      int bits[4] = {v.desc.x, v.desc.y, v.desc.z, v.desc.w};
+      for (unsigned ch = 0; ch < nelem && ch < 4; ch++)
+        if (bits[ch]) values[ch].u64 = 0;
+    }
+  } else {
+    // suld.b: unformatted load, x is a byte offset.
+    bool in_bounds =
+        ts_surface_addr(pI, v, c, (int)nelem * elem_bytes, 1, &addr);
+    if (in_bounds) {
+      memory_space *mem = thread->get_global_memory();
+      for (unsigned i = 0; i < nelem; i++)
+        mem->read(addr + i * elem_bytes, elem_bytes, &values[i].u64);
+    }
   }
   thread->m_last_effective_address = addr;
   thread->m_last_memory_space = surf_space;
-  ts_write_dst(pI, thread, dst, values, nelem, in_bounds);
+  ts_write_dst(pI, thread, dst, values, nelem);
 }
 
 void sust_impl(const ptx_instruction *pI, ptx_thread_info *thread) {
@@ -7092,13 +7235,34 @@ void sust_impl(const ptx_instruction *pI, ptx_thread_info *thread) {
     values[0] =
         thread->get_operand_value(src, src, pI->get_type(), thread, 1);
   addr_t addr = v.base;
-  bool in_bounds =
-      ts_surface_addr(pI, v, c, (int)nelem * elem_bytes, &addr);
-  if (in_bounds) {
-    memory_space *mem = thread->get_global_memory();
-    for (unsigned i = 0; i < nelem; i++)
-      mem->write(addr + i * elem_bytes, elem_bytes, &values[i].u64, thread,
-                 pI);
+  if (pI->sample_coord()) {
+    // sust.p.geom.vec.b32: formatted store, x is a sample offset.
+    // Source elements map to R,G,B,A; elements with no matching
+    // surface channel are ignored and each written channel is
+    // converted to the surface format.
+    bool in_bounds =
+        ts_surface_addr(pI, v, c, v.texel_bytes, v.texel_bytes, &addr);
+    if (in_bounds) {
+      memory_space *mem = thread->get_global_memory();
+      int bits[4] = {v.desc.x, v.desc.y, v.desc.z, v.desc.w};
+      size_t offset = 0;
+      for (unsigned ch = 0; ch < nelem && ch < 4; ch++) {
+        if (!bits[ch]) continue;
+        uint64_t raw = ts_formatted_to_channel(v, bits[ch], values[ch]);
+        mem->write(addr + offset, bits[ch] / 8, &raw, thread, pI);
+        offset += bits[ch] / 8;
+      }
+    }
+  } else {
+    // sust.b: unformatted store, x is a byte offset.
+    bool in_bounds =
+        ts_surface_addr(pI, v, c, (int)nelem * elem_bytes, 1, &addr);
+    if (in_bounds) {
+      memory_space *mem = thread->get_global_memory();
+      for (unsigned i = 0; i < nelem; i++)
+        mem->write(addr + i * elem_bytes, elem_bytes, &values[i].u64,
+                   thread, pI);
+    }
   }
   thread->m_last_effective_address = addr;
   thread->m_last_memory_space = surf_space;
@@ -7115,7 +7279,10 @@ void sured_impl(const ptx_instruction *pI, ptx_thread_info *thread) {
   ptx_reg_t operand =
       thread->get_operand_value(pI->src2(), pI->src2(), type, thread, 1);
   addr_t addr = v.base;
-  bool in_bounds = ts_surface_addr(pI, v, c, elem_bytes, &addr);
+  // sured.b takes a byte x coordinate; sured.p takes a sample x
+  // coordinate scaled by the reduction type size (.b32/.b64).
+  int x_scale = pI->sample_coord() ? elem_bytes : 1;
+  bool in_bounds = ts_surface_addr(pI, v, c, elem_bytes, x_scale, &addr);
   thread->m_last_effective_address = addr;
   thread->m_last_memory_space = surf_space;
   if (!in_bounds) return;
@@ -7125,9 +7292,17 @@ void sured_impl(const ptx_instruction *pI, ptx_thread_info *thread) {
   mem->read(addr, elem_bytes, &old.u64);
   ptx_reg_t result = old;
   unsigned op = pI->get_atomic();
+  // PTX sured types are integer/bit types only (add/min/max on
+  // .u32/.s32/.u64/.s64, and/or on .b32); there is no float sured.
+  // The float branch below only serves hand-written PTX that the
+  // simulator's parser accepts anyway.
   bool is_float = type == F32_TYPE || type == F64_TYPE || type == FF64_TYPE;
+  // sured.p's .b32/.b64 data is interpreted as signed or unsigned
+  // according to the surface format (SINT vs UINT).
   bool is_signed = type == S32_TYPE || type == S64_TYPE || type == S16_TYPE ||
-                   type == S8_TYPE;
+                   type == S8_TYPE ||
+                   (pI->sample_coord() &&
+                    v.desc.f == cudaChannelFormatKindSigned);
   if (is_float) {
     double a = type == F32_TYPE ? old.f32 : old.f64;
     double b = type == F32_TYPE ? operand.f32 : operand.f64;
