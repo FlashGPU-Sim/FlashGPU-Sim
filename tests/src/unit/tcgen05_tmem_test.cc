@@ -348,3 +348,79 @@ TEST(Tcgen05TmemTest, MmaF16KnownPatternWithAccum) {
   EXPECT_FLOAT_EQ(tcgen05_bits_to_f32(result[0]), 18.5f);
   EXPECT_FLOAT_EQ(tcgen05_bits_to_f32(result.back()), 18.5f);
 }
+
+TEST(Tcgen05ShapeTest, MmaShapeValidationFollowsKindAndCtaGroup) {
+  EXPECT_EQ(tcgen05_mma_shape_error(TCGEN05_MMA_KIND_F16, 1, false, 64, 8,
+                                    16),
+            nullptr);
+  EXPECT_EQ(tcgen05_mma_shape_error(TCGEN05_MMA_KIND_F16, 1, false, 128,
+                                    256, 16),
+            nullptr);
+  EXPECT_EQ(tcgen05_mma_shape_error(TCGEN05_MMA_KIND_F16, 2, false, 256,
+                                    16, 16),
+            nullptr);
+  EXPECT_EQ(tcgen05_mma_shape_error(TCGEN05_MMA_KIND_TF32, 1, true, 128,
+                                    64, 16),
+            nullptr);
+  EXPECT_EQ(tcgen05_mma_shape_error(TCGEN05_MMA_KIND_MXF4, 1, false, 128,
+                                    64, 64),
+            nullptr);
+  // M=32 is a .ws-only shape; the non-.ws form must reject it.
+  EXPECT_NE(tcgen05_mma_shape_error(TCGEN05_MMA_KIND_F16, 1, false, 32, 64,
+                                    16),
+            nullptr);
+  EXPECT_NE(tcgen05_mma_shape_error(TCGEN05_MMA_KIND_F16, 1, false, 64, 12,
+                                    16),
+            nullptr);
+  EXPECT_NE(tcgen05_mma_shape_error(TCGEN05_MMA_KIND_F16, 2, false, 64, 64,
+                                    16),
+            nullptr);
+  EXPECT_NE(tcgen05_mma_shape_error(TCGEN05_MMA_KIND_F16, 1, false, 64, 64,
+                                    32),
+            nullptr);
+  // Block-scaled kinds have no M=64 cta_group::1 form and no sparse form.
+  EXPECT_NE(tcgen05_mma_shape_error(TCGEN05_MMA_KIND_MXF8F6F4, 1, false, 64,
+                                    64, 32),
+            nullptr);
+  EXPECT_NE(tcgen05_mma_shape_error(TCGEN05_MMA_KIND_MXF8F6F4, 1, true, 128,
+                                    64, 64),
+            nullptr);
+  // kind::i8 N granularity coarsens above 32 and with cta_group::2.
+  EXPECT_EQ(tcgen05_mma_shape_error(TCGEN05_MMA_KIND_I8, 1, false, 64, 24,
+                                    32),
+            nullptr);
+  EXPECT_NE(tcgen05_mma_shape_error(TCGEN05_MMA_KIND_I8, 1, false, 64, 40,
+                                    32),
+            nullptr);
+  EXPECT_NE(tcgen05_mma_shape_error(TCGEN05_MMA_KIND_I8, 2, false, 128, 16,
+                                    32),
+            nullptr);
+}
+
+TEST(Tcgen05ShapeTest, LdStShapeValidationCapsRegisterVector) {
+  EXPECT_EQ(tcgen05_ldst_registers_per_thread(TCGEN05_LDST_SHAPE_32X32B,
+                                              128),
+            128u);
+  EXPECT_EQ(tcgen05_ldst_registers_per_thread(TCGEN05_LDST_SHAPE_16X128B,
+                                              64),
+            128u);
+  EXPECT_EQ(tcgen05_ldst_registers_per_thread(TCGEN05_LDST_SHAPE_16X256B,
+                                              32),
+            128u);
+  // The NA cells of the PTX shape/.num table.
+  EXPECT_EQ(tcgen05_ldst_registers_per_thread(TCGEN05_LDST_SHAPE_16X256B,
+                                              64),
+            0u);
+  EXPECT_EQ(tcgen05_ldst_registers_per_thread(TCGEN05_LDST_SHAPE_16X128B,
+                                              128),
+            0u);
+  EXPECT_EQ(tcgen05_ldst_shape_error(TCGEN05_LDST_SHAPE_16X64B, 64, 64),
+            nullptr);
+  // Vector length must match the shape/.num combination exactly.
+  EXPECT_NE(tcgen05_ldst_shape_error(TCGEN05_LDST_SHAPE_16X128B, 4, 4),
+            nullptr);
+  EXPECT_NE(tcgen05_ldst_shape_error(TCGEN05_LDST_SHAPE_UNKNOWN, 4, 4),
+            nullptr);
+  EXPECT_NE(tcgen05_ldst_shape_error(TCGEN05_LDST_SHAPE_32X32B, 3, 3),
+            nullptr);
+}

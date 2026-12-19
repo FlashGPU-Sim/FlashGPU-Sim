@@ -63,9 +63,97 @@ static unsigned tcgen05_cta_group(const ptx_instruction *pI) {
   return 1;
 }
 
+[[noreturn]] static void tcgen05_fatal(const ptx_instruction *pI,
+                                       const char *message) {
+  fprintf(stderr, "GPGPU-Sim PTX: ERROR ** %s: %s\n", message,
+          pI->to_string().c_str());
+  abort();
+}
+
 static void tcgen05_assert_cta_group1(const ptx_instruction *pI) {
-  assert(tcgen05_cta_group(pI) == 1 &&
-         "TCGen05 cta_group::2 is parsed but not implemented");
+  if (tcgen05_cta_group(pI) != 1)
+    tcgen05_fatal(pI, "TCGen05 cta_group::2 is PTX-legal but not implemented");
+}
+
+// Exactly one .kind qualifier must be present; returns UNKNOWN (with
+// *count set) when it is missing or repeated.
+static tcgen05_mma_kind_t tcgen05_mma_kind(const ptx_instruction *pI,
+                                           unsigned *count) {
+  static const struct {
+    int option;
+    tcgen05_mma_kind_t kind;
+  } kKinds[] = {{TCGEN05_KIND_F16_OPTION, TCGEN05_MMA_KIND_F16},
+                {TCGEN05_KIND_TF32_OPTION, TCGEN05_MMA_KIND_TF32},
+                {TCGEN05_KIND_I8_OPTION, TCGEN05_MMA_KIND_I8},
+                {TCGEN05_KIND_F8F6F4_OPTION, TCGEN05_MMA_KIND_F8F6F4},
+                {TCGEN05_KIND_MXF8F6F4_OPTION, TCGEN05_MMA_KIND_MXF8F6F4},
+                {TCGEN05_KIND_MXF4_OPTION, TCGEN05_MMA_KIND_MXF4},
+                {TCGEN05_KIND_MXF4NVF4_OPTION, TCGEN05_MMA_KIND_MXF4NVF4}};
+  tcgen05_mma_kind_t result = TCGEN05_MMA_KIND_UNKNOWN;
+  *count = 0;
+  for (const auto &entry : kKinds) {
+    if (tcgen05_has_option(pI, entry.option)) {
+      result = entry.kind;
+      ++*count;
+    }
+  }
+  return result;
+}
+
+// Validate a tcgen05.ld/st shape/.num/register-vector combination and
+// return the b32 registers per thread. Fatal with a named constraint on
+// any illegal combination, in release builds too.
+static unsigned tcgen05_validate_ldst_shape(const ptx_instruction *pI,
+                                            const operand_info &vector_op,
+                                            const char *opcode_name) {
+  static const struct {
+    int option;
+    tcgen05_ldst_shape_t shape;
+  } kShapes[] = {{TCGEN05_16X64B_OPTION, TCGEN05_LDST_SHAPE_16X64B},
+                 {TCGEN05_16X128B_OPTION, TCGEN05_LDST_SHAPE_16X128B},
+                 {TCGEN05_16X256B_OPTION, TCGEN05_LDST_SHAPE_16X256B},
+                 {TCGEN05_32X32B_OPTION, TCGEN05_LDST_SHAPE_32X32B},
+                 {TCGEN05_16X32BX2_OPTION, TCGEN05_LDST_SHAPE_16X32BX2}};
+  static const struct {
+    int option;
+    unsigned num;
+  } kNums[] = {{X1_OPTION, 1},   {X2_OPTION, 2},    {X4_OPTION, 4},
+               {X8_OPTION, 8},   {X16_OPTION, 16},  {X32_OPTION, 32},
+               {X64_OPTION, 64}, {X128_OPTION, 128}};
+  tcgen05_ldst_shape_t shape = TCGEN05_LDST_SHAPE_UNKNOWN;
+  unsigned shape_count = 0;
+  for (const auto &entry : kShapes) {
+    if (tcgen05_has_option(pI, entry.option)) {
+      shape = entry.shape;
+      ++shape_count;
+    }
+  }
+  unsigned num = 0;
+  unsigned num_count = 0;
+  for (const auto &entry : kNums) {
+    if (tcgen05_has_option(pI, entry.option)) {
+      num = entry.num;
+      ++num_count;
+    }
+  }
+  if (shape_count != 1 || num_count != 1 || !vector_op.is_vector()) {
+    fprintf(stderr,
+            "GPGPU-Sim PTX: ERROR ** tcgen05.%s needs exactly one shape "
+            "(.16x64b/.16x128b/.16x256b/.32x32b/.16x32bx2), one .num "
+            "(.x1-.x128) and a register vector: %s\n",
+            opcode_name, pI->to_string().c_str());
+    abort();
+  }
+  if (const char *error =
+          tcgen05_ldst_shape_error(shape, num, vector_op.get_vect_nelem())) {
+    fprintf(stderr,
+            "GPGPU-Sim PTX: ERROR ** invalid tcgen05.%s shape "
+            ".x%u with %u registers: %s: %s\n",
+            opcode_name, num, vector_op.get_vect_nelem(), error,
+            pI->to_string().c_str());
+    abort();
+  }
+  return tcgen05_ldst_registers_per_thread(shape, num);
 }
 
 bool tcgen05_has_option(const ptx_instruction *pI, int option) {
@@ -390,7 +478,40 @@ void handle_tcgen05_mma_inst(const ptx_instruction *pI,
     return;
   tcgen05_assert_cta_group1(pI);
   assert(pI->get_num_operands() >= 5);
-  assert(tcgen05_has_option(pI, TCGEN05_KIND_F16_OPTION));
+  unsigned kind_count = 0;
+  const tcgen05_mma_kind_t kind = tcgen05_mma_kind(pI, &kind_count);
+  if (kind_count != 1)
+    tcgen05_fatal(pI, "tcgen05.mma needs exactly one .kind qualifier");
+  if (kind != TCGEN05_MMA_KIND_F16) {
+    // The non-block-scaled kinds share the idesc M/N/sparsity layout, so
+    // an illegal shape is reported as illegal rather than unsupported.
+    // Block-scaled idesc layouts differ; those go straight to unsupported.
+    const bool block_scaled = kind == TCGEN05_MMA_KIND_MXF8F6F4 ||
+                              kind == TCGEN05_MMA_KIND_MXF4 ||
+                              kind == TCGEN05_MMA_KIND_MXF4NVF4;
+    if (!block_scaled) {
+      const uint32_t idesc = tcgen05_read_operand(pI, thread, 3).u32;
+      const bool sparse = ((idesc >> 2) & 0x1) != 0;
+      const uint32_t m = ((idesc >> 24) & 0x1f) << 4;
+      const uint32_t n = ((idesc >> 17) & 0x3f) << 3;
+      const uint32_t k = tcgen05_mma_dense_k(kind) * (sparse ? 2 : 1);
+      if (const char *error = tcgen05_mma_shape_error(
+              kind, tcgen05_cta_group(pI), sparse, m, n, k)) {
+        fprintf(stderr,
+                "GPGPU-Sim PTX: ERROR ** invalid tcgen05.mma shape "
+                "M=%u N=%u K=%u %s cta_group::%u: %s: %s\n",
+                m, n, k, tcgen05_mma_kind_name(kind), tcgen05_cta_group(pI),
+                error, pI->to_string().c_str());
+        abort();
+      }
+    }
+    fprintf(stderr,
+            "GPGPU-Sim PTX: ERROR ** tcgen05.mma %s is PTX-legal but "
+            "not implemented (only dense kind::f16 cta_group::1 "
+            "executes): %s\n",
+            tcgen05_mma_kind_name(kind), pI->to_string().c_str());
+    abort();
+  }
 
   const operand_info &d_tmem = pI->operand_lookup(0);
   const operand_info &a_desc_op = pI->operand_lookup(1);
@@ -487,7 +608,7 @@ void handle_tcgen05_ld_inst(const ptx_instruction *pI,
 
   const operand_info &dst = pI->operand_lookup(0);
   const operand_info &addr = pI->operand_lookup(1);
-  assert(dst.is_vector());
+  tcgen05_validate_ldst_shape(pI, dst, "ld");
 
   flash_gpgpu_sim::tcgen05_tmem_manager_t &manager =
       thread->get_gpu()->get_tcgen05_tmem_manager();
@@ -515,7 +636,7 @@ void handle_tcgen05_st_inst(const ptx_instruction *pI,
 
   const operand_info &addr = pI->operand_lookup(0);
   const operand_info &src = pI->operand_lookup(1);
-  assert(src.is_vector());
+  tcgen05_validate_ldst_shape(pI, src, "st");
 
   flash_gpgpu_sim::tcgen05_tmem_manager_t &manager =
       thread->get_gpu()->get_tcgen05_tmem_manager();
@@ -678,9 +799,9 @@ tcgen05_op_t tcgen05_timing_op(const ptx_instruction *inst,
   } else if (opcode == TCGEN05_LD_OP || opcode == TCGEN05_ST_OP) {
     const unsigned operand_index = opcode == TCGEN05_LD_OP ? 0 : 1;
     const operand_info &vector_operand = inst->operand_lookup(operand_index);
-    assert(vector_operand.is_vector());
-    const unsigned index =
-        tcgen05_vector_width_index(vector_operand.get_vect_nelem());
+    const unsigned registers = tcgen05_validate_ldst_shape(
+        inst, vector_operand, opcode == TCGEN05_LD_OP ? "ld" : "st");
+    const unsigned index = tcgen05_vector_width_index(registers);
     if (opcode == TCGEN05_LD_OP) {
       op.completion_latency = config->tcgen05_ld_completion_latency[index];
       op.initiation_interval = config->tcgen05_ld_initiation_interval[index];
@@ -688,6 +809,16 @@ tcgen05_op_t tcgen05_timing_op(const ptx_instruction *inst,
       op.completion_latency = config->tcgen05_st_completion_latency[index];
       op.initiation_interval = config->tcgen05_st_initiation_interval[index];
     }
+    // The register vector drains through the register file, so wide
+    // forms (x64/x128) occupy it proportionally longer: floor both the
+    // completion tcgen05.wait drains on and the initiation interval.
+    const unsigned rf_cycles = tcgen05_rf_service_cycles(
+        registers, config->warp_size,
+        config->gpgpu_tcgen05_ldst_rf_bytes_per_cycle);
+    if (rf_cycles > op.completion_latency)
+      op.completion_latency = rf_cycles;
+    if (rf_cycles > op.initiation_interval)
+      op.initiation_interval = rf_cycles;
   } else {
     assert(opcode == TCGEN05_SHIFT_OP);
     op.completion_latency = config->ptx_opcode_tcgen05_shift_latency;
