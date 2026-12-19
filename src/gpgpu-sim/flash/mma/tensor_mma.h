@@ -92,6 +92,12 @@ void tensor_mma_tf32_impl(const ptx_instruction *pI, core_t *core,
                           warp_inst_t inst, int M, int N, int K, bool saturate,
                           unsigned tid, const operand_info &dst);
 
+// tensor_mma_f64_impl: FP64 (DMMA) floating-point MMA implementation
+// Implements functional simulation for M16N8K4/K8 with F64 inputs/accumulator
+void tensor_mma_f64_impl(const ptx_instruction *pI, core_t *core,
+                         warp_inst_t inst, int M, int N, int K, bool saturate,
+                         unsigned tid, const operand_info &dst);
+
 // tensor_mma_s8_impl: S8/U8 integer MMA implementation
 // Implements functional simulation for M16N8K16/K32 integer tensor cores
 void tensor_mma_s8_impl(const ptx_instruction *pI, core_t *core,

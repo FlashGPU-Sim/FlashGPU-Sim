@@ -344,6 +344,7 @@ void tensor_mma_impl(const ptx_instruction *pI, core_t *core,
   bool is_f16_type = (input_type == F16_TYPE);
   bool is_bf16_type = (input_type == BF16_TYPE);
   bool is_tf32_type = (input_type == TF32_TYPE);
+  bool is_f64_type = (input_type == F64_TYPE);
   bool is_s8_type = (input_type == S8_TYPE || input_type == U8_TYPE);
 
   // Determine matrix dimensions based on shape
@@ -389,6 +390,7 @@ void tensor_mma_impl(const ptx_instruction *pI, core_t *core,
     const char *type_str = is_f16_type    ? "F16"
                            : is_bf16_type ? "BF16"
                            : is_tf32_type ? "TF32"
+                           : is_f64_type  ? "F64"
                            : is_s8_type   ? "S8"
                                           : "UNKNOWN";
     mma_trace.append(
@@ -424,6 +426,10 @@ void tensor_mma_impl(const ptx_instruction *pI, core_t *core,
     }
     // S8/U8 integer MMA implementation for M16N8K16/K32
     tensor_mma_s8_impl(pI, core, inst, M, N, K, saturate, tid, dst);
+    return;
+  } else if (is_f64_type) {
+    // FP64 (DMMA) implementation for M16N8K4/K8
+    tensor_mma_f64_impl(pI, core, inst, M, N, K, saturate, tid, dst);
     return;
   } else if (is_tf32_type) {
     // TF32 floating-point MMA implementation for M16N8K8
