@@ -641,6 +641,20 @@ class gpgpu_t {
                                  const tex_surf_object &obj) {
     m_NameToTexSurfObject[name] = obj;
   }
+  const void *find_surface_ref(const std::string &name) const {
+    for (std::map<const void *, std::string>::const_iterator t =
+             m_SurfaceRefToName.begin();
+         t != m_SurfaceRefToName.end(); ++t)
+      if (t->second == name) return t->first;
+    return NULL;
+  }
+  const void *find_texture_ref(const std::string &name) const {
+    std::map<std::string,
+             std::set<const struct textureReference *> >::const_iterator t =
+        m_NameToTextureRef.find(name);
+    if (t == m_NameToTextureRef.end() || t->second.empty()) return NULL;
+    return *t->second.begin();
+  }
   bool has_named_tex_surf_object(const std::string &name) const {
     return m_NameToTexSurfObject.find(name) != m_NameToTexSurfObject.end();
   }

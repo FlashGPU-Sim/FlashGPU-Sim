@@ -191,6 +191,11 @@ struct cudaArray {
   int height;
   int size;  // in bytes
   unsigned dimensions;
+  int depth;
+  unsigned flags;
+  size_t pitch;
+  unsigned num_levels;
+  struct cudaArray **levels;
 };
 
 #if !defined(__dv)
@@ -1546,12 +1551,14 @@ __host__ cudaError_t CUDARTAPI cudaMallocArrayInternal(
   unsigned size =
       width * height * ((desc->x + desc->y + desc->z + desc->w) / 8);
   CUctx_st *context = GPGPUSim_Context(ctx);
-  (*array) = (struct cudaArray *)malloc(sizeof(struct cudaArray));
+  (*array) = (struct cudaArray *)calloc(1, sizeof(struct cudaArray));
   (*array)->desc = *desc;
   (*array)->width = width;
   (*array)->height = height;
+  (*array)->depth = 1;
+  (*array)->num_levels = 1;
   (*array)->size = size;
-  (*array)->dimensions = 2;
+  (*array)->dimensions = height > 1 ? 2 : 1;
   ((*array)->devPtr32) =
       (int)(long long)context->get_device()->get_gpgpu()->gpu_mallocarray(size);
   printf("GPGPU-Sim PTX: cudaMallocArray: devPtr32 = %d\n",
@@ -1562,6 +1569,1271 @@ __host__ cudaError_t CUDARTAPI cudaMallocArrayInternal(
   } else {
     return g_last_cudaError = cudaErrorMemoryAllocation;
   }
+}
+
+// ---------------------------------------------------------------------------
+// Texture/surface objects and CUDA arrays.
+//
+// Objects are registered in the gpgpu_t registry and handed to the
+// application (and kernels) as opaque 64-bit handles; PTX tex/suld
+// resolve the handle back to the backing cudaArray.  Linear and
+// pitch2D resources synthesize an array view over the caller's device
+// allocation so one addressing path serves every resource type.
+// ---------------------------------------------------------------------------
+namespace {
+
+gpgpu_t *ts_gpu() {
+  CUctx_st *context = GPGPUSim_Context(GPGPU_Context());
+  return context->get_device()->get_gpgpu();
+}
+
+int ts_texel_bytes(const struct cudaChannelFormatDesc &d) {
+  int bytes = (d.x + d.y + d.z + d.w) / 8;
+  return bytes > 0 ? bytes : 4;
+}
+
+struct cudaArray *ts_alloc_array(const struct cudaChannelFormatDesc *desc,
+                                 size_t width, size_t height, size_t depth,
+                                 unsigned flags) {
+  struct cudaArray *array =
+      (struct cudaArray *)calloc(1, sizeof(struct cudaArray));
+  array->desc = *desc;
+  array->width = (int)width;
+  array->height = (int)height;
+  array->depth = depth ? (int)depth : 1;
+  array->dimensions = depth > 1 ? 3 : (height > 1 ? 2 : 1);
+  array->flags = flags;
+  array->num_levels = 1;
+  size_t size = width * (height ? height : 1) * (depth ? depth : 1) *
+                ts_texel_bytes(*desc);
+  array->size = (int)size;
+  array->devPtr = ts_gpu()->gpu_mallocarray(size);
+  array->devPtr32 = (int)(long long)array->devPtr;
+  return array;
+}
+
+cudaError_t ts_object_from_resource(const struct cudaResourceDesc *res,
+                                    const struct cudaTextureDesc *tex,
+                                    const struct cudaResourceViewDesc *view,
+                                    bool is_surface, tex_surf_object *obj) {
+  if (!res) return cudaErrorInvalidValue;
+  obj->is_surface = is_surface;
+  obj->resource_type = (int)res->resType;
+  switch (res->resType) {
+    case cudaResourceTypeArray:
+      if (!res->res.array.array) return cudaErrorInvalidValue;
+      obj->array = res->res.array.array;
+      break;
+    case cudaResourceTypeMipmappedArray:
+      if (!res->res.mipmap.mipmap) return cudaErrorInvalidValue;
+      obj->array = (const struct cudaArray *)res->res.mipmap.mipmap;
+      break;
+    case cudaResourceTypeLinear:
+    case cudaResourceTypePitch2D: {
+      if (is_surface) return cudaErrorInvalidValue;
+      struct cudaArray *array =
+          (struct cudaArray *)calloc(1, sizeof(struct cudaArray));
+      if (res->resType == cudaResourceTypeLinear) {
+        if (!res->res.linear.devPtr) return cudaErrorInvalidValue;
+        array->desc = res->res.linear.desc;
+        array->width =
+            (int)(res->res.linear.sizeInBytes / ts_texel_bytes(array->desc));
+        array->height = 1;
+        array->size = (int)res->res.linear.sizeInBytes;
+        array->devPtr = res->res.linear.devPtr;
+        obj->resource_dev_ptr = res->res.linear.devPtr;
+        obj->resource_size = res->res.linear.sizeInBytes;
+      } else {
+        if (!res->res.pitch2D.devPtr) return cudaErrorInvalidValue;
+        array->desc = res->res.pitch2D.desc;
+        array->width = (int)res->res.pitch2D.width;
+        array->height = (int)res->res.pitch2D.height;
+        array->pitch = res->res.pitch2D.pitchInBytes;
+        array->size = (int)(res->res.pitch2D.pitchInBytes *
+                            res->res.pitch2D.height);
+        array->devPtr = res->res.pitch2D.devPtr;
+        obj->resource_dev_ptr = res->res.pitch2D.devPtr;
+        obj->resource_pitch = res->res.pitch2D.pitchInBytes;
+      }
+      array->depth = 1;
+      array->dimensions = array->height > 1 ? 2 : 1;
+      array->num_levels = 1;
+      array->devPtr32 = (int)(long long)array->devPtr;
+      obj->array = array;
+      obj->owns_array = true;
+      break;
+    }
+    default:
+      return cudaErrorInvalidValue;
+  }
+  if (tex) {
+    obj->address_mode[0] = (int)tex->addressMode[0];
+    obj->address_mode[1] = (int)tex->addressMode[1];
+    obj->address_mode[2] = (int)tex->addressMode[2];
+    obj->filter_mode = (int)tex->filterMode;
+    obj->read_mode = (int)tex->readMode;
+    obj->sRGB = tex->sRGB;
+    for (int i = 0; i < 4; i++) obj->border_color[i] = tex->borderColor[i];
+    obj->normalized_coords = tex->normalizedCoords;
+    obj->max_anisotropy = tex->maxAnisotropy;
+    obj->mipmap_filter_mode = (int)tex->mipmapFilterMode;
+    obj->mipmap_level_bias = tex->mipmapLevelBias;
+    obj->min_mipmap_level_clamp = tex->minMipmapLevelClamp;
+    obj->max_mipmap_level_clamp = tex->maxMipmapLevelClamp;
+    obj->seamless_cubemap = tex->seamlessCubemap;
+  }
+  if (view) {
+    obj->view_format = (int)view->format;
+    obj->view_width = view->width;
+    obj->view_height = view->height;
+    obj->view_depth = view->depth;
+    obj->first_mipmap_level = view->firstMipmapLevel;
+    obj->last_mipmap_level = view->lastMipmapLevel;
+    obj->first_layer = view->firstLayer;
+    obj->last_layer = view->lastLayer;
+  }
+  return cudaSuccess;
+}
+
+void ts_resource_desc(const tex_surf_object *obj,
+                      struct cudaResourceDesc *res) {
+  memset(res, 0, sizeof(*res));
+  res->resType = (enum cudaResourceType)obj->resource_type;
+  switch (res->resType) {
+    case cudaResourceTypeArray:
+      res->res.array.array = (cudaArray_t)obj->array;
+      break;
+    case cudaResourceTypeMipmappedArray:
+      res->res.mipmap.mipmap = (cudaMipmappedArray_t)obj->array;
+      break;
+    case cudaResourceTypeLinear:
+      res->res.linear.devPtr = obj->resource_dev_ptr;
+      res->res.linear.desc = obj->array->desc;
+      res->res.linear.sizeInBytes = obj->resource_size;
+      break;
+    case cudaResourceTypePitch2D:
+      res->res.pitch2D.devPtr = obj->resource_dev_ptr;
+      res->res.pitch2D.desc = obj->array->desc;
+      res->res.pitch2D.width = obj->array->width;
+      res->res.pitch2D.height = obj->array->height;
+      res->res.pitch2D.pitchInBytes = obj->resource_pitch;
+      break;
+  }
+}
+
+}  // namespace
+
+__host__ cudaError_t CUDARTAPI cudaCreateTextureObject(
+    cudaTextureObject_t *pTexObject, const struct cudaResourceDesc *pResDesc,
+    const struct cudaTextureDesc *pTexDesc,
+    const struct cudaResourceViewDesc *pResViewDesc) {
+  if (g_debug_execution >= 3) announce_call(__my_func__);
+  if (!pTexObject || !pTexDesc) return g_last_cudaError = cudaErrorInvalidValue;
+  tex_surf_object obj;
+  cudaError_t err =
+      ts_object_from_resource(pResDesc, pTexDesc, pResViewDesc, false, &obj);
+  if (err != cudaSuccess) return g_last_cudaError = err;
+  *pTexObject = ts_gpu()->create_tex_surf_object(obj);
+  return g_last_cudaError = cudaSuccess;
+}
+
+__host__ cudaError_t CUDARTAPI
+cudaDestroyTextureObject(cudaTextureObject_t texObject) {
+  if (g_debug_execution >= 3) announce_call(__my_func__);
+  return g_last_cudaError =
+             ts_gpu()->destroy_tex_surf_object(texObject, false)
+                 ? cudaSuccess
+                 : cudaErrorInvalidValue;
+}
+
+__host__ cudaError_t CUDARTAPI cudaGetTextureObjectResourceDesc(
+    struct cudaResourceDesc *pResDesc, cudaTextureObject_t texObject) {
+  if (g_debug_execution >= 3) announce_call(__my_func__);
+  const tex_surf_object *obj = ts_gpu()->lookup_tex_surf_object(texObject);
+  if (!obj || obj->is_surface || !pResDesc)
+    return g_last_cudaError = cudaErrorInvalidValue;
+  ts_resource_desc(obj, pResDesc);
+  return g_last_cudaError = cudaSuccess;
+}
+
+__host__ cudaError_t CUDARTAPI cudaGetTextureObjectTextureDesc(
+    struct cudaTextureDesc *pTexDesc, cudaTextureObject_t texObject) {
+  if (g_debug_execution >= 3) announce_call(__my_func__);
+  const tex_surf_object *obj = ts_gpu()->lookup_tex_surf_object(texObject);
+  if (!obj || obj->is_surface || !pTexDesc)
+    return g_last_cudaError = cudaErrorInvalidValue;
+  memset(pTexDesc, 0, sizeof(*pTexDesc));
+  for (int i = 0; i < 3; i++)
+    pTexDesc->addressMode[i] =
+        (enum cudaTextureAddressMode)obj->address_mode[i];
+  pTexDesc->filterMode = (enum cudaTextureFilterMode)obj->filter_mode;
+  pTexDesc->readMode = (enum cudaTextureReadMode)obj->read_mode;
+  pTexDesc->sRGB = obj->sRGB;
+  for (int i = 0; i < 4; i++) pTexDesc->borderColor[i] = obj->border_color[i];
+  pTexDesc->normalizedCoords = obj->normalized_coords;
+  pTexDesc->maxAnisotropy = obj->max_anisotropy;
+  pTexDesc->mipmapFilterMode =
+      (enum cudaTextureFilterMode)obj->mipmap_filter_mode;
+  pTexDesc->mipmapLevelBias = obj->mipmap_level_bias;
+  pTexDesc->minMipmapLevelClamp = obj->min_mipmap_level_clamp;
+  pTexDesc->maxMipmapLevelClamp = obj->max_mipmap_level_clamp;
+  pTexDesc->seamlessCubemap = obj->seamless_cubemap;
+  return g_last_cudaError = cudaSuccess;
+}
+
+__host__ cudaError_t CUDARTAPI cudaGetTextureObjectResourceViewDesc(
+    struct cudaResourceViewDesc *pResViewDesc,
+    cudaTextureObject_t texObject) {
+  if (g_debug_execution >= 3) announce_call(__my_func__);
+  const tex_surf_object *obj = ts_gpu()->lookup_tex_surf_object(texObject);
+  if (!obj || obj->is_surface || !pResViewDesc)
+    return g_last_cudaError = cudaErrorInvalidValue;
+  memset(pResViewDesc, 0, sizeof(*pResViewDesc));
+  pResViewDesc->format = (enum cudaResourceViewFormat)obj->view_format;
+  pResViewDesc->width = obj->view_width;
+  pResViewDesc->height = obj->view_height;
+  pResViewDesc->depth = obj->view_depth;
+  pResViewDesc->firstMipmapLevel = obj->first_mipmap_level;
+  pResViewDesc->lastMipmapLevel = obj->last_mipmap_level;
+  pResViewDesc->firstLayer = obj->first_layer;
+  pResViewDesc->lastLayer = obj->last_layer;
+  return g_last_cudaError = cudaSuccess;
+}
+
+__host__ cudaError_t CUDARTAPI cudaCreateSurfaceObject(
+    cudaSurfaceObject_t *pSurfObject,
+    const struct cudaResourceDesc *pResDesc) {
+  if (g_debug_execution >= 3) announce_call(__my_func__);
+  if (!pSurfObject) return g_last_cudaError = cudaErrorInvalidValue;
+  tex_surf_object obj;
+  cudaError_t err = ts_object_from_resource(pResDesc, NULL, NULL, true, &obj);
+  if (err != cudaSuccess) return g_last_cudaError = err;
+  *pSurfObject = ts_gpu()->create_tex_surf_object(obj);
+  return g_last_cudaError = cudaSuccess;
+}
+
+__host__ cudaError_t CUDARTAPI
+cudaDestroySurfaceObject(cudaSurfaceObject_t surfObject) {
+  if (g_debug_execution >= 3) announce_call(__my_func__);
+  return g_last_cudaError =
+             ts_gpu()->destroy_tex_surf_object(surfObject, true)
+                 ? cudaSuccess
+                 : cudaErrorInvalidValue;
+}
+
+__host__ cudaError_t CUDARTAPI cudaGetSurfaceObjectResourceDesc(
+    struct cudaResourceDesc *pResDesc, cudaSurfaceObject_t surfObject) {
+  if (g_debug_execution >= 3) announce_call(__my_func__);
+  const tex_surf_object *obj = ts_gpu()->lookup_tex_surf_object(surfObject);
+  if (!obj || !obj->is_surface || !pResDesc)
+    return g_last_cudaError = cudaErrorInvalidValue;
+  ts_resource_desc(obj, pResDesc);
+  return g_last_cudaError = cudaSuccess;
+}
+
+__host__ cudaError_t CUDARTAPI cudaMalloc3DArray(
+    cudaArray_t *array, const struct cudaChannelFormatDesc *desc,
+    struct cudaExtent extent, unsigned int flags) {
+  if (g_debug_execution >= 3) announce_call(__my_func__);
+  if (!array || !desc) return g_last_cudaError = cudaErrorInvalidValue;
+  *array = ts_alloc_array(desc, extent.width, extent.height, extent.depth,
+                          flags);
+  return g_last_cudaError =
+             (*array)->devPtr ? cudaSuccess : cudaErrorMemoryAllocation;
+}
+
+__host__ cudaError_t CUDARTAPI cudaMallocMipmappedArray(
+    cudaMipmappedArray_t *mipmappedArray,
+    const struct cudaChannelFormatDesc *desc, struct cudaExtent extent,
+    unsigned int numLevels, unsigned int flags) {
+  if (g_debug_execution >= 3) announce_call(__my_func__);
+  if (!mipmappedArray || !desc || numLevels == 0)
+    return g_last_cudaError = cudaErrorInvalidValue;
+  struct cudaArray *top =
+      (struct cudaArray *)calloc(1, sizeof(struct cudaArray));
+  top->desc = *desc;
+  top->width = (int)extent.width;
+  top->height = (int)extent.height;
+  top->depth = extent.depth ? (int)extent.depth : 1;
+  top->dimensions = extent.depth > 1 ? 3 : (extent.height > 1 ? 2 : 1);
+  top->flags = flags;
+  top->num_levels = numLevels;
+  top->levels =
+      (struct cudaArray **)calloc(numLevels, sizeof(struct cudaArray *));
+  size_t w = extent.width, h = extent.height, d = extent.depth;
+  for (unsigned level = 0; level < numLevels; level++) {
+    top->levels[level] = ts_alloc_array(desc, w, h, d, flags);
+    if (w > 1) w /= 2;
+    if (h > 1) h /= 2;
+    // Depth only shrinks for true 3D arrays; layered/cubemap depth
+    // is a layer count and stays constant across levels.
+    if (d > 1 && !(flags & (cudaArrayLayered | cudaArrayCubemap))) d /= 2;
+  }
+  top->devPtr = top->levels[0]->devPtr;
+  top->devPtr32 = top->levels[0]->devPtr32;
+  top->size = top->levels[0]->size;
+  *mipmappedArray = (cudaMipmappedArray_t)top;
+  return g_last_cudaError = cudaSuccess;
+}
+
+__host__ cudaError_t CUDARTAPI cudaGetMipmappedArrayLevel(
+    cudaArray_t *levelArray, cudaMipmappedArray_const_t mipmappedArray,
+    unsigned int level) {
+  if (g_debug_execution >= 3) announce_call(__my_func__);
+  const struct cudaArray *top = (const struct cudaArray *)mipmappedArray;
+  if (!levelArray || !top || !top->levels || level >= top->num_levels)
+    return g_last_cudaError = cudaErrorInvalidValue;
+  *levelArray = top->levels[level];
+  return g_last_cudaError = cudaSuccess;
+}
+
+__host__ cudaError_t CUDARTAPI
+cudaFreeMipmappedArray(cudaMipmappedArray_t mipmappedArray) {
+  if (g_debug_execution >= 3) announce_call(__my_func__);
+  struct cudaArray *top = (struct cudaArray *)mipmappedArray;
+  if (!top) return g_last_cudaError = cudaErrorInvalidValue;
+  if (top->levels) {
+    for (unsigned level = 0; level < top->num_levels; level++)
+      free(top->levels[level]);
+    free(top->levels);
+  }
+  free(top);
+  return g_last_cudaError = cudaSuccess;
+}
+
+__host__ cudaError_t CUDARTAPI cudaArrayGetInfo(
+    struct cudaChannelFormatDesc *desc, struct cudaExtent *extent,
+    unsigned int *flags, cudaArray_const_t array) {
+  if (g_debug_execution >= 3) announce_call(__my_func__);
+  if (!array) return g_last_cudaError = cudaErrorInvalidValue;
+  if (desc) *desc = array->desc;
+  if (extent) {
+    extent->width = array->width;
+    extent->height = array->height;
+    extent->depth = array->depth;
+  }
+  if (flags) *flags = array->flags;
+  return g_last_cudaError = cudaSuccess;
+}
+
+namespace {
+
+// Row-wise copy between a CUDA array and linear memory (or another
+// array), honoring byte x-offsets, row offsets and pitches.
+cudaError_t ts_array_copy(void *dst, size_t dpitch, const void *src,
+                          size_t spitch, size_t width_bytes, size_t height,
+                          enum cudaMemcpyKind kind, bool dst_is_array,
+                          bool src_is_array) {
+  gpgpu_t *gpu = ts_gpu();
+  for (size_t row = 0; row < height; row++) {
+    const char *s = (const char *)src + row * spitch;
+    char *d = (char *)dst + row * dpitch;
+    switch (kind) {
+      case cudaMemcpyHostToDevice:
+        gpu->memcpy_to_gpu((size_t)d, s, width_bytes);
+        break;
+      case cudaMemcpyDeviceToHost:
+        gpu->memcpy_from_gpu(d, (size_t)s, width_bytes);
+        break;
+      case cudaMemcpyDeviceToDevice:
+        gpu->memcpy_gpu_to_gpu((size_t)d, (size_t)s, width_bytes);
+        break;
+      case cudaMemcpyDefault:
+        if (dst_is_array && !src_is_array)
+          gpu->memcpy_to_gpu((size_t)d, s, width_bytes);
+        else if (src_is_array && !dst_is_array)
+          gpu->memcpy_from_gpu(d, (size_t)s, width_bytes);
+        else
+          gpu->memcpy_gpu_to_gpu((size_t)d, (size_t)s, width_bytes);
+        break;
+      default:
+        return cudaErrorInvalidValue;
+    }
+  }
+  return cudaSuccess;
+}
+
+size_t ts_array_pitch(const struct cudaArray *array) {
+  return array->pitch ? array->pitch
+                      : (size_t)array->width * ts_texel_bytes(array->desc);
+}
+
+char *ts_array_ptr(const struct cudaArray *array, size_t w_offset_bytes,
+                   size_t h_offset) {
+  return (char *)array->devPtr + h_offset * ts_array_pitch(array) +
+         w_offset_bytes;
+}
+
+}  // namespace
+
+__host__ cudaError_t CUDARTAPI cudaMemcpy3D(
+    const struct cudaMemcpy3DParms *p) {
+  if (g_debug_execution >= 3) announce_call(__my_func__);
+  if (!p) return g_last_cudaError = cudaErrorInvalidValue;
+  // Resolve source/destination base pointers and pitches; array
+  // operands use the array pitch, pitched pointers their own.
+  const char *src_base;
+  char *dst_base;
+  size_t spitch, dpitch;
+  bool src_is_array = p->srcArray != NULL;
+  bool dst_is_array = p->dstArray != NULL;
+  if (src_is_array) {
+    const struct cudaArray *a = (const struct cudaArray *)p->srcArray;
+    spitch = ts_array_pitch(a);
+    src_base = (const char *)a->devPtr + p->srcPos.z * spitch * a->height +
+               p->srcPos.y * spitch + p->srcPos.x;
+  } else {
+    spitch = p->srcPtr.pitch;
+    src_base = (const char *)p->srcPtr.ptr + p->srcPos.z * spitch *
+                                                 p->srcPtr.ysize +
+               p->srcPos.y * spitch + p->srcPos.x;
+  }
+  if (dst_is_array) {
+    const struct cudaArray *a = (const struct cudaArray *)p->dstArray;
+    dpitch = ts_array_pitch(a);
+    dst_base = (char *)a->devPtr + p->dstPos.z * dpitch * a->height +
+               p->dstPos.y * dpitch + p->dstPos.x;
+  } else {
+    dpitch = p->dstPtr.pitch;
+    dst_base = (char *)p->dstPtr.ptr + p->dstPos.z * dpitch *
+                                           p->dstPtr.ysize +
+               p->dstPos.y * dpitch + p->dstPos.x;
+  }
+  size_t src_slice = spitch * (src_is_array
+                                   ? ((const struct cudaArray *)p->srcArray)
+                                         ->height
+                                   : p->srcPtr.ysize);
+  size_t dst_slice = dpitch * (dst_is_array
+                                   ? ((const struct cudaArray *)p->dstArray)
+                                         ->height
+                                   : p->dstPtr.ysize);
+  for (size_t z = 0; z < p->extent.depth; z++) {
+    cudaError_t err = ts_array_copy(dst_base + z * dst_slice, dpitch,
+                                    src_base + z * src_slice, spitch,
+                                    p->extent.width, p->extent.height,
+                                    p->kind, dst_is_array, src_is_array);
+    if (err != cudaSuccess) return g_last_cudaError = err;
+  }
+  return g_last_cudaError = cudaSuccess;
+}
+
+__host__ cudaError_t CUDARTAPI cudaMemcpy3DAsync(
+    const struct cudaMemcpy3DParms *p, cudaStream_t stream) {
+  (void)stream;
+  return cudaMemcpy3D(p);
+}
+
+// Legacy surface references.  The surfaceReference type was removed
+// from the runtime headers, so these take the reference as an opaque
+// pointer; the registry keys bindings by that pointer and by name.
+void __cudaRegisterSurface(void **fatCubinHandle, const void *hostVar,
+                           const void **deviceAddress,
+                           const char *deviceName, int dim, int ext) {
+  (void)fatCubinHandle;
+  (void)deviceAddress;
+  if (g_debug_execution >= 3) announce_call(__my_func__);
+  std::string devStr(deviceName);
+  if (devStr.size() > 2 && devStr[0] == ':' && devStr[1] == ':')
+    devStr = devStr.substr(2);
+  ts_gpu()->gpgpu_ptx_sim_bindNameToSurface(devStr.c_str(), hostVar, dim, ext);
+}
+
+__host__ cudaError_t CUDARTAPI cudaBindSurfaceToArray(
+    const struct surfaceReference *surfref, const struct cudaArray *array,
+    const struct cudaChannelFormatDesc *desc) {
+  (void)desc;
+  if (g_debug_execution >= 3) announce_call(__my_func__);
+  if (!surfref || !array) return g_last_cudaError = cudaErrorInvalidValue;
+  ts_gpu()->gpgpu_ptx_sim_bindSurfaceToArray(surfref, array);
+  return g_last_cudaError = cudaSuccess;
+}
+
+__host__ cudaError_t CUDARTAPI cudaGetSurfaceReference(
+    const struct surfaceReference **surfref, const char *symbol) {
+  if (g_debug_execution >= 3) announce_call(__my_func__);
+  if (!surfref || !symbol) return g_last_cudaError = cudaErrorInvalidValue;
+  const void *ref = ts_gpu()->find_surface_ref(symbol);
+  if (!ref) return g_last_cudaError = cudaErrorInvalidSymbol;
+  *surfref = (const struct surfaceReference *)ref;
+  return g_last_cudaError = cudaSuccess;
+}
+
+
+// Driver-API texture/surface objects and references, backed by the
+// same registry as the runtime API.
+namespace {
+
+cudaChannelFormatDesc ts_desc_from_cu_format(CUarray_format format,
+                                             unsigned channels) {
+  cudaChannelFormatDesc desc;
+  int bits = 8;
+  desc.f = cudaChannelFormatKindUnsigned;
+  switch (format) {
+    case CU_AD_FORMAT_UNSIGNED_INT8: bits = 8; break;
+    case CU_AD_FORMAT_UNSIGNED_INT16: bits = 16; break;
+    case CU_AD_FORMAT_UNSIGNED_INT32: bits = 32; break;
+    case CU_AD_FORMAT_SIGNED_INT8:
+      bits = 8; desc.f = cudaChannelFormatKindSigned; break;
+    case CU_AD_FORMAT_SIGNED_INT16:
+      bits = 16; desc.f = cudaChannelFormatKindSigned; break;
+    case CU_AD_FORMAT_SIGNED_INT32:
+      bits = 32; desc.f = cudaChannelFormatKindSigned; break;
+    case CU_AD_FORMAT_HALF:
+      bits = 16; desc.f = cudaChannelFormatKindFloat; break;
+    case CU_AD_FORMAT_FLOAT:
+      bits = 32; desc.f = cudaChannelFormatKindFloat; break;
+    default: bits = 8; break;
+  }
+  desc.x = bits;
+  desc.y = channels > 1 ? bits : 0;
+  desc.z = channels > 2 ? bits : 0;
+  desc.w = channels > 3 ? bits : 0;
+  return desc;
+}
+
+CUarray_format ts_cu_format_from_desc(const cudaChannelFormatDesc &desc,
+                                      int *channels) {
+  *channels = (desc.x ? 1 : 0) + (desc.y ? 1 : 0) + (desc.z ? 1 : 0) +
+              (desc.w ? 1 : 0);
+  if (desc.f == cudaChannelFormatKindFloat)
+    return desc.x == 16 ? CU_AD_FORMAT_HALF : CU_AD_FORMAT_FLOAT;
+  if (desc.f == cudaChannelFormatKindSigned)
+    return desc.x == 8 ? CU_AD_FORMAT_SIGNED_INT8
+           : desc.x == 16 ? CU_AD_FORMAT_SIGNED_INT16
+                          : CU_AD_FORMAT_SIGNED_INT32;
+  return desc.x == 8 ? CU_AD_FORMAT_UNSIGNED_INT8
+         : desc.x == 16 ? CU_AD_FORMAT_UNSIGNED_INT16
+                        : CU_AD_FORMAT_UNSIGNED_INT32;
+}
+
+cudaError_t ts_object_from_cu_resource(const CUDA_RESOURCE_DESC *res,
+                                       const CUDA_TEXTURE_DESC *tex,
+                                       const CUDA_RESOURCE_VIEW_DESC *view,
+                                       bool is_surface,
+                                       tex_surf_object *obj) {
+  if (!res) return cudaErrorInvalidValue;
+  struct cudaResourceDesc r;
+  memset(&r, 0, sizeof(r));
+  r.resType = (enum cudaResourceType)res->resType;
+  switch (res->resType) {
+    case CU_RESOURCE_TYPE_ARRAY:
+      r.res.array.array = (cudaArray_t)res->res.array.hArray;
+      break;
+    case CU_RESOURCE_TYPE_MIPMAPPED_ARRAY:
+      r.res.mipmap.mipmap =
+          (cudaMipmappedArray_t)res->res.mipmap.hMipmappedArray;
+      break;
+    case CU_RESOURCE_TYPE_LINEAR:
+      r.res.linear.devPtr = (void *)(size_t)res->res.linear.devPtr;
+      r.res.linear.desc = ts_desc_from_cu_format(res->res.linear.format,
+                                                 res->res.linear.numChannels);
+      r.res.linear.sizeInBytes = res->res.linear.sizeInBytes;
+      break;
+    case CU_RESOURCE_TYPE_PITCH2D:
+      r.res.pitch2D.devPtr = (void *)(size_t)res->res.pitch2D.devPtr;
+      r.res.pitch2D.desc = ts_desc_from_cu_format(
+          res->res.pitch2D.format, res->res.pitch2D.numChannels);
+      r.res.pitch2D.width = res->res.pitch2D.width;
+      r.res.pitch2D.height = res->res.pitch2D.height;
+      r.res.pitch2D.pitchInBytes = res->res.pitch2D.pitchInBytes;
+      break;
+    default:
+      return cudaErrorInvalidValue;
+  }
+  struct cudaTextureDesc t;
+  memset(&t, 0, sizeof(t));
+  if (tex) {
+    for (int i = 0; i < 3; i++)
+      t.addressMode[i] = (enum cudaTextureAddressMode)tex->addressMode[i];
+    t.filterMode = (enum cudaTextureFilterMode)tex->filterMode;
+    // Driver flags: CU_TRSF_READ_AS_INTEGER / NORMALIZED / SRGB.
+    t.readMode = (tex->flags & CU_TRSF_READ_AS_INTEGER)
+                     ? cudaReadModeElementType
+                     : cudaReadModeNormalizedFloat;
+    t.normalizedCoords = (tex->flags & CU_TRSF_NORMALIZED_COORDINATES) ? 1 : 0;
+    t.sRGB = (tex->flags & CU_TRSF_SRGB) ? 1 : 0;
+    t.maxAnisotropy = tex->maxAnisotropy;
+    t.mipmapFilterMode = (enum cudaTextureFilterMode)tex->mipmapFilterMode;
+    t.mipmapLevelBias = tex->mipmapLevelBias;
+    t.minMipmapLevelClamp = tex->minMipmapLevelClamp;
+    t.maxMipmapLevelClamp = tex->maxMipmapLevelClamp;
+    for (int i = 0; i < 4; i++) t.borderColor[i] = tex->borderColor[i];
+  }
+  struct cudaResourceViewDesc v;
+  memset(&v, 0, sizeof(v));
+  if (view) {
+    v.format = (enum cudaResourceViewFormat)view->format;
+    v.width = view->width;
+    v.height = view->height;
+    v.depth = view->depth;
+    v.firstMipmapLevel = view->firstMipmapLevel;
+    v.lastMipmapLevel = view->lastMipmapLevel;
+    v.firstLayer = view->firstLayer;
+    v.lastLayer = view->lastLayer;
+  }
+  return ts_object_from_resource(&r, tex ? &t : NULL, view ? &v : NULL,
+                                 is_surface, obj);
+}
+
+void ts_cu_resource_desc(const tex_surf_object *obj, CUDA_RESOURCE_DESC *res) {
+  memset(res, 0, sizeof(*res));
+  res->resType = (CUresourcetype)obj->resource_type;
+  int channels = 0;
+  switch (res->resType) {
+    case CU_RESOURCE_TYPE_ARRAY:
+      res->res.array.hArray = (CUarray)obj->array;
+      break;
+    case CU_RESOURCE_TYPE_MIPMAPPED_ARRAY:
+      res->res.mipmap.hMipmappedArray = (CUmipmappedArray)obj->array;
+      break;
+    case CU_RESOURCE_TYPE_LINEAR:
+      res->res.linear.devPtr = (CUdeviceptr)(size_t)obj->resource_dev_ptr;
+      res->res.linear.format =
+          ts_cu_format_from_desc(obj->array->desc, &channels);
+      res->res.linear.numChannels = channels;
+      res->res.linear.sizeInBytes = obj->resource_size;
+      break;
+    case CU_RESOURCE_TYPE_PITCH2D:
+      res->res.pitch2D.devPtr = (CUdeviceptr)(size_t)obj->resource_dev_ptr;
+      res->res.pitch2D.format =
+          ts_cu_format_from_desc(obj->array->desc, &channels);
+      res->res.pitch2D.numChannels = channels;
+      res->res.pitch2D.width = obj->array->width;
+      res->res.pitch2D.height = obj->array->height;
+      res->res.pitch2D.pitchInBytes = obj->resource_pitch;
+      break;
+    default:
+      break;
+  }
+}
+
+// Driver texture/surface reference state, keyed by the opaque ref
+// pointer.  Named refs (cuModuleGetTexRef/SurfRef) also publish
+// their binding into the named registry so PTX tex/suld by name
+// resolve to the driver-bound array.
+struct ts_driver_ref {
+  tex_surf_object obj;
+  std::string name;
+  unsigned flags = 0;
+};
+std::map<const void *, ts_driver_ref> &ts_driver_refs() {
+  static std::map<const void *, ts_driver_ref> refs;
+  return refs;
+}
+ts_driver_ref *ts_ref_state(const void *ref, bool is_surface) {
+  std::map<const void *, ts_driver_ref>::iterator it =
+      ts_driver_refs().find(ref);
+  if (it == ts_driver_refs().end()) {
+    ts_driver_ref &state = ts_driver_refs()[ref];
+    state.obj.is_surface = is_surface;
+    return &state;
+  }
+  return &it->second;
+}
+void ts_ref_publish(ts_driver_ref *state) {
+  if (!state->name.empty() && state->obj.array)
+    ts_gpu()->set_named_tex_surf_object(state->name, state->obj);
+}
+
+}  // namespace
+
+CUresult CUDAAPI cuTexObjectCreate(CUtexObject *pTexObject,
+                                   const CUDA_RESOURCE_DESC *pResDesc,
+                                   const CUDA_TEXTURE_DESC *pTexDesc,
+                                   const CUDA_RESOURCE_VIEW_DESC *pResViewDesc) {
+  if (g_debug_execution >= 3) announce_call(__my_func__);
+  if (!pTexObject || !pTexDesc) return CUDA_ERROR_INVALID_VALUE;
+  tex_surf_object obj;
+  if (ts_object_from_cu_resource(pResDesc, pTexDesc, pResViewDesc, false,
+                                 &obj) != cudaSuccess)
+    return CUDA_ERROR_INVALID_VALUE;
+  *pTexObject = ts_gpu()->create_tex_surf_object(obj);
+  return CUDA_SUCCESS;
+}
+
+CUresult CUDAAPI cuTexObjectDestroy(CUtexObject texObject) {
+  if (g_debug_execution >= 3) announce_call(__my_func__);
+  return ts_gpu()->destroy_tex_surf_object(texObject, false)
+             ? CUDA_SUCCESS
+             : CUDA_ERROR_INVALID_VALUE;
+}
+
+CUresult CUDAAPI cuTexObjectGetResourceDesc(CUDA_RESOURCE_DESC *pResDesc,
+                                            CUtexObject texObject) {
+  if (g_debug_execution >= 3) announce_call(__my_func__);
+  const tex_surf_object *obj = ts_gpu()->lookup_tex_surf_object(texObject);
+  if (!obj || obj->is_surface || !pResDesc) return CUDA_ERROR_INVALID_VALUE;
+  ts_cu_resource_desc(obj, pResDesc);
+  return CUDA_SUCCESS;
+}
+
+CUresult CUDAAPI cuTexObjectGetTextureDesc(CUDA_TEXTURE_DESC *pTexDesc,
+                                           CUtexObject texObject) {
+  if (g_debug_execution >= 3) announce_call(__my_func__);
+  const tex_surf_object *obj = ts_gpu()->lookup_tex_surf_object(texObject);
+  if (!obj || obj->is_surface || !pTexDesc) return CUDA_ERROR_INVALID_VALUE;
+  memset(pTexDesc, 0, sizeof(*pTexDesc));
+  for (int i = 0; i < 3; i++)
+    pTexDesc->addressMode[i] = (CUaddress_mode)obj->address_mode[i];
+  pTexDesc->filterMode = (CUfilter_mode)obj->filter_mode;
+  pTexDesc->flags = (obj->read_mode == cudaReadModeElementType
+                         ? CU_TRSF_READ_AS_INTEGER
+                         : 0) |
+                    (obj->normalized_coords
+                         ? CU_TRSF_NORMALIZED_COORDINATES
+                         : 0) |
+                    (obj->sRGB ? CU_TRSF_SRGB : 0);
+  pTexDesc->maxAnisotropy = obj->max_anisotropy;
+  pTexDesc->mipmapFilterMode = (CUfilter_mode)obj->mipmap_filter_mode;
+  pTexDesc->mipmapLevelBias = obj->mipmap_level_bias;
+  pTexDesc->minMipmapLevelClamp = obj->min_mipmap_level_clamp;
+  pTexDesc->maxMipmapLevelClamp = obj->max_mipmap_level_clamp;
+  for (int i = 0; i < 4; i++) pTexDesc->borderColor[i] = obj->border_color[i];
+  return CUDA_SUCCESS;
+}
+
+CUresult CUDAAPI cuTexObjectGetResourceViewDesc(
+    CUDA_RESOURCE_VIEW_DESC *pResViewDesc, CUtexObject texObject) {
+  if (g_debug_execution >= 3) announce_call(__my_func__);
+  const tex_surf_object *obj = ts_gpu()->lookup_tex_surf_object(texObject);
+  if (!obj || obj->is_surface || !pResViewDesc)
+    return CUDA_ERROR_INVALID_VALUE;
+  memset(pResViewDesc, 0, sizeof(*pResViewDesc));
+  pResViewDesc->format = (CUresourceViewFormat)obj->view_format;
+  pResViewDesc->width = obj->view_width;
+  pResViewDesc->height = obj->view_height;
+  pResViewDesc->depth = obj->view_depth;
+  pResViewDesc->firstMipmapLevel = obj->first_mipmap_level;
+  pResViewDesc->lastMipmapLevel = obj->last_mipmap_level;
+  pResViewDesc->firstLayer = obj->first_layer;
+  pResViewDesc->lastLayer = obj->last_layer;
+  return CUDA_SUCCESS;
+}
+
+CUresult CUDAAPI cuSurfObjectCreate(CUsurfObject *pSurfObject,
+                                    const CUDA_RESOURCE_DESC *pResDesc) {
+  if (g_debug_execution >= 3) announce_call(__my_func__);
+  if (!pSurfObject) return CUDA_ERROR_INVALID_VALUE;
+  tex_surf_object obj;
+  if (ts_object_from_cu_resource(pResDesc, NULL, NULL, true, &obj) !=
+      cudaSuccess)
+    return CUDA_ERROR_INVALID_VALUE;
+  *pSurfObject = ts_gpu()->create_tex_surf_object(obj);
+  return CUDA_SUCCESS;
+}
+
+CUresult CUDAAPI cuSurfObjectDestroy(CUsurfObject surfObject) {
+  if (g_debug_execution >= 3) announce_call(__my_func__);
+  return ts_gpu()->destroy_tex_surf_object(surfObject, true)
+             ? CUDA_SUCCESS
+             : CUDA_ERROR_INVALID_VALUE;
+}
+
+CUresult CUDAAPI cuSurfObjectGetResourceDesc(CUDA_RESOURCE_DESC *pResDesc,
+                                             CUsurfObject surfObject) {
+  if (g_debug_execution >= 3) announce_call(__my_func__);
+  const tex_surf_object *obj = ts_gpu()->lookup_tex_surf_object(surfObject);
+  if (!obj || !obj->is_surface || !pResDesc) return CUDA_ERROR_INVALID_VALUE;
+  ts_cu_resource_desc(obj, pResDesc);
+  return CUDA_SUCCESS;
+}
+
+CUresult CUDAAPI cuModuleGetTexRef(CUtexref *pTexRef, CUmodule hmod,
+                                   const char *name) {
+  (void)hmod;
+  if (g_debug_execution >= 3) announce_call(__my_func__);
+  if (!pTexRef || !name) return CUDA_ERROR_INVALID_VALUE;
+  void *ref = calloc(1, 8);
+  ts_driver_ref *state = ts_ref_state(ref, false);
+  state->name = name;
+  const tex_surf_object *named = ts_gpu()->get_named_tex_surf_object(name);
+  if (named) state->obj = *named;
+  *pTexRef = (CUtexref)ref;
+  return CUDA_SUCCESS;
+}
+
+CUresult CUDAAPI cuModuleGetSurfRef(CUsurfref *pSurfRef, CUmodule hmod,
+                                    const char *name) {
+  (void)hmod;
+  if (g_debug_execution >= 3) announce_call(__my_func__);
+  if (!pSurfRef || !name) return CUDA_ERROR_INVALID_VALUE;
+  void *ref = calloc(1, 8);
+  ts_driver_ref *state = ts_ref_state(ref, true);
+  state->name = name;
+  ts_gpu()->gpgpu_ptx_sim_bindNameToSurface(name, ref, 0, 0);
+  const tex_surf_object *named = ts_gpu()->get_named_tex_surf_object(name);
+  if (named && named->array) state->obj = *named;
+  *pSurfRef = (CUsurfref)ref;
+  return CUDA_SUCCESS;
+}
+
+CUresult CUDAAPI cuTexRefCreate(CUtexref *pTexRef) {
+  if (g_debug_execution >= 3) announce_call(__my_func__);
+  if (!pTexRef) return CUDA_ERROR_INVALID_VALUE;
+  void *ref = calloc(1, 8);
+  ts_ref_state(ref, false);
+  *pTexRef = (CUtexref)ref;
+  return CUDA_SUCCESS;
+}
+
+CUresult CUDAAPI cuTexRefDestroy(CUtexref hTexRef) {
+  if (g_debug_execution >= 3) announce_call(__my_func__);
+  ts_driver_refs().erase(hTexRef);
+  return CUDA_SUCCESS;
+}
+
+CUresult CUDAAPI cuTexRefSetArray(CUtexref hTexRef, CUarray hArray,
+                                  unsigned int Flags) {
+  (void)Flags;
+  if (g_debug_execution >= 3) announce_call(__my_func__);
+  if (!hTexRef || !hArray) return CUDA_ERROR_INVALID_VALUE;
+  ts_driver_ref *state = ts_ref_state(hTexRef, false);
+  state->obj.array = (const struct cudaArray *)hArray;
+  state->obj.resource_type = cudaResourceTypeArray;
+  ts_ref_publish(state);
+  return CUDA_SUCCESS;
+}
+
+CUresult CUDAAPI cuTexRefGetArray(CUarray *phArray, CUtexref hTexRef) {
+  if (g_debug_execution >= 3) announce_call(__my_func__);
+  if (!phArray || !hTexRef) return CUDA_ERROR_INVALID_VALUE;
+  *phArray = (CUarray)ts_ref_state(hTexRef, false)->obj.array;
+  return CUDA_SUCCESS;
+}
+
+CUresult CUDAAPI cuTexRefSetMipmappedArray(
+    CUtexref hTexRef, CUmipmappedArray hMipmappedArray, unsigned int Flags) {
+  (void)Flags;
+  if (g_debug_execution >= 3) announce_call(__my_func__);
+  if (!hTexRef || !hMipmappedArray) return CUDA_ERROR_INVALID_VALUE;
+  ts_driver_ref *state = ts_ref_state(hTexRef, false);
+  state->obj.array = (const struct cudaArray *)hMipmappedArray;
+  state->obj.resource_type = cudaResourceTypeMipmappedArray;
+  ts_ref_publish(state);
+  return CUDA_SUCCESS;
+}
+
+CUresult CUDAAPI cuTexRefGetMipmappedArray(
+    CUmipmappedArray *phMipmappedArray, CUtexref hTexRef) {
+  if (g_debug_execution >= 3) announce_call(__my_func__);
+  if (!phMipmappedArray || !hTexRef) return CUDA_ERROR_INVALID_VALUE;
+  *phMipmappedArray =
+      (CUmipmappedArray)ts_ref_state(hTexRef, false)->obj.array;
+  return CUDA_SUCCESS;
+}
+
+CUresult CUDAAPI cuTexRefSetAddress(size_t *ByteOffset, CUtexref hTexRef,
+                                    CUdeviceptr dptr, size_t bytes) {
+  if (g_debug_execution >= 3) announce_call(__my_func__);
+  if (!hTexRef) return CUDA_ERROR_INVALID_VALUE;
+  ts_driver_ref *state = ts_ref_state(hTexRef, false);
+  struct cudaResourceDesc res;
+  memset(&res, 0, sizeof(res));
+  res.resType = cudaResourceTypeLinear;
+  res.res.linear.devPtr = (void *)(size_t)dptr;
+  res.res.linear.desc = state->obj.array ? state->obj.array->desc
+                                         : cudaChannelFormatDesc{32, 0, 0, 0,
+                                                                 cudaChannelFormatKindUnsigned};
+  res.res.linear.sizeInBytes = bytes;
+  tex_surf_object obj = state->obj;
+  if (ts_object_from_resource(&res, NULL, NULL, false, &obj) != cudaSuccess)
+    return CUDA_ERROR_INVALID_VALUE;
+  state->obj = obj;
+  ts_ref_publish(state);
+  if (ByteOffset) *ByteOffset = 0;
+  return CUDA_SUCCESS;
+}
+
+CUresult CUDAAPI cuTexRefSetAddress2D(CUtexref hTexRef,
+                                      const CUDA_ARRAY_DESCRIPTOR *desc,
+                                      CUdeviceptr dptr, size_t Pitch) {
+  if (g_debug_execution >= 3) announce_call(__my_func__);
+  if (!hTexRef || !desc) return CUDA_ERROR_INVALID_VALUE;
+  ts_driver_ref *state = ts_ref_state(hTexRef, false);
+  struct cudaResourceDesc res;
+  memset(&res, 0, sizeof(res));
+  res.resType = cudaResourceTypePitch2D;
+  res.res.pitch2D.devPtr = (void *)(size_t)dptr;
+  res.res.pitch2D.desc =
+      ts_desc_from_cu_format(desc->Format, desc->NumChannels);
+  res.res.pitch2D.width = desc->Width;
+  res.res.pitch2D.height = desc->Height;
+  res.res.pitch2D.pitchInBytes = Pitch;
+  tex_surf_object obj = state->obj;
+  if (ts_object_from_resource(&res, NULL, NULL, false, &obj) != cudaSuccess)
+    return CUDA_ERROR_INVALID_VALUE;
+  state->obj = obj;
+  ts_ref_publish(state);
+  return CUDA_SUCCESS;
+}
+
+CUresult CUDAAPI cuTexRefGetAddress(CUdeviceptr *pdptr, CUtexref hTexRef) {
+  if (g_debug_execution >= 3) announce_call(__my_func__);
+  if (!pdptr || !hTexRef) return CUDA_ERROR_INVALID_VALUE;
+  const tex_surf_object &obj = ts_ref_state(hTexRef, false)->obj;
+  *pdptr = obj.array ? (CUdeviceptr)(size_t)obj.array->devPtr : 0;
+  return CUDA_SUCCESS;
+}
+
+CUresult CUDAAPI cuTexRefSetFormat(CUtexref hTexRef, CUarray_format fmt,
+                                   int NumPackedComponents) {
+  if (g_debug_execution >= 3) announce_call(__my_func__);
+  if (!hTexRef) return CUDA_ERROR_INVALID_VALUE;
+  ts_driver_ref *state = ts_ref_state(hTexRef, false);
+  // Recorded as a view format override is not possible for arbitrary
+  // formats; store on a synthesized array when one exists.
+  if (state->obj.array && state->obj.owns_array) {
+    const_cast<struct cudaArray *>(state->obj.array)->desc =
+        ts_desc_from_cu_format(fmt, NumPackedComponents);
+  }
+  ts_ref_publish(state);
+  return CUDA_SUCCESS;
+}
+
+CUresult CUDAAPI cuTexRefGetFormat(CUarray_format *pFormat,
+                                   int *pNumChannels, CUtexref hTexRef) {
+  if (g_debug_execution >= 3) announce_call(__my_func__);
+  if (!hTexRef) return CUDA_ERROR_INVALID_VALUE;
+  const tex_surf_object &obj = ts_ref_state(hTexRef, false)->obj;
+  int channels = 1;
+  CUarray_format format = CU_AD_FORMAT_UNSIGNED_INT32;
+  if (obj.array) format = ts_cu_format_from_desc(obj.array->desc, &channels);
+  if (pFormat) *pFormat = format;
+  if (pNumChannels) *pNumChannels = channels;
+  return CUDA_SUCCESS;
+}
+
+CUresult CUDAAPI cuTexRefSetAddressMode(CUtexref hTexRef, int dim,
+                                        CUaddress_mode am) {
+  if (g_debug_execution >= 3) announce_call(__my_func__);
+  if (!hTexRef || dim < 0 || dim > 2) return CUDA_ERROR_INVALID_VALUE;
+  ts_driver_ref *state = ts_ref_state(hTexRef, false);
+  state->obj.address_mode[dim] = (int)am;
+  ts_ref_publish(state);
+  return CUDA_SUCCESS;
+}
+
+CUresult CUDAAPI cuTexRefGetAddressMode(CUaddress_mode *pam, CUtexref hTexRef,
+                                        int dim) {
+  if (g_debug_execution >= 3) announce_call(__my_func__);
+  if (!pam || !hTexRef || dim < 0 || dim > 2) return CUDA_ERROR_INVALID_VALUE;
+  *pam = (CUaddress_mode)ts_ref_state(hTexRef, false)->obj.address_mode[dim];
+  return CUDA_SUCCESS;
+}
+
+CUresult CUDAAPI cuTexRefSetFilterMode(CUtexref hTexRef, CUfilter_mode fm) {
+  if (g_debug_execution >= 3) announce_call(__my_func__);
+  if (!hTexRef) return CUDA_ERROR_INVALID_VALUE;
+  ts_driver_ref *state = ts_ref_state(hTexRef, false);
+  state->obj.filter_mode = (int)fm;
+  ts_ref_publish(state);
+  return CUDA_SUCCESS;
+}
+
+CUresult CUDAAPI cuTexRefGetFilterMode(CUfilter_mode *pfm, CUtexref hTexRef) {
+  if (g_debug_execution >= 3) announce_call(__my_func__);
+  if (!pfm || !hTexRef) return CUDA_ERROR_INVALID_VALUE;
+  *pfm = (CUfilter_mode)ts_ref_state(hTexRef, false)->obj.filter_mode;
+  return CUDA_SUCCESS;
+}
+
+CUresult CUDAAPI cuTexRefSetMipmapFilterMode(CUtexref hTexRef,
+                                             CUfilter_mode fm) {
+  if (g_debug_execution >= 3) announce_call(__my_func__);
+  if (!hTexRef) return CUDA_ERROR_INVALID_VALUE;
+  ts_driver_ref *state = ts_ref_state(hTexRef, false);
+  state->obj.mipmap_filter_mode = (int)fm;
+  ts_ref_publish(state);
+  return CUDA_SUCCESS;
+}
+
+CUresult CUDAAPI cuTexRefGetMipmapFilterMode(CUfilter_mode *pfm,
+                                             CUtexref hTexRef) {
+  if (g_debug_execution >= 3) announce_call(__my_func__);
+  if (!pfm || !hTexRef) return CUDA_ERROR_INVALID_VALUE;
+  *pfm = (CUfilter_mode)ts_ref_state(hTexRef, false)->obj.mipmap_filter_mode;
+  return CUDA_SUCCESS;
+}
+
+CUresult CUDAAPI cuTexRefSetMipmapLevelBias(CUtexref hTexRef, float bias) {
+  if (g_debug_execution >= 3) announce_call(__my_func__);
+  if (!hTexRef) return CUDA_ERROR_INVALID_VALUE;
+  ts_driver_ref *state = ts_ref_state(hTexRef, false);
+  state->obj.mipmap_level_bias = bias;
+  ts_ref_publish(state);
+  return CUDA_SUCCESS;
+}
+
+CUresult CUDAAPI cuTexRefGetMipmapLevelBias(float *pbias, CUtexref hTexRef) {
+  if (g_debug_execution >= 3) announce_call(__my_func__);
+  if (!pbias || !hTexRef) return CUDA_ERROR_INVALID_VALUE;
+  *pbias = ts_ref_state(hTexRef, false)->obj.mipmap_level_bias;
+  return CUDA_SUCCESS;
+}
+
+CUresult CUDAAPI cuTexRefSetMipmapLevelClamp(CUtexref hTexRef,
+                                             float minMipmapLevelClamp,
+                                             float maxMipmapLevelClamp) {
+  if (g_debug_execution >= 3) announce_call(__my_func__);
+  if (!hTexRef) return CUDA_ERROR_INVALID_VALUE;
+  ts_driver_ref *state = ts_ref_state(hTexRef, false);
+  state->obj.min_mipmap_level_clamp = minMipmapLevelClamp;
+  state->obj.max_mipmap_level_clamp = maxMipmapLevelClamp;
+  ts_ref_publish(state);
+  return CUDA_SUCCESS;
+}
+
+CUresult CUDAAPI cuTexRefGetMipmapLevelClamp(float *pminMipmapLevelClamp,
+                                             float *pmaxMipmapLevelClamp,
+                                             CUtexref hTexRef) {
+  if (g_debug_execution >= 3) announce_call(__my_func__);
+  if (!hTexRef) return CUDA_ERROR_INVALID_VALUE;
+  const tex_surf_object &obj = ts_ref_state(hTexRef, false)->obj;
+  if (pminMipmapLevelClamp) *pminMipmapLevelClamp = obj.min_mipmap_level_clamp;
+  if (pmaxMipmapLevelClamp) *pmaxMipmapLevelClamp = obj.max_mipmap_level_clamp;
+  return CUDA_SUCCESS;
+}
+
+CUresult CUDAAPI cuTexRefSetMaxAnisotropy(CUtexref hTexRef,
+                                          unsigned int maxAniso) {
+  if (g_debug_execution >= 3) announce_call(__my_func__);
+  if (!hTexRef) return CUDA_ERROR_INVALID_VALUE;
+  ts_driver_ref *state = ts_ref_state(hTexRef, false);
+  state->obj.max_anisotropy = maxAniso;
+  ts_ref_publish(state);
+  return CUDA_SUCCESS;
+}
+
+CUresult CUDAAPI cuTexRefGetMaxAnisotropy(int *pmaxAniso, CUtexref hTexRef) {
+  if (g_debug_execution >= 3) announce_call(__my_func__);
+  if (!pmaxAniso || !hTexRef) return CUDA_ERROR_INVALID_VALUE;
+  *pmaxAniso = (int)ts_ref_state(hTexRef, false)->obj.max_anisotropy;
+  return CUDA_SUCCESS;
+}
+
+CUresult CUDAAPI cuTexRefSetBorderColor(CUtexref hTexRef,
+                                        float *pBorderColor) {
+  if (g_debug_execution >= 3) announce_call(__my_func__);
+  if (!hTexRef || !pBorderColor) return CUDA_ERROR_INVALID_VALUE;
+  ts_driver_ref *state = ts_ref_state(hTexRef, false);
+  for (int i = 0; i < 4; i++) state->obj.border_color[i] = pBorderColor[i];
+  ts_ref_publish(state);
+  return CUDA_SUCCESS;
+}
+
+CUresult CUDAAPI cuTexRefGetBorderColor(float *pBorderColor,
+                                        CUtexref hTexRef) {
+  if (g_debug_execution >= 3) announce_call(__my_func__);
+  if (!pBorderColor || !hTexRef) return CUDA_ERROR_INVALID_VALUE;
+  const tex_surf_object &obj = ts_ref_state(hTexRef, false)->obj;
+  for (int i = 0; i < 4; i++) pBorderColor[i] = obj.border_color[i];
+  return CUDA_SUCCESS;
+}
+
+CUresult CUDAAPI cuTexRefSetFlags(CUtexref hTexRef, unsigned int Flags) {
+  if (g_debug_execution >= 3) announce_call(__my_func__);
+  if (!hTexRef) return CUDA_ERROR_INVALID_VALUE;
+  ts_driver_ref *state = ts_ref_state(hTexRef, false);
+  state->flags = Flags;
+  state->obj.read_mode =
+      (Flags & CU_TRSF_READ_AS_INTEGER) ? cudaReadModeElementType
+                                        : cudaReadModeNormalizedFloat;
+  state->obj.normalized_coords =
+      (Flags & CU_TRSF_NORMALIZED_COORDINATES) ? 1 : 0;
+  state->obj.sRGB = (Flags & CU_TRSF_SRGB) ? 1 : 0;
+  ts_ref_publish(state);
+  return CUDA_SUCCESS;
+}
+
+CUresult CUDAAPI cuTexRefGetFlags(unsigned int *pFlags, CUtexref hTexRef) {
+  if (g_debug_execution >= 3) announce_call(__my_func__);
+  if (!pFlags || !hTexRef) return CUDA_ERROR_INVALID_VALUE;
+  *pFlags = ts_ref_state(hTexRef, false)->flags;
+  return CUDA_SUCCESS;
+}
+
+CUresult CUDAAPI cuSurfRefSetArray(CUsurfref hSurfRef, CUarray hArray,
+                                   unsigned int Flags) {
+  (void)Flags;
+  if (g_debug_execution >= 3) announce_call(__my_func__);
+  if (!hSurfRef || !hArray) return CUDA_ERROR_INVALID_VALUE;
+  ts_driver_ref *state = ts_ref_state(hSurfRef, true);
+  state->obj.array = (const struct cudaArray *)hArray;
+  state->obj.resource_type = cudaResourceTypeArray;
+  ts_ref_publish(state);
+  // Also bind through the named surface registry when named.
+  if (!state->name.empty())
+    ts_gpu()->gpgpu_ptx_sim_bindSurfaceToArray(hSurfRef,
+                                              (const struct cudaArray *)hArray);
+  return CUDA_SUCCESS;
+}
+
+CUresult CUDAAPI cuSurfRefGetArray(CUarray *phArray, CUsurfref hSurfRef) {
+  if (g_debug_execution >= 3) announce_call(__my_func__);
+  if (!phArray || !hSurfRef) return CUDA_ERROR_INVALID_VALUE;
+  *phArray = (CUarray)ts_ref_state(hSurfRef, true)->obj.array;
+  return CUDA_SUCCESS;
+}
+
+CUresult CUDAAPI cuArrayCreate(CUarray *pHandle,
+                               const CUDA_ARRAY_DESCRIPTOR *pAllocateArray) {
+  if (g_debug_execution >= 3) announce_call(__my_func__);
+  if (!pHandle || !pAllocateArray) return CUDA_ERROR_INVALID_VALUE;
+  cudaChannelFormatDesc desc = ts_desc_from_cu_format(
+      pAllocateArray->Format, pAllocateArray->NumChannels);
+  *pHandle = (CUarray)ts_alloc_array(&desc, pAllocateArray->Width,
+                                     pAllocateArray->Height, 1, 0);
+  return CUDA_SUCCESS;
+}
+
+CUresult CUDAAPI cuArrayGetDescriptor(CUDA_ARRAY_DESCRIPTOR *pArrayDescriptor,
+                                      CUarray hArray) {
+  if (g_debug_execution >= 3) announce_call(__my_func__);
+  if (!pArrayDescriptor || !hArray) return CUDA_ERROR_INVALID_VALUE;
+  const struct cudaArray *array = (const struct cudaArray *)hArray;
+  int channels = 0;
+  pArrayDescriptor->Width = array->width;
+  pArrayDescriptor->Height = array->height;
+  pArrayDescriptor->Format = ts_cu_format_from_desc(array->desc, &channels);
+  pArrayDescriptor->NumChannels = channels;
+  return CUDA_SUCCESS;
+}
+
+CUresult CUDAAPI cuArrayDestroy(CUarray hArray) {
+  if (g_debug_execution >= 3) announce_call(__my_func__);
+  free((void *)hArray);
+  return CUDA_SUCCESS;
+}
+
+CUresult CUDAAPI cuArray3DCreate(
+    CUarray *pHandle, const CUDA_ARRAY3D_DESCRIPTOR *pAllocateArray) {
+  if (g_debug_execution >= 3) announce_call(__my_func__);
+  if (!pHandle || !pAllocateArray) return CUDA_ERROR_INVALID_VALUE;
+  cudaChannelFormatDesc desc = ts_desc_from_cu_format(
+      pAllocateArray->Format, pAllocateArray->NumChannels);
+  *pHandle = (CUarray)ts_alloc_array(&desc, pAllocateArray->Width,
+                                     pAllocateArray->Height,
+                                     pAllocateArray->Depth,
+                                     pAllocateArray->Flags);
+  return CUDA_SUCCESS;
+}
+
+CUresult CUDAAPI cuArray3DGetDescriptor(
+    CUDA_ARRAY3D_DESCRIPTOR *pArrayDescriptor, CUarray hArray) {
+  if (g_debug_execution >= 3) announce_call(__my_func__);
+  if (!pArrayDescriptor || !hArray) return CUDA_ERROR_INVALID_VALUE;
+  const struct cudaArray *array = (const struct cudaArray *)hArray;
+  int channels = 0;
+  pArrayDescriptor->Width = array->width;
+  pArrayDescriptor->Height = array->height;
+  pArrayDescriptor->Depth = array->depth;
+  pArrayDescriptor->Format = ts_cu_format_from_desc(array->desc, &channels);
+  pArrayDescriptor->NumChannels = channels;
+  pArrayDescriptor->Flags = array->flags;
+  return CUDA_SUCCESS;
+}
+
+CUresult CUDAAPI cuMipmappedArrayCreate(
+    CUmipmappedArray *pHandle,
+    const CUDA_ARRAY3D_DESCRIPTOR *pMipmappedArrayDesc,
+    unsigned int numMipmapLevels) {
+  if (g_debug_execution >= 3) announce_call(__my_func__);
+  if (!pHandle || !pMipmappedArrayDesc) return CUDA_ERROR_INVALID_VALUE;
+  cudaChannelFormatDesc desc = ts_desc_from_cu_format(
+      pMipmappedArrayDesc->Format, pMipmappedArrayDesc->NumChannels);
+  struct cudaExtent extent = {pMipmappedArrayDesc->Width,
+                              pMipmappedArrayDesc->Height,
+                              pMipmappedArrayDesc->Depth};
+  cudaMipmappedArray_t mipmap = NULL;
+  cudaError_t err = cudaMallocMipmappedArray(
+      &mipmap, &desc, extent, numMipmapLevels, pMipmappedArrayDesc->Flags);
+  if (err != cudaSuccess) return CUDA_ERROR_INVALID_VALUE;
+  *pHandle = (CUmipmappedArray)mipmap;
+  return CUDA_SUCCESS;
+}
+
+CUresult CUDAAPI cuMipmappedArrayGetLevel(CUarray *pLevelArray,
+                                          CUmipmappedArray hMipmappedArray,
+                                          unsigned int level) {
+  if (g_debug_execution >= 3) announce_call(__my_func__);
+  cudaArray_t array = NULL;
+  if (cudaGetMipmappedArrayLevel(&array,
+                                 (cudaMipmappedArray_t)hMipmappedArray,
+                                 level) != cudaSuccess)
+    return CUDA_ERROR_INVALID_VALUE;
+  *pLevelArray = (CUarray)array;
+  return CUDA_SUCCESS;
+}
+
+CUresult CUDAAPI cuMipmappedArrayDestroy(CUmipmappedArray hMipmappedArray) {
+  if (g_debug_execution >= 3) announce_call(__my_func__);
+  return cudaFreeMipmappedArray((cudaMipmappedArray_t)hMipmappedArray) ==
+                 cudaSuccess
+             ? CUDA_SUCCESS
+             : CUDA_ERROR_INVALID_VALUE;
+}
+
+namespace {
+CUresult ts_cu_memcpy_array(void *dst, const void *src, size_t bytes,
+                            enum cudaMemcpyKind kind, bool dst_is_array,
+                            bool src_is_array) {
+  return ts_array_copy(dst, bytes, src, bytes, bytes, 1, kind, dst_is_array,
+                       src_is_array) == cudaSuccess
+             ? CUDA_SUCCESS
+             : CUDA_ERROR_INVALID_VALUE;
+}
+}  // namespace
+
+CUresult CUDAAPI cuMemcpyHtoA(CUarray dstArray, size_t dstOffset,
+                              const void *srcHost, size_t ByteCount) {
+  if (g_debug_execution >= 3) announce_call(__my_func__);
+  return ts_cu_memcpy_array(
+      (char *)((struct cudaArray *)dstArray)->devPtr + dstOffset, srcHost,
+      ByteCount, cudaMemcpyHostToDevice, true, false);
+}
+CUresult CUDAAPI cuMemcpyAtoH(void *dstHost, CUarray srcArray,
+                              size_t srcOffset, size_t ByteCount) {
+  if (g_debug_execution >= 3) announce_call(__my_func__);
+  return ts_cu_memcpy_array(
+      dstHost, (char *)((struct cudaArray *)srcArray)->devPtr + srcOffset,
+      ByteCount, cudaMemcpyDeviceToHost, false, true);
+}
+CUresult CUDAAPI cuMemcpyDtoA(CUarray dstArray, size_t dstOffset,
+                              CUdeviceptr srcDevice, size_t ByteCount) {
+  if (g_debug_execution >= 3) announce_call(__my_func__);
+  return ts_cu_memcpy_array(
+      (char *)((struct cudaArray *)dstArray)->devPtr + dstOffset,
+      (const void *)(size_t)srcDevice, ByteCount, cudaMemcpyDeviceToDevice,
+      true, false);
+}
+CUresult CUDAAPI cuMemcpyAtoD(CUdeviceptr dstDevice, CUarray srcArray,
+                              size_t srcOffset, size_t ByteCount) {
+  if (g_debug_execution >= 3) announce_call(__my_func__);
+  return ts_cu_memcpy_array(
+      (void *)(size_t)dstDevice,
+      (char *)((struct cudaArray *)srcArray)->devPtr + srcOffset, ByteCount,
+      cudaMemcpyDeviceToDevice, false, true);
+}
+CUresult CUDAAPI cuMemcpyAtoA(CUarray dstArray, size_t dstOffset,
+                              CUarray srcArray, size_t srcOffset,
+                              size_t ByteCount) {
+  if (g_debug_execution >= 3) announce_call(__my_func__);
+  return ts_cu_memcpy_array(
+      (char *)((struct cudaArray *)dstArray)->devPtr + dstOffset,
+      (char *)((struct cudaArray *)srcArray)->devPtr + srcOffset, ByteCount,
+      cudaMemcpyDeviceToDevice, true, true);
+}
+CUresult CUDAAPI cuMemcpyHtoAAsync(CUarray dstArray, size_t dstOffset,
+                                   const void *srcHost, size_t ByteCount,
+                                   CUstream hStream) {
+  (void)hStream;
+  return cuMemcpyHtoA(dstArray, dstOffset, srcHost, ByteCount);
+}
+CUresult CUDAAPI cuMemcpyAtoHAsync(void *dstHost, CUarray srcArray,
+                                   size_t srcOffset, size_t ByteCount,
+                                   CUstream hStream) {
+  (void)hStream;
+  return cuMemcpyAtoH(dstHost, srcArray, srcOffset, ByteCount);
 }
 
 __host__ cudaError_t CUDARTAPI
@@ -1631,12 +2903,13 @@ __host__ cudaError_t CUDARTAPI cudaMemcpyToArrayInternal(
   gpgpu_t *gpu = context->get_device()->get_gpgpu();
   size_t size = count;
   printf("GPGPU-Sim PTX: cudaMemcpyToArray\n");
+  char *dst_ptr = ts_array_ptr(dst, wOffset, hOffset);
   if (kind == cudaMemcpyHostToDevice)
-    gpu->memcpy_to_gpu((size_t)(dst->devPtr), src, size);
+    gpu->memcpy_to_gpu((size_t)dst_ptr, src, size);
   else if (kind == cudaMemcpyDeviceToHost)
-    gpu->memcpy_from_gpu(dst->devPtr, (size_t)src, size);
+    gpu->memcpy_from_gpu(dst_ptr, (size_t)src, size);
   else if (kind == cudaMemcpyDeviceToDevice)
-    gpu->memcpy_gpu_to_gpu((size_t)(dst->devPtr), (size_t)src, size);
+    gpu->memcpy_gpu_to_gpu((size_t)dst_ptr, (size_t)src, size);
   else {
     printf(
         "GPGPU-Sim PTX: cudaMemcpyToArray - ERROR : unsupported "
@@ -1682,46 +2955,11 @@ __host__ cudaError_t CUDARTAPI cudaMemcpy2DToArrayInternal(
     struct cudaArray *dst, size_t wOffset, size_t hOffset, const void *src,
     size_t spitch, size_t width, size_t height, enum cudaMemcpyKind kind,
     gpgpu_context *gpgpu_ctx = NULL) {
-  gpgpu_context *ctx;
-  if (gpgpu_ctx) {
-    ctx = gpgpu_ctx;
-  } else {
-    ctx = GPGPU_Context();
-  }
-  if (g_debug_execution >= 3) {
-    announce_call(__my_func__);
-  }
-  CUctx_st *context = GPGPUSim_Context(ctx);
-  gpgpu_t *gpu = context->get_device()->get_gpgpu();
-  size_t size = spitch * height;
-  size_t channel_size = dst->desc.w + dst->desc.x + dst->desc.y + dst->desc.z;
-  gpgpusim_ptx_assert(
-      ((channel_size % 8) == 0),
-      "none byte multiple destination channel size not supported (sz=%u)",
-      channel_size);
-  unsigned elem_size = channel_size / 8;
-  gpgpusim_ptx_assert((dst->dimensions == 2),
-                      "copy to none 2D array not supported");
-  gpgpusim_ptx_assert((wOffset == 0), "non-zero wOffset not yet supported");
-  gpgpusim_ptx_assert((hOffset == 0), "non-zero hOffset not yet supported");
-  gpgpusim_ptx_assert((dst->height == (int)height),
-                      "partial copy not supported");
-  gpgpusim_ptx_assert((elem_size * dst->width == width),
-                      "partial copy not supported");
-  gpgpusim_ptx_assert((spitch == width), "spitch != width not supported");
-  if (kind == cudaMemcpyHostToDevice)
-    gpu->memcpy_to_gpu((size_t)(dst->devPtr), src, size);
-  else if (kind == cudaMemcpyDeviceToHost)
-    gpu->memcpy_from_gpu(dst->devPtr, (size_t)src, size);
-  else if (kind == cudaMemcpyDeviceToDevice)
-    gpu->memcpy_gpu_to_gpu((size_t)dst->devPtr, (size_t)src, size);
-  else {
-    printf(
-        "GPGPU-Sim PTX: cudaMemcpy2D - ERROR : unsupported cudaMemcpyKind\n");
-    abort();
-  }
-  dst->devPtr32 = (unsigned)(size_t)(dst->devPtr);
-  return g_last_cudaError = cudaSuccess;
+  (void)gpgpu_ctx;
+  if (g_debug_execution >= 3) announce_call(__my_func__);
+  return g_last_cudaError = ts_array_copy(
+             ts_array_ptr(dst, wOffset, hOffset), ts_array_pitch(dst), src,
+             spitch, width, height, kind, true, false);
 }
 
 __host__ cudaError_t CUDARTAPI cudaMemcpyToSymbolInternal(
@@ -3057,22 +4295,21 @@ __host__ cudaError_t CUDARTAPI cudaMemcpyFromArray(void *dst,
                                                    size_t wOffset,
                                                    size_t hOffset, size_t count,
                                                    enum cudaMemcpyKind kind) {
-  if (g_debug_execution >= 3) {
-    announce_call(__my_func__);
-  }
-  cuda_not_implemented(__my_func__, __LINE__);
-  return g_last_cudaError = cudaErrorUnknown;
+  if (g_debug_execution >= 3) announce_call(__my_func__);
+  return g_last_cudaError =
+             ts_array_copy(dst, count, ts_array_ptr(src, wOffset, hOffset),
+                           count, count, 1, kind, false, true);
 }
 
 __host__ cudaError_t CUDARTAPI cudaMemcpyArrayToArray(
     struct cudaArray *dst, size_t wOffsetDst, size_t hOffsetDst,
     const struct cudaArray *src, size_t wOffsetSrc, size_t hOffsetSrc,
     size_t count, enum cudaMemcpyKind kind __dv(cudaMemcpyDeviceToDevice)) {
-  if (g_debug_execution >= 3) {
-    announce_call(__my_func__);
-  }
-  cuda_not_implemented(__my_func__, __LINE__);
-  return g_last_cudaError = cudaErrorUnknown;
+  if (g_debug_execution >= 3) announce_call(__my_func__);
+  return g_last_cudaError = ts_array_copy(
+             ts_array_ptr(dst, wOffsetDst, hOffsetDst), count,
+             ts_array_ptr(src, wOffsetSrc, hOffsetSrc), count, count, 1,
+             kind, true, true);
 }
 
 __host__ cudaError_t CUDARTAPI cudaMemcpy2D(void *dst, size_t dpitch,
@@ -3092,11 +4329,11 @@ __host__ cudaError_t CUDARTAPI cudaMemcpy2DToArray(
 __host__ cudaError_t CUDARTAPI cudaMemcpy2DFromArray(
     void *dst, size_t dpitch, const struct cudaArray *src, size_t wOffset,
     size_t hOffset, size_t width, size_t height, enum cudaMemcpyKind kind) {
-  if (g_debug_execution >= 3) {
-    announce_call(__my_func__);
-  }
-  cuda_not_implemented(__my_func__, __LINE__);
-  return g_last_cudaError = cudaErrorUnknown;
+  if (g_debug_execution >= 3) announce_call(__my_func__);
+  return g_last_cudaError =
+             ts_array_copy(dst, dpitch, ts_array_ptr(src, wOffset, hOffset),
+                           ts_array_pitch(src), width, height, kind, false,
+                           true);
 }
 
 __host__ cudaError_t CUDARTAPI cudaMemcpy2DArrayToArray(
@@ -3104,11 +4341,11 @@ __host__ cudaError_t CUDARTAPI cudaMemcpy2DArrayToArray(
     const struct cudaArray *src, size_t wOffsetSrc, size_t hOffsetSrc,
     size_t width, size_t height,
     enum cudaMemcpyKind kind __dv(cudaMemcpyDeviceToDevice)) {
-  if (g_debug_execution >= 3) {
-    announce_call(__my_func__);
-  }
-  cuda_not_implemented(__my_func__, __LINE__);
-  return g_last_cudaError = cudaErrorUnknown;
+  if (g_debug_execution >= 3) announce_call(__my_func__);
+  return g_last_cudaError = ts_array_copy(
+             ts_array_ptr(dst, wOffsetDst, hOffsetDst), ts_array_pitch(dst),
+             ts_array_ptr(src, wOffsetSrc, hOffsetSrc), ts_array_pitch(src),
+             width, height, kind, true, true);
 }
 
 __host__ cudaError_t CUDARTAPI cudaMemcpyToSymbol(
@@ -3150,21 +4387,15 @@ __host__ cudaError_t CUDARTAPI cudaMemcpyAsync(void *dst, const void *src,
 __host__ cudaError_t CUDARTAPI cudaMemcpyToArrayAsync(
     struct cudaArray *dst, size_t wOffset, size_t hOffset, const void *src,
     size_t count, enum cudaMemcpyKind kind, cudaStream_t stream) {
-  if (g_debug_execution >= 3) {
-    announce_call(__my_func__);
-  }
-  cuda_not_implemented(__my_func__, __LINE__);
-  return g_last_cudaError = cudaErrorUnknown;
+  (void)stream;
+  return cudaMemcpyToArray(dst, wOffset, hOffset, src, count, kind);
 }
 
 __host__ cudaError_t CUDARTAPI cudaMemcpyFromArrayAsync(
     void *dst, const struct cudaArray *src, size_t wOffset, size_t hOffset,
     size_t count, enum cudaMemcpyKind kind, cudaStream_t stream) {
-  if (g_debug_execution >= 3) {
-    announce_call(__my_func__);
-  }
-  cuda_not_implemented(__my_func__, __LINE__);
-  return g_last_cudaError = cudaErrorUnknown;
+  (void)stream;
+  return cudaMemcpyFromArray(dst, src, wOffset, hOffset, count, kind);
 }
 
 __host__ cudaError_t CUDARTAPI cudaMemcpy2DAsync(void *dst, size_t dpitch,
@@ -3183,22 +4414,18 @@ __host__ cudaError_t CUDARTAPI cudaMemcpy2DToArrayAsync(
     struct cudaArray *dst, size_t wOffset, size_t hOffset, const void *src,
     size_t spitch, size_t width, size_t height, enum cudaMemcpyKind kind,
     cudaStream_t stream) {
-  if (g_debug_execution >= 3) {
-    announce_call(__my_func__);
-  }
-  cuda_not_implemented(__my_func__, __LINE__);
-  return g_last_cudaError = cudaErrorUnknown;
+  (void)stream;
+  return cudaMemcpy2DToArray(dst, wOffset, hOffset, src, spitch, width,
+                              height, kind);
 }
 
 __host__ cudaError_t CUDARTAPI cudaMemcpy2DFromArrayAsync(
     void *dst, size_t dpitch, const struct cudaArray *src, size_t wOffset,
     size_t hOffset, size_t width, size_t height, enum cudaMemcpyKind kind,
     cudaStream_t stream) {
-  if (g_debug_execution >= 3) {
-    announce_call(__my_func__);
-  }
-  cuda_not_implemented(__my_func__, __LINE__);
-  return g_last_cudaError = cudaErrorUnknown;
+  (void)stream;
+  return cudaMemcpy2DFromArray(dst, dpitch, src, wOffset, hOffset, width,
+                                height, kind);
 }
 
 #if (CUDART_VERSION >= 8000)
@@ -3368,14 +4595,6 @@ __host__ cudaError_t cudaIpcOpenMemHandle(void **devPtr,
   return g_last_cudaError = cudaErrorUnknown;
 }
 
-__host__ cudaError_t CUDARTAPI
-cudaDestroyTextureObject(cudaTextureObject_t texObject) {
-  if (g_debug_execution >= 3) {
-    announce_call(__my_func__);
-  }
-  cuda_not_implemented(__my_func__, __LINE__);
-  return g_last_cudaError = cudaErrorUnknown;
-}
 
 /*******************************************************************************
  *                                                                              *
@@ -3403,20 +4622,21 @@ cudaUnbindTexture(const struct textureReference *texref) {
 
 __host__ cudaError_t CUDARTAPI cudaGetTextureAlignmentOffset(
     size_t *offset, const struct textureReference *texref) {
-  if (g_debug_execution >= 3) {
-    announce_call(__my_func__);
-  }
-  cuda_not_implemented(__my_func__, __LINE__);
-  return g_last_cudaError = cudaErrorUnknown;
+  (void)texref;
+  if (g_debug_execution >= 3) announce_call(__my_func__);
+  if (!offset) return g_last_cudaError = cudaErrorInvalidValue;
+  *offset = 0;  // array allocations are always texture-aligned here
+  return g_last_cudaError = cudaSuccess;
 }
 
 __host__ cudaError_t CUDARTAPI cudaGetTextureReference(
     const struct textureReference **texref, const char *symbol) {
-  if (g_debug_execution >= 3) {
-    announce_call(__my_func__);
-  }
-  cuda_not_implemented(__my_func__, __LINE__);
-  return g_last_cudaError = cudaErrorUnknown;
+  if (g_debug_execution >= 3) announce_call(__my_func__);
+  if (!texref || !symbol) return g_last_cudaError = cudaErrorInvalidValue;
+  const void *ref = ts_gpu()->find_texture_ref(symbol);
+  if (!ref) return g_last_cudaError = cudaErrorInvalidSymbol;
+  *texref = (const struct textureReference *)ref;
+  return g_last_cudaError = cudaSuccess;
 }
 
 __host__ cudaError_t CUDARTAPI cudaGetChannelDesc(
@@ -5945,23 +7165,7 @@ CUresult CUDAAPI cuModuleGetGlobal(CUdeviceptr *dptr, size_t *bytes,
 }
 #endif /* CUDART_VERSION >= 3020 */
 
-CUresult CUDAAPI cuModuleGetTexRef(CUtexref *pTexRef, CUmodule hmod,
-                                   const char *name) {
-  if (g_debug_execution >= 3) {
-    announce_call(__my_func__);
-  }
-  printf("WARNING: this function has not been implemented yet %s\n", __my_func__);
-  return CUDA_SUCCESS;
-}
 
-CUresult CUDAAPI cuModuleGetSurfRef(CUsurfref *pSurfRef, CUmodule hmod,
-                                    const char *name) {
-  if (g_debug_execution >= 3) {
-    announce_call(__my_func__);
-  }
-  printf("WARNING: this function has not been implemented yet %s\n", __my_func__);
-  return CUDA_SUCCESS;
-}
 
 #if CUDART_VERSION >= 6050
 
@@ -6273,51 +7477,10 @@ CUresult CUDAAPI cuMemcpyDtoD(CUdeviceptr dstDevice, CUdeviceptr srcDevice,
   return CUDA_SUCCESS;
 }
 
-CUresult CUDAAPI cuMemcpyDtoA(CUarray dstArray, size_t dstOffset,
-                              CUdeviceptr srcDevice, size_t ByteCount) {
-  if (g_debug_execution >= 3) {
-    announce_call(__my_func__);
-  }
-  printf("WARNING: this function has not been implemented yet %s\n", __my_func__);
-  return CUDA_SUCCESS;
-}
 
-CUresult CUDAAPI cuMemcpyAtoD(CUdeviceptr dstDevice, CUarray srcArray,
-                              size_t srcOffset, size_t ByteCount) {
-  if (g_debug_execution >= 3) {
-    announce_call(__my_func__);
-  }
-  printf("WARNING: this function has not been implemented yet %s\n", __my_func__);
-  return CUDA_SUCCESS;
-}
 
-CUresult CUDAAPI cuMemcpyHtoA(CUarray dstArray, size_t dstOffset,
-                              const void *srcHost, size_t ByteCount) {
-  if (g_debug_execution >= 3) {
-    announce_call(__my_func__);
-  }
-  printf("WARNING: this function has not been implemented yet %s\n", __my_func__);
-  return CUDA_SUCCESS;
-}
 
-CUresult CUDAAPI cuMemcpyAtoH(void *dstHost, CUarray srcArray, size_t srcOffset,
-                              size_t ByteCount) {
-  if (g_debug_execution >= 3) {
-    announce_call(__my_func__);
-  }
-  printf("WARNING: this function has not been implemented yet %s\n", __my_func__);
-  return CUDA_SUCCESS;
-}
 
-CUresult CUDAAPI cuMemcpyAtoA(CUarray dstArray, size_t dstOffset,
-                              CUarray srcArray, size_t srcOffset,
-                              size_t ByteCount) {
-  if (g_debug_execution >= 3) {
-    announce_call(__my_func__);
-  }
-  printf("WARNING: this function has not been implemented yet %s\n", __my_func__);
-  return CUDA_SUCCESS;
-}
 
 CUresult CUDAAPI cuMemcpy2D(const CUDA_MEMCPY2D *pCopy) {
   if (g_debug_execution >= 3) {
@@ -6401,25 +7564,7 @@ CUresult CUDAAPI cuMemcpyDtoDAsync(CUdeviceptr dstDevice, CUdeviceptr srcDevice,
   return CUDA_SUCCESS;
 }
 
-CUresult CUDAAPI cuMemcpyHtoAAsync(CUarray dstArray, size_t dstOffset,
-                                   const void *srcHost, size_t ByteCount,
-                                   CUstream hStream) {
-  if (g_debug_execution >= 3) {
-    announce_call(__my_func__);
-  }
-  printf("WARNING: this function has not been implemented yet %s\n", __my_func__);
-  return CUDA_SUCCESS;
-}
 
-CUresult CUDAAPI cuMemcpyAtoHAsync(void *dstHost, CUarray srcArray,
-                                   size_t srcOffset, size_t ByteCount,
-                                   CUstream hStream) {
-  if (g_debug_execution >= 3) {
-    announce_call(__my_func__);
-  }
-  printf("WARNING: this function has not been implemented yet %s\n", __my_func__);
-  return CUDA_SUCCESS;
-}
 
 CUresult CUDAAPI cuMemcpy2DAsync(const CUDA_MEMCPY2D *pCopy, CUstream hStream) {
   if (g_debug_execution >= 3) {
@@ -6559,51 +7704,12 @@ CUresult CUDAAPI cuMemsetD2D32Async(CUdeviceptr dstDevice, size_t dstPitch,
   return CUDA_SUCCESS;
 }
 
-CUresult CUDAAPI cuArrayCreate(CUarray *pHandle,
-                               const CUDA_ARRAY_DESCRIPTOR *pAllocateArray) {
-  if (g_debug_execution >= 3) {
-    announce_call(__my_func__);
-  }
-  printf("WARNING: this function has not been implemented yet %s\n", __my_func__);
-  return CUDA_SUCCESS;
-}
 
-CUresult CUDAAPI cuArrayGetDescriptor(CUDA_ARRAY_DESCRIPTOR *pArrayDescriptor,
-                                      CUarray hArray) {
-  if (g_debug_execution >= 3) {
-    announce_call(__my_func__);
-  }
-  printf("WARNING: this function has not been implemented yet %s\n", __my_func__);
-  return CUDA_SUCCESS;
-}
 #endif /* CUDART_VERSION >= 3020 */
 
-CUresult CUDAAPI cuArrayDestroy(CUarray hArray) {
-  if (g_debug_execution >= 3) {
-    announce_call(__my_func__);
-  }
-  printf("WARNING: this function has not been implemented yet %s\n", __my_func__);
-  return CUDA_SUCCESS;
-}
 
 #if CUDART_VERSION >= 3020
-CUresult CUDAAPI cuArray3DCreate(
-    CUarray *pHandle, const CUDA_ARRAY3D_DESCRIPTOR *pAllocateArray) {
-  if (g_debug_execution >= 3) {
-    announce_call(__my_func__);
-  }
-  printf("WARNING: this function has not been implemented yet %s\n", __my_func__);
-  return CUDA_SUCCESS;
-}
 
-CUresult CUDAAPI cuArray3DGetDescriptor(
-    CUDA_ARRAY3D_DESCRIPTOR *pArrayDescriptor, CUarray hArray) {
-  if (g_debug_execution >= 3) {
-    announce_call(__my_func__);
-  }
-  printf("WARNING: this function has not been implemented yet %s\n", __my_func__);
-  return CUDA_SUCCESS;
-}
 #endif /* CUDART_VERSION >= 3020 */
 
 #if CUDART_VERSION >= 5000
@@ -6619,23 +7725,7 @@ cuMipmappedArrayCreate(CUmipmappedArray *pHandle,
   return CUDA_SUCCESS;
 }
 
-CUresult CUDAAPI cuMipmappedArrayGetLevel(CUarray *pLevelArray,
-                                          CUmipmappedArray hMipmappedArray,
-                                          unsigned int level) {
-  if (g_debug_execution >= 3) {
-    announce_call(__my_func__);
-  }
-  printf("WARNING: this function has not been implemented yet %s\n", __my_func__);
-  return CUDA_SUCCESS;
-}
 
-CUresult CUDAAPI cuMipmappedArrayDestroy(CUmipmappedArray hMipmappedArray) {
-  if (g_debug_execution >= 3) {
-    announce_call(__my_func__);
-  }
-  printf("WARNING: this function has not been implemented yet %s\n", __my_func__);
-  return CUDA_SUCCESS;
-}
 
 #endif /* CUDART_VERSION >= 5000 */
 
@@ -6654,15 +7744,6 @@ CUresult CUDAAPI cuPointerGetAttribute(void *data,
 #endif /* CUDART_VERSION >= 4000 */
 
 #if CUDART_VERSION >= 8000
-__host__ cudaError_t CUDARTAPI cudaCreateTextureObject(
-    cudaTextureObject_t *pTexObject, const cudaResourceDesc *pResDesc,
-    const cudaTextureDesc *pTexDesc, const cudaResourceViewDesc *pResViewDesc) {
-  if (g_debug_execution >= 3) {
-    announce_call(__my_func__);
-  }
-  cuda_not_implemented(__my_func__, __LINE__);
-  return g_last_cudaError = cudaSuccess;
-}
 
 CUresult CUDAAPI cuMemPrefetchAsync(CUdeviceptr devPtr, size_t count,
                                     CUdevice dstDevice, CUstream hStream) {
@@ -7188,260 +8269,38 @@ CUresult CUDAAPI cuOccupancyMaxPotentialBlockSizeWithFlags(
 /** @} */ /* END CUDA_OCCUPANCY */
 #endif    /* CUDART_VERSION >= 6050 */
 
-CUresult CUDAAPI cuTexRefSetArray(CUtexref hTexRef, CUarray hArray,
-                                  unsigned int Flags) {
-  if (g_debug_execution >= 3) {
-    announce_call(__my_func__);
-  }
-  printf("WARNING: this function has not been implemented yet %s\n", __my_func__);
-  return CUDA_SUCCESS;
-}
 
-CUresult CUDAAPI cuTexRefSetMipmappedArray(CUtexref hTexRef,
-                                           CUmipmappedArray hMipmappedArray,
-                                           unsigned int Flags) {
-  if (g_debug_execution >= 3) {
-    announce_call(__my_func__);
-  }
-  printf("WARNING: this function has not been implemented yet %s\n", __my_func__);
-  return CUDA_SUCCESS;
-}
 
 #if CUDART_VERSION >= 3020
-CUresult CUDAAPI cuTexRefSetAddress(size_t *ByteOffset, CUtexref hTexRef,
-                                    CUdeviceptr dptr, size_t bytes) {
-  if (g_debug_execution >= 3) {
-    announce_call(__my_func__);
-  }
-  printf("WARNING: this function has not been implemented yet %s\n", __my_func__);
-  return CUDA_SUCCESS;
-}
 
-CUresult CUDAAPI cuTexRefSetAddress2D(CUtexref hTexRef,
-                                      const CUDA_ARRAY_DESCRIPTOR *desc,
-                                      CUdeviceptr dptr, size_t Pitch) {
-  if (g_debug_execution >= 3) {
-    announce_call(__my_func__);
-  }
-  printf("WARNING: this function has not been implemented yet %s\n", __my_func__);
-  return CUDA_SUCCESS;
-}
 #endif /* CUDART_VERSION >= 3020 */
 
-CUresult CUDAAPI cuTexRefSetFormat(CUtexref hTexRef, CUarray_format fmt,
-                                   int NumPackedComponents) {
-  if (g_debug_execution >= 3) {
-    announce_call(__my_func__);
-  }
-  printf("WARNING: this function has not been implemented yet %s\n", __my_func__);
-  return CUDA_SUCCESS;
-}
 
-CUresult CUDAAPI cuTexRefSetAddressMode(CUtexref hTexRef, int dim,
-                                        CUaddress_mode am) {
-  if (g_debug_execution >= 3) {
-    announce_call(__my_func__);
-  }
-  printf("WARNING: this function has not been implemented yet %s\n", __my_func__);
-  return CUDA_SUCCESS;
-}
 
-CUresult CUDAAPI cuTexRefSetFilterMode(CUtexref hTexRef, CUfilter_mode fm) {
-  if (g_debug_execution >= 3) {
-    announce_call(__my_func__);
-  }
-  printf("WARNING: this function has not been implemented yet %s\n", __my_func__);
-  return CUDA_SUCCESS;
-}
 
-CUresult CUDAAPI cuTexRefSetMipmapFilterMode(CUtexref hTexRef,
-                                             CUfilter_mode fm) {
-  if (g_debug_execution >= 3) {
-    announce_call(__my_func__);
-  }
-  printf("WARNING: this function has not been implemented yet %s\n", __my_func__);
-  return CUDA_SUCCESS;
-}
 
-CUresult CUDAAPI cuTexRefSetMipmapLevelBias(CUtexref hTexRef, float bias) {
-  if (g_debug_execution >= 3) {
-    announce_call(__my_func__);
-  }
-  printf("WARNING: this function has not been implemented yet %s\n", __my_func__);
-  return CUDA_SUCCESS;
-}
 
-CUresult CUDAAPI cuTexRefSetMipmapLevelClamp(CUtexref hTexRef,
-                                             float minMipmapLevelClamp,
-                                             float maxMipmapLevelClamp) {
-  if (g_debug_execution >= 3) {
-    announce_call(__my_func__);
-  }
-  printf("WARNING: this function has not been implemented yet %s\n", __my_func__);
-  return CUDA_SUCCESS;
-}
 
-CUresult CUDAAPI cuTexRefSetMaxAnisotropy(CUtexref hTexRef,
-                                          unsigned int maxAniso) {
-  if (g_debug_execution >= 3) {
-    announce_call(__my_func__);
-  }
-  printf("WARNING: this function has not been implemented yet %s\n", __my_func__);
-  return CUDA_SUCCESS;
-}
 
-CUresult CUDAAPI cuTexRefSetBorderColor(CUtexref hTexRef, float *pBorderColor) {
-  if (g_debug_execution >= 3) {
-    announce_call(__my_func__);
-  }
-  printf("WARNING: this function has not been implemented yet %s\n", __my_func__);
-  return CUDA_SUCCESS;
-}
 
-CUresult CUDAAPI cuTexRefSetFlags(CUtexref hTexRef, unsigned int Flags) {
-  if (g_debug_execution >= 3) {
-    announce_call(__my_func__);
-  }
-  printf("WARNING: this function has not been implemented yet %s\n", __my_func__);
-  return CUDA_SUCCESS;
-}
 
 #if CUDART_VERSION >= 3020
-CUresult CUDAAPI cuTexRefGetAddress(CUdeviceptr *pdptr, CUtexref hTexRef) {
-  if (g_debug_execution >= 3) {
-    announce_call(__my_func__);
-  }
-  printf("WARNING: this function has not been implemented yet %s\n", __my_func__);
-  return CUDA_SUCCESS;
-}
 #endif /* CUDART_VERSION >= 3020 */
 
-CUresult CUDAAPI cuTexRefGetArray(CUarray *phArray, CUtexref hTexRef) {
-  if (g_debug_execution >= 3) {
-    announce_call(__my_func__);
-  }
-  printf("WARNING: this function has not been implemented yet %s\n", __my_func__);
-  return CUDA_SUCCESS;
-}
 
-CUresult CUDAAPI cuTexRefGetMipmappedArray(CUmipmappedArray *phMipmappedArray,
-                                           CUtexref hTexRef) {
-  if (g_debug_execution >= 3) {
-    announce_call(__my_func__);
-  }
-  printf("WARNING: this function has not been implemented yet %s\n", __my_func__);
-  return CUDA_SUCCESS;
-}
 
-CUresult CUDAAPI cuTexRefGetAddressMode(CUaddress_mode *pam, CUtexref hTexRef,
-                                        int dim) {
-  if (g_debug_execution >= 3) {
-    announce_call(__my_func__);
-  }
-  printf("WARNING: this function has not been implemented yet %s\n", __my_func__);
-  return CUDA_SUCCESS;
-}
 
-CUresult CUDAAPI cuTexRefGetFilterMode(CUfilter_mode *pfm, CUtexref hTexRef) {
-  if (g_debug_execution >= 3) {
-    announce_call(__my_func__);
-  }
-  printf("WARNING: this function has not been implemented yet %s\n", __my_func__);
-  return CUDA_SUCCESS;
-}
 
-CUresult CUDAAPI cuTexRefGetFormat(CUarray_format *pFormat, int *pNumChannels,
-                                   CUtexref hTexRef) {
-  if (g_debug_execution >= 3) {
-    announce_call(__my_func__);
-  }
-  printf("WARNING: this function has not been implemented yet %s\n", __my_func__);
-  return CUDA_SUCCESS;
-}
 
-CUresult CUDAAPI cuTexRefGetMipmapFilterMode(CUfilter_mode *pfm,
-                                             CUtexref hTexRef) {
-  if (g_debug_execution >= 3) {
-    announce_call(__my_func__);
-  }
-  printf("WARNING: this function has not been implemented yet %s\n", __my_func__);
-  return CUDA_SUCCESS;
-}
 
-CUresult CUDAAPI cuTexRefGetMipmapLevelBias(float *pbias, CUtexref hTexRef) {
-  if (g_debug_execution >= 3) {
-    announce_call(__my_func__);
-  }
-  printf("WARNING: this function has not been implemented yet %s\n", __my_func__);
-  return CUDA_SUCCESS;
-}
 
-CUresult CUDAAPI cuTexRefGetMipmapLevelClamp(float *pminMipmapLevelClamp,
-                                             float *pmaxMipmapLevelClamp,
-                                             CUtexref hTexRef) {
-  if (g_debug_execution >= 3) {
-    announce_call(__my_func__);
-  }
-  printf("WARNING: this function has not been implemented yet %s\n", __my_func__);
-  return CUDA_SUCCESS;
-}
 
-CUresult CUDAAPI cuTexRefGetMaxAnisotropy(int *pmaxAniso, CUtexref hTexRef) {
-  if (g_debug_execution >= 3) {
-    announce_call(__my_func__);
-  }
-  printf("WARNING: this function has not been implemented yet %s\n", __my_func__);
-  return CUDA_SUCCESS;
-}
 
-CUresult CUDAAPI cuTexRefGetBorderColor(float *pBorderColor, CUtexref hTexRef) {
-  if (g_debug_execution >= 3) {
-    announce_call(__my_func__);
-  }
-  printf("WARNING: this function has not been implemented yet %s\n", __my_func__);
-  return CUDA_SUCCESS;
-}
 
-CUresult CUDAAPI cuTexRefGetFlags(unsigned int *pFlags, CUtexref hTexRef) {
-  if (g_debug_execution >= 3) {
-    announce_call(__my_func__);
-  }
-  printf("WARNING: this function has not been implemented yet %s\n", __my_func__);
-  return CUDA_SUCCESS;
-}
 
-CUresult CUDAAPI cuTexRefCreate(CUtexref *pTexRef) {
-  if (g_debug_execution >= 3) {
-    announce_call(__my_func__);
-  }
-  printf("WARNING: this function has not been implemented yet %s\n", __my_func__);
-  return CUDA_SUCCESS;
-}
 
-CUresult CUDAAPI cuTexRefDestroy(CUtexref hTexRef) {
-  if (g_debug_execution >= 3) {
-    announce_call(__my_func__);
-  }
-  printf("WARNING: this function has not been implemented yet %s\n", __my_func__);
-  return CUDA_SUCCESS;
-}
 
-CUresult CUDAAPI cuSurfRefSetArray(CUsurfref hSurfRef, CUarray hArray,
-                                   unsigned int Flags) {
-  if (g_debug_execution >= 3) {
-    announce_call(__my_func__);
-  }
-  printf("WARNING: this function has not been implemented yet %s\n", __my_func__);
-  return CUDA_SUCCESS;
-}
 
-CUresult CUDAAPI cuSurfRefGetArray(CUarray *phArray, CUsurfref hSurfRef) {
-  if (g_debug_execution >= 3) {
-    announce_call(__my_func__);
-  }
-  printf("WARNING: this function has not been implemented yet %s\n", __my_func__);
-  return CUDA_SUCCESS;
-}
 
 /** @} */ /* END CUDA_SURFREF */
 
@@ -7457,68 +8316,14 @@ cuTexObjectCreate(CUtexObject *pTexObject, const CUDA_RESOURCE_DESC *pResDesc,
   return CUDA_SUCCESS;
 }
 
-CUresult CUDAAPI cuTexObjectDestroy(CUtexObject texObject) {
-  if (g_debug_execution >= 3) {
-    announce_call(__my_func__);
-  }
-  printf("WARNING: this function has not been implemented yet %s\n", __my_func__);
-  return CUDA_SUCCESS;
-}
 
-CUresult CUDAAPI cuTexObjectGetResourceDesc(CUDA_RESOURCE_DESC *pResDesc,
-                                            CUtexObject texObject) {
-  if (g_debug_execution >= 3) {
-    announce_call(__my_func__);
-  }
-  printf("WARNING: this function has not been implemented yet %s\n", __my_func__);
-  return CUDA_SUCCESS;
-}
 
-CUresult CUDAAPI cuTexObjectGetTextureDesc(CUDA_TEXTURE_DESC *pTexDesc,
-                                           CUtexObject texObject) {
-  if (g_debug_execution >= 3) {
-    announce_call(__my_func__);
-  }
-  printf("WARNING: this function has not been implemented yet %s\n", __my_func__);
-  return CUDA_SUCCESS;
-}
 
-CUresult CUDAAPI cuTexObjectGetResourceViewDesc(
-    CUDA_RESOURCE_VIEW_DESC *pResViewDesc, CUtexObject texObject) {
-  if (g_debug_execution >= 3) {
-    announce_call(__my_func__);
-  }
-  printf("WARNING: this function has not been implemented yet %s\n", __my_func__);
-  return CUDA_SUCCESS;
-}
 
 /** @} */ /* END CUDA_TEXOBJECT */
 
-CUresult CUDAAPI cuSurfObjectCreate(CUsurfObject *pSurfObject,
-                                    const CUDA_RESOURCE_DESC *pResDesc) {
-  if (g_debug_execution >= 3) {
-    announce_call(__my_func__);
-  }
-  printf("WARNING: this function has not been implemented yet %s\n", __my_func__);
-  return CUDA_SUCCESS;
-}
 
-CUresult CUDAAPI cuSurfObjectDestroy(CUsurfObject surfObject) {
-  if (g_debug_execution >= 3) {
-    announce_call(__my_func__);
-  }
-  printf("WARNING: this function has not been implemented yet %s\n", __my_func__);
-  return CUDA_SUCCESS;
-}
 
-CUresult CUDAAPI cuSurfObjectGetResourceDesc(CUDA_RESOURCE_DESC *pResDesc,
-                                             CUsurfObject surfObject) {
-  if (g_debug_execution >= 3) {
-    announce_call(__my_func__);
-  }
-  printf("WARNING: this function has not been implemented yet %s\n", __my_func__);
-  return CUDA_SUCCESS;
-}
 
 #endif /* CUDART_VERSION >= 5000 */
 
