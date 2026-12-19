@@ -10,14 +10,43 @@ namespace flash_gpgpu_sim {
 
 float tcgen05_f16_to_f32(uint16_t f16);
 float tcgen05_bf16_to_f32(uint16_t bf16);
+// Round-to-nearest-even f32 -> f16 (subnormals and overflow to inf
+// included), matching the accumulator conversion of a .kind::f16 MMA
+// with f16 D.
 uint16_t tcgen05_f32_to_f16(float f32);
 uint32_t tcgen05_f32_to_bits(float value);
 float tcgen05_bits_to_f32(uint32_t value);
+// TF32 operand value: an f32 bit pattern with the low 13 mantissa bits
+// dropped, as stored in shared/Tensor Memory.
+float tcgen05_tf32_to_f32(uint32_t tf32_bits);
 
+// Expand a packed sparse A (m x k/2, row-major logical order) into the
+// dense m x k matrix using the per-row sparsity-metadata indices
+// (m x 8 4-bit indices, row-major). Transpose/negate are applied by the
+// compute step, not here.
+std::vector<uint16_t>
+tcgen05_expand_sparse_a_f16(const tcgen05_mma_descriptor_t &desc,
+                            const std::vector<uint16_t> &packed_a,
+                            const std::vector<uint32_t> &meta_indices);
+std::vector<uint32_t>
+tcgen05_expand_sparse_a_tf32(const tcgen05_mma_descriptor_t &desc,
+                             const std::vector<uint32_t> &packed_a,
+                             const std::vector<uint32_t> &meta_indices);
+
+// Dense compute. `a` is m x k and `b` is k x n in logical row-major
+// order (the transpose descriptor bits reinterpret the storage order,
+// as before). input_d / output are m x n TMEM words: f32 bit patterns,
+// or f16 values in the low half when desc.d_type == 0 (kind::f16 only).
+// scale_input_d is the PTX scale-input-d immediate: the accumulator
+// input is multiplied by 2^-scale_input_d (0..15) before accumulation.
 std::vector<uint32_t> tcgen05_mma_f16_compute_words(
     const tcgen05_mma_descriptor_t &desc, const std::vector<uint16_t> &a,
     const std::vector<uint16_t> &b, const std::vector<uint32_t> &input_d,
-    bool enable_input_d);
+    bool enable_input_d, uint32_t scale_input_d = 0);
+std::vector<uint32_t> tcgen05_mma_tf32_compute_words(
+    const tcgen05_mma_descriptor_t &desc, const std::vector<uint32_t> &a,
+    const std::vector<uint32_t> &b, const std::vector<uint32_t> &input_d,
+    bool enable_input_d, uint32_t scale_input_d = 0);
 
 // Decode one narrow float element.  format is an f8f6f4 atype/btype
 // field; bits holds the element in its low bits (4, 6 or 8 wide).

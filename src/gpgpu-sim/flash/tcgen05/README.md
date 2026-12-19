@@ -5,6 +5,16 @@ support for Blackwell PTX execution.
 
 Current scope:
 
+- `cta_group::1` and `cta_group::2` (CTA-pair) operation: alloc /
+  dealloc / relinquish (one warp per CTA), MMA, CP and shift touch
+  both CTAs' Tensor Memory; the pair halves of A (rows), B (columns),
+  D (rows) and the sparsity metadata are gathered from / written to
+  each CTA at the same descriptor/TMEM offsets.
+- Dense and sparse (`.sp`) `.kind::f16` MMA (f16/bf16 inputs, f16 or
+  f32 accumulator, 2:4 sparsity) and `.kind::tf32` MMA (tf32 inputs,
+  f32 accumulator, 1:2 sparsity), including the PTX datapath layouts
+  A/B/C/D/F, sparsity-metadata TMEM layout and selector,
+  disable-output-lane masks and scale-input-d.
 - `cta_group::1` only.
 - Dense `.kind::f16` MMA with f16/bf16 inputs and f32 accumulator output.
 - Dense `.kind::f8f6f4` MMA (E4M3/E5M2/E3M2/E2M3/E2M1 inputs, mixed
@@ -26,7 +36,8 @@ Current scope:
 - A per-SM asynchronous timing unit with thread-stream MMA/CP/shift ordering,
   warp-stream LD/ST waits, commit-to-mbarrier completion, issue intervals,
   queue backpressure, and timing statistics.
-- Dense FP16 MMA service time derived from decoded `2*M*N*K` work. The B200
+- MMA service time derived from decoded `2*M*N*K` work (logical K for
+  sparse; charged to the issuing SM only for `cta_group::2`). The B200
   config uses 8192 FLOP/SM-cycle, a one-cycle issue interval, and a 160-cycle
   completion tail. These combine a counter-informed service rate with an
   effective completion overhead; they do not establish timing accuracy for
@@ -43,11 +54,12 @@ Model limits:
   and register-file infrastructure; there is no independent TMEM byte-rate
   knob.
 
-Unsupported execution variants:
+Unsupported execution variants (parsed where noted, then rejected
+fail-closed with a named message rather than approximated):
 
-- `cta_group::2`.
-- Sparse and warp-specialized (`.ws`) MMA variants, `.kind::tf32`, the
-  mxf4 K=96 form, MN-major (transposed) narrow operands, narrow A operand
-  in TMEM, disable-output-lane masks, and the 128B-with-32B-atomicity
-  shared swizzle mode. These are rejected with assertions rather than
-  silently approximated.
+- `.ashift`, sparse/block-scaled/cta_group::2 forms of the narrow and
+  block-scaled kinds, collector buffers outside dense f16, the mxf4
+  K=96 form, MN-major (transposed) narrow operands, narrow A operand
+  in TMEM, and the 128B-with-32B-atomicity shared swizzle mode.
+- `.kind::ti16` and `tcgen05.ld.red` (sm_107-family / sm_101a+sm_103a
+  only, not sm_100).

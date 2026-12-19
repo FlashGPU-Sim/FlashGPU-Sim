@@ -276,6 +276,61 @@ std::vector<uint8_t> tcgen05_tmem_manager_t::read_scale_matrix(
   return result;
 }
 
+void tcgen05_tmem_manager_t::write_cells(const tcgen05_tmem_scope_t &scope,
+                                         const std::vector<uint32_t> &addresses,
+                                         const std::vector<uint32_t> &values) {
+  std::lock_guard<tcgen05_tmem_spinlock_t> lock(m_mutex);
+  assert(addresses.size() == values.size());
+  scope_state_t &state = get_or_create_scope(scope);
+  for (size_t i = 0; i < addresses.size(); ++i) {
+    assert(find_accessible_allocation_containing(state, addresses[i], 1) !=
+               nullptr &&
+           "TCGen05 TMEM cell write outside allocation");
+    state.words[addresses[i]] = values[i];
+  }
+}
+
+std::vector<uint32_t> tcgen05_tmem_manager_t::read_cells(
+    const tcgen05_tmem_scope_t &scope,
+    const std::vector<uint32_t> &addresses) const {
+  std::lock_guard<tcgen05_tmem_spinlock_t> lock(m_mutex);
+  const scope_state_t *state = find_scope(scope);
+  assert(state && "TCGen05 TMEM cell read from unknown scope");
+  std::vector<uint32_t> result(addresses.size(), 0);
+  for (size_t i = 0; i < addresses.size(); ++i) {
+    assert(find_accessible_allocation_containing(*state, addresses[i], 1) !=
+               nullptr &&
+           "TCGen05 TMEM cell read outside allocation");
+    auto it = state->words.find(addresses[i]);
+    if (it != state->words.end())
+      result[i] = it->second;
+  }
+  return result;
+}
+
+void tcgen05_tmem_manager_t::shift_down(const tcgen05_tmem_scope_t &scope,
+                                        uint32_t address) {
+  std::lock_guard<tcgen05_tmem_spinlock_t> lock(m_mutex);
+  scope_state_t &state = get_or_create_scope(scope);
+  assert(find_accessible_allocation_containing(state, address, 8) != nullptr &&
+         "TCGen05 TMEM shift outside allocation");
+  tcgen05_tmem_address_t decoded = tcgen05_decode_tmem_address(address);
+  assert(decoded.lane % 32 == 0 &&
+         "TCGen05 shift taddr lane must be aligned to 32");
+  for (uint32_t lane = 31; lane > 0; --lane) {
+    for (uint32_t column = 0; column < 8; ++column) {
+      uint32_t src = tcgen05_encode_tmem_address(decoded.lane + lane - 1,
+                                                 decoded.column + column);
+      uint32_t dst = tcgen05_encode_tmem_address(decoded.lane + lane,
+                                                 decoded.column + column);
+      auto it = state.words.find(src);
+      state.words[dst] = it == state.words.end() ? 0 : it->second;
+    }
+  }
+  for (uint32_t column = 0; column < 8; ++column)
+    state.words[tcgen05_encode_tmem_address(decoded.lane,
+                                            decoded.column + column)] = 0;
+}
 
 void tcgen05_tmem_manager_t::clear_cta(unsigned sm_id, unsigned cta_id) {
   std::lock_guard<tcgen05_tmem_spinlock_t> lock(m_mutex);
