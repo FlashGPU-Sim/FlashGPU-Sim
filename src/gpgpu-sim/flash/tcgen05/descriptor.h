@@ -101,21 +101,26 @@ tcgen05_mma_descriptor_t tcgen05_decode_mma_descriptor(uint32_t idesc,
 tcgen05_mma_descriptor_t tcgen05_decode_f16_mma_descriptor(uint32_t idesc,
                                                            unsigned cta_group);
 
-// Decode a dense .kind::f8f6f4 or .kind::i8 instruction descriptor
-// (PTX ISA Table 42 layout, shared with .kind::f16/.kind::tf32).
-// cta_group::1 only in this union of the two dependency changes.
+// Decode a .kind::f8f6f4 or .kind::i8 instruction descriptor
+// (PTX ISA Table 42 layout, shared with .kind::f16/.kind::tf32),
+// dense or sparse (.sp, 2:4, logical K=64), cta_group::1 or ::2.
+// The sparsity selector must be zero for these kinds.
 tcgen05_mma_descriptor_t
 tcgen05_decode_narrow_mma_descriptor(uint32_t idesc, unsigned cta_group,
-                                     tcgen05_mma_kind_t kind);
+                                     tcgen05_mma_kind_t kind,
+                                     bool sparse = false);
 
-// Decode a dense block-scaled instruction descriptor
-// (.kind::mxf8f6f4, .kind::mxf4 or .kind::mxf4nvf4; PTX ISA
-// Tables 43/44).  scale_vec is the number of scale factors consumed
-// per operand row (1, 2 or 4); the caller derives it from the
-// instruction qualifiers and this function validates the combination.
+// Decode a block-scaled instruction descriptor (.kind::mxf8f6f4,
+// .kind::mxf4 or .kind::mxf4nvf4; PTX ISA Tables 43/44), dense or
+// sparse (.sp: mxf8f6f4 2:4 K=64, mxf4/mxf4nvf4 4:8-in-pairs
+// K=128), cta_group::1 or ::2 (sparse ::2 is M=256 only).
+// scale_vec is the number of scale factors consumed per operand row
+// (1, 2 or 4); it does not double when sparse K doubles.  The caller
+// derives it from the instruction qualifiers and this function
+// validates the combination.
 tcgen05_mma_descriptor_t tcgen05_decode_block_scaled_mma_descriptor(
     uint32_t idesc, unsigned cta_group, tcgen05_mma_kind_t kind,
-    uint32_t scale_vec);
+    uint32_t scale_vec, bool sparse = false);
 
 // Element width in bits for an f8f6f4/mxf8f6f4 format field.
 uint32_t tcgen05_narrow_format_bits(uint8_t format);
@@ -176,10 +181,12 @@ uint32_t tcgen05_a_tmem_lane(tcgen05_layout_t layout, uint32_t lane_alignment,
 // Location of one 4-bit sparsity-metadata index: the TMEM cell
 // (relative to the sp-meta address, column already includes the
 // sparsity selector) and the bit offset of the index within that word.
-// chunk is in [0,8): f16 2:4 chunks of 4 K elements, tf32 1:2 chunks
-// of 2 K elements. Derived from the PTX sparsity-metadata layout
-// figures for M=64 and M=128/256 (both kinds share the cell mapping;
-// only the label granularity differs).
+// chunk is in [0,8) for f16/tf32 (2:4 chunks of 4 / 1:2 chunks of 2
+// K elements, column selected by the sparsity selector) and in
+// [0,16) for narrow/block-scaled kinds (16 chunks/row, selector
+// assumed 0; chunks 8-15 use the next TMEM column with the same
+// lane/bit pattern, all metadata columns selected). Derived from
+// the PTX sparsity-metadata layout figures for M=64 and M=128/256.
 struct tcgen05_sparse_meta_cell_t {
   uint32_t lane;
   uint32_t column;
@@ -189,11 +196,12 @@ tcgen05_sparse_meta_cell_t
 tcgen05_sparse_meta_cell(tcgen05_layout_t layout, uint32_t lane_alignment,
                          uint8_t selector, uint32_t m_local, uint32_t chunk);
 
-// Decode one sparsity-metadata index into the K positions of the packed
-// A elements of its chunk. f16 (2:4): writes two positions, returns 2.
-// tf32 (1:2): writes one position, returns 1. Values outside the PTX
-// meaningful set abort (PTX leaves them undefined; the simulator fails
-// closed instead of inventing a mapping).
+// Decode one sparsity-metadata index into the K positions of the
+// packed A elements of its chunk, in packed order.  tf32 (1:2):
+// one position.  f16/f8f6f4/mxf8f6f4/i8 (2:4): two positions.
+// mxf4/mxf4nvf4 (4:8 in 2-element pairs): four positions.  Values
+// outside the PTX meaningful set abort (PTX leaves them undefined;
+// the simulator fails closed instead of inventing a mapping).
 uint32_t tcgen05_sparse_index_positions(tcgen05_mma_kind_t kind, uint32_t index,
                                         uint32_t *positions);
 

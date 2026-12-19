@@ -173,6 +173,39 @@ tcgen05_expand_sparse_a_tf32(const tcgen05_mma_descriptor_t &desc,
   return dense;
 }
 
+std::vector<uint32_t>
+tcgen05_expand_sparse_a_narrow(const tcgen05_mma_descriptor_t &desc,
+                               const std::vector<uint32_t> &packed_a,
+                               const std::vector<uint32_t> &meta_indices) {
+  // Narrow/block-scaled sparse A: 16 metadata chunks per row.
+  // f8f6f4/i8/mxf8f6f4 are 2:4 (chunk width 4, 2 stored); mxf4 and
+  // mxf4nvf4 are 4:8 in 2-element pairs (chunk width 8, 4 stored).
+  assert(desc.sparse);
+  assert(desc.kind == TCGEN05_MMA_KIND_F8F6F4 ||
+         desc.kind == TCGEN05_MMA_KIND_I8 ||
+         desc.kind == TCGEN05_MMA_KIND_MXF8F6F4 ||
+         desc.kind == TCGEN05_MMA_KIND_MXF4 ||
+         desc.kind == TCGEN05_MMA_KIND_MXF4NVF4);
+  assert(packed_a.size() == static_cast<size_t>(desc.m) * (desc.k / 2));
+  assert(meta_indices.size() == static_cast<size_t>(desc.m) * 16);
+  const uint32_t chunk_width = desc.k / 16;
+  const uint32_t stored_per_chunk = chunk_width / 2;
+  std::vector<uint32_t> dense(static_cast<size_t>(desc.m) * desc.k, 0);
+  for (uint32_t row = 0; row < desc.m; ++row) {
+    for (uint32_t chunk = 0; chunk < 16; ++chunk) {
+      uint32_t positions[4];
+      const uint32_t count = tcgen05_sparse_index_positions(
+          desc.kind, meta_indices[row * 16 + chunk], positions);
+      assert(count == stored_per_chunk);
+      for (uint32_t i = 0; i < count; ++i) {
+        dense[row * desc.k + chunk * chunk_width + positions[i]] =
+            packed_a[row * (desc.k / 2) + chunk * stored_per_chunk + i];
+      }
+    }
+  }
+  return dense;
+}
+
 std::vector<uint32_t> tcgen05_mma_f16_compute_words(
     const tcgen05_mma_descriptor_t &desc, const std::vector<uint16_t> &a,
     const std::vector<uint16_t> &b, const std::vector<uint32_t> &input_d,
@@ -339,9 +372,12 @@ std::vector<uint32_t> tcgen05_mma_f8f6f4_compute_words(
   std::vector<uint32_t> output(desc.m * desc.n, 0);
   for (uint32_t row = 0; row < desc.m; ++row) {
     for (uint32_t col = 0; col < desc.n; ++col) {
-      float sum = enable_input_d
-                      ? tcgen05_bits_to_f32(input_d[row * desc.n + col])
-                      : 0.0f;
+      // D may be f16 (d_type 0, low half of the TMEM word) or f32.
+      // scale-input-d is PTX-legal only for kind::f16/tf32, so the
+      // accumulator input is never scaled here.
+      float sum = scaled_input_d(
+          desc, enable_input_d ? input_d[row * desc.n + col] : 0,
+          enable_input_d, 0);
       for (uint32_t k = 0; k < desc.k; ++k) {
         float a_value = tcgen05_narrow_to_f32(
             desc.a_type,
@@ -355,7 +391,7 @@ std::vector<uint32_t> tcgen05_mma_f8f6f4_compute_words(
           b_value = -b_value;
         sum += a_value * b_value;
       }
-      output[row * desc.n + col] = tcgen05_f32_to_bits(sum);
+      output[row * desc.n + col] = pack_output_d(desc, sum);
     }
   }
   return output;
@@ -398,8 +434,9 @@ std::vector<uint32_t> tcgen05_mma_i8_compute_words(
         if (result < INT32_MIN)
           result = INT32_MIN;
       }
+      // Wrap modulo 2^32 (well-defined via the unsigned cast).
       output[row * desc.n + col] =
-          static_cast<uint32_t>(static_cast<int32_t>(result));
+          static_cast<uint32_t>(static_cast<uint64_t>(result));
     }
   }
   return output;

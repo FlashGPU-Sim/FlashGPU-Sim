@@ -38,7 +38,8 @@ TEST(Tcgen05SparseCta2Test, ShapeTable) {
             "");
   EXPECT_EQ(tcgen05_mma_shape_error(TCGEN05_MMA_KIND_F16, 1, false, 128, 16),
             "");
-  EXPECT_NE(tcgen05_mma_shape_error(TCGEN05_MMA_KIND_F16, 1, false, 128, 24),
+  // PTX cta_group::1 N step is 8 at both M=64 and M=128.
+  EXPECT_EQ(tcgen05_mma_shape_error(TCGEN05_MMA_KIND_F16, 1, false, 128, 24),
             "");
   EXPECT_NE(tcgen05_mma_shape_error(TCGEN05_MMA_KIND_F16, 1, false, 256, 32),
             "");
@@ -49,7 +50,10 @@ TEST(Tcgen05SparseCta2Test, ShapeTable) {
             "");
   EXPECT_EQ(tcgen05_mma_shape_error(TCGEN05_MMA_KIND_TF32, 2, true, 128, 256),
             "");
-  EXPECT_NE(tcgen05_mma_shape_error(TCGEN05_MMA_KIND_F16, 2, false, 256, 16),
+  // PTX cta_group::2 N step is 16.
+  EXPECT_EQ(tcgen05_mma_shape_error(TCGEN05_MMA_KIND_F16, 2, false, 256, 16),
+            "");
+  EXPECT_NE(tcgen05_mma_shape_error(TCGEN05_MMA_KIND_F16, 2, false, 256, 24),
             "");
   EXPECT_NE(tcgen05_mma_shape_error(TCGEN05_MMA_KIND_F16, 2, false, 64, 32),
             "");
@@ -86,9 +90,9 @@ TEST(Tcgen05SparseCta2Test, DecodeRejectsIllegal) {
                                              TCGEN05_MMA_KIND_TF32, 1, false),
                "tf32");
   // Illegal cta_group::2 shape (N step).
-  EXPECT_DEATH(tcgen05_decode_mma_descriptor(make_idesc(256, 16),
+  EXPECT_DEATH(tcgen05_decode_mma_descriptor(make_idesc(256, 24),
                                              TCGEN05_MMA_KIND_F16, 2, false),
-               "steps of 32");
+               "steps of 16");
   // Reserved bit.
   EXPECT_DEATH(tcgen05_decode_mma_descriptor(make_idesc(128, 32) | (1u << 23),
                                              TCGEN05_MMA_KIND_F16, 1, false),

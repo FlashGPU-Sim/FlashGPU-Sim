@@ -1808,7 +1808,6 @@ ptx_instruction::ptx_instruction(
       case TCGEN05_SP_OPTION:
       case TCGEN05_WS_OPTION:
       case TCGEN05_ASHIFT_OPTION:
-      case TCGEN05_BLOCK_SCALE_OPTION:
       case TCGEN05_COLLECTOR_OPTION:
       case TCGEN05_LD_RED_OPTION:
       case TCGEN05_WAIT_LD_OPTION:
