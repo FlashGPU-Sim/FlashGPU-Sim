@@ -91,7 +91,9 @@ enum stream_operation_type {
   stream_memcpy_from_symbol,
   stream_kernel_launch,
   stream_event,
-  stream_wait_event
+  stream_wait_event,
+  stream_memset,
+  stream_host_func
 };
 
 class stream_operation {
@@ -148,6 +150,57 @@ class stream_operation {
     m_stream = stream;
     m_done = false;
   }
+  // Memset: m_cnt bytes at m_device_address_dst filled with the repeating
+  // little-endian pattern of m_memset_element_size bytes (1, 2 or 4) taken
+  // from m_memset_value.  A plain cudaMemsetAsync is element_size == 1.
+  stream_operation(size_t device_address_dst, int memset_value,
+                   unsigned memset_element_size, size_t cnt,
+                   struct CUstream_st *stream, bool is_memset_tag)
+      : m_stream(stream),
+        m_done(false),
+        m_type(stream_memset),
+        m_device_address_dst(device_address_dst),
+        m_device_address_src(0),
+        m_host_address_dst(NULL),
+        m_host_address_src(NULL),
+        m_cnt(cnt),
+        m_symbol(NULL),
+        m_offset(0),
+        m_sim_mode(false),
+        m_kernel(NULL),
+        m_event(NULL),
+        m_memset_value(memset_value),
+        m_memset_element_size(memset_element_size ? memset_element_size : 1),
+        m_host_fn(NULL),
+        m_host_user_data(NULL),
+        m_host_is_callback(false) {
+    (void)is_memset_tag;
+  }
+  // Host function / stream callback.  Callbacks receive
+  // (stream, cudaSuccess, user_data); host functions receive (user_data).
+  // The function pointer is stored untyped so this header stays free of
+  // CUDA runtime types; the caller guarantees the signature.
+  stream_operation(void *host_fn, void *user_data, bool is_callback,
+                   struct CUstream_st *stream)
+      : m_stream(stream),
+        m_done(false),
+        m_type(stream_host_func),
+        m_device_address_dst(0),
+        m_device_address_src(0),
+        m_host_address_dst(NULL),
+        m_host_address_src(NULL),
+        m_cnt(0),
+        m_symbol(NULL),
+        m_offset(0),
+        m_sim_mode(false),
+        m_kernel(NULL),
+        m_event(NULL),
+        m_memset_value(0),
+        m_memset_element_size(1),
+        m_host_fn(host_fn),
+        m_host_user_data(user_data),
+        m_host_is_callback(is_callback) {}
+
   stream_operation(const void *host_address_src, size_t device_address_dst,
                    size_t cnt, struct CUstream_st *stream) {
     m_kernel = NULL;
@@ -220,6 +273,11 @@ class stream_operation {
   bool m_sim_mode;
   kernel_info_t *m_kernel;
   struct CUevent_st *m_event;
+  int m_memset_value = 0;
+  unsigned m_memset_element_size = 1;
+  void *m_host_fn = NULL;
+  void *m_host_user_data = NULL;
+  bool m_host_is_callback = false;
 };
 struct CUstream_st {
  public:
