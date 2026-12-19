@@ -218,7 +218,8 @@ private:
   memory_space_impl<8192> local_memory_;
 };
 
-void configure_cta(cta_executor &cta, dim3 cta_id, dim3 block_dim) {
+void configure_cta(cta_executor &cta, dim3 cta_id, dim3 block_dim,
+                   kernel_info_t &launch) {
   const uint64_t threads = uint64_t{block_dim.x} * block_dim.y * block_dim.z;
   for (unsigned warp_id = 0; warp_id < cta.warp_count(); ++warp_id) {
     warp_state &warp = cta.warp(warp_id);
@@ -228,6 +229,14 @@ void configure_cta(cta_executor &cta, dim3 cta_id, dim3 block_dim) {
     context.cta_id_y = cta_id.y;
     context.cta_id_z = cta_id.z;
     context.cga_cta_id = 0;
+    context.cluster_launch_control =
+        [&launch](bool /*broadcast*/, std::array<uint32_t, 3> &first_ctaid) {
+          dim3 first;
+          if (!launch.try_cancel_next_cluster(&first))
+            return false;
+          first_ctaid = {first.x, first.y, first.z};
+          return true;
+        };
     context.local_memory_base = 0;
     context.local_memory_thread_stride = runtime_detail::kLocalThreadStride;
     for (unsigned lane = 0; lane < kWarpLanes; ++lane) {
@@ -678,7 +687,7 @@ execute_runtime_functional_grid(kernel_info_t &launch,
         launch, global_memory, image->arch, image->parameter_base,
         image->parameter_size, image->constant_banks);
     cta_executor cta(sass_frontend, kernel_name, warp_count, &memory);
-    configure_cta(cta, cta_id, launch.get_cta_dim());
+    configure_cta(cta, cta_id, launch.get_cta_dim(), launch);
 
     step_result result;
     do {

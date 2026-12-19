@@ -659,3 +659,23 @@ The tensor-core path closes these exact nvdisasm forms: `LDC`, `LDCU`, `S2R`,
 forms fail closed. With the same nonuniform, exactly representable FP16 inputs,
 the physical RTX 5090 and SASS frontend agree with the CPU GEMM on all 128
 outputs.
+
+## Cluster Launch Control
+
+`UGETNEXTWORKID.SELFCAST` and `UGETNEXTWORKID.BROADCAST` (the SASS forms
+of PTX `clusterlaunchcontrol.try_cancel` and its
+`.multicast::cluster::all` variant) execute in the SM120 functional
+semantics set; SM90 fails closed, matching ptxas rejecting CLC below
+sm_100. The handler claims the next not-yet-issued CTA cluster through
+the launch cursor installed by the runtime/timing adapter, writes the
+16-byte response in the layout the ptxas `query_cancel` lowering reads
+(`x`, `(z<<16)|(y&0xffff)`, canceled bit, zero), and completes 16
+mbarrier transaction bytes. Timing projection is an mbarrier
+complete-tx of 16 bytes with both address operands as sources.
+
+Explicit gap: `.BROADCAST` peer replication. Hardware delivers the
+response and completion to every CTA in the cluster; the functional
+frontend owns only the issuing CTA's memory and mbarrier state, so the
+claim, local response, and local completion are exact while peer
+delivery is not performed. The recorded CLC effect carries the
+broadcast flag for a future cluster-aware adapter.
