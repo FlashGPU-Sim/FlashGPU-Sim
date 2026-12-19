@@ -5436,6 +5436,13 @@ void prefetch_impl(const ptx_instruction *pI, ptx_thread_info *thread) {
 void prefetchu_impl(const ptx_instruction *pI, ptx_thread_info *thread) {
   // Functional no-op. See prefetch_impl.
 }
+void discard_impl(const ptx_instruction *pI, ptx_thread_info *thread) {
+  // discard.global.L2 [addr], size; is a cache hint: the addressed lines
+  // may be dropped from L2 without writeback of clean data. It has no
+  // functional effect on memory contents.
+  (void)pI;
+  (void)thread;
+}
 
 int prmt_mode_present(int mode) {
   int returnval = 0;
