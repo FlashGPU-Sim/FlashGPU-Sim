@@ -26,6 +26,21 @@ swizzles, tensor-map updates and bulk-group synchronization. Support for a
 particular descriptor or instruction variant is bounded by the implemented
 validation and the tested cases.
 
+Swizzle modes cover none, 32/64/96/128-byte, and the 128-byte atomicity
+sub-modes (32-byte, 32-byte with 8-byte flip on stores, 64-byte), including
+the destination base phase for tiles not placed on a pattern boundary.
+The 96-byte mode has no CUDA driver enumerator and is selected through
+`tensormap.replace.tile.swizzle_mode` value 4; driver values 4-6 are the
+128-byte atomicity sub-modes and are mapped to distinct internal encodings.
+Interleaved layouts (16/32-byte) and traversal strides are honored in both
+the functional transfer and the timing address generator: a dimension
+transfers `ceil(boxDim / elementStride)` elements, dimension 0 may be
+strided only with an interleaved layout, and out-of-bounds loaded elements
+keep the descriptor fill pattern. Descriptor legality (rank, alignment,
+box/global dimensions, strides, interleave/swizzle combinations) is
+validated at `cuTensorMapEncodeTiled`, at `tensormap.replace`, and again
+at transfer time, with explicit errors instead of silent misinterpretation.
+
 ## Tensor Reduction Stores
 
 The functional `.tile` path reduces each shared-memory element into its
@@ -48,11 +63,16 @@ uncalibrated.
 
 ## Model Limits and Controls
 
-- Some tensor-map manipulation options are not fully validated.
 - Non-cacheline-aligned bulk-copy sizes have limited corner-case coverage.
 - The implemented descriptor copy does not establish a complete proxy-memory
   ordering model.
 - Tensor reduction stores currently support `.tile` addressing only.
+- A global dimension of exactly 2^32 is rejected at encode time because the
+  internal descriptor stores dimensions in 32 bits.
+- The SASS frontend still decodes only none/32/64/128-byte swizzle; 96-byte
+  and atomicity sub-mode descriptors are PTX-path only.
+- Sub-byte packed element types (`.b4x16`, `.b6x16_p32`, `.b6p2x16`) are
+  rejected explicitly.
 
 See [data movement and synchronization controls](../../../configs/README.md#data-movement-and-synchronization)
 for TMA latency, request granularity/width, inflight limits and response width.
