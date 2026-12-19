@@ -274,7 +274,8 @@ std::vector<uint32_t> tcgen05_mma_block_scaled_compute_words(
   assert(desc.kind == TCGEN05_MMA_KIND_MXF8F6F4 ||
          desc.kind == TCGEN05_MMA_KIND_MXF4 ||
          desc.kind == TCGEN05_MMA_KIND_MXF4NVF4);
-  assert(scale_vec == 1 || scale_vec == 2 || scale_vec == 4);
+  assert(scale_vec == 1 || scale_vec == 2 || scale_vec == 3 ||
+         scale_vec == 4 || scale_vec == 6);
   assert(desc.k % scale_vec == 0);
   assert(a.size() == desc.m * desc.k);
   assert(b.size() == desc.k * desc.n);
@@ -311,6 +312,38 @@ std::vector<uint32_t> tcgen05_mma_block_scaled_compute_words(
     }
   }
   return output;
+}
+
+std::vector<uint32_t> tcgen05_unpack_tmem_narrow_words(
+    const tcgen05_mma_descriptor_t &desc,
+    const std::vector<uint32_t> &words, uint32_t word_columns) {
+  assert(desc.kind != TCGEN05_MMA_KIND_F16);
+  assert(!desc.transpose_a &&
+         "TCGen05 A operand in TMEM is K-major only");
+  const bool mxf4 = desc.kind == TCGEN05_MMA_KIND_MXF4 ||
+                    desc.kind == TCGEN05_MMA_KIND_MXF4NVF4;
+  const uint32_t bits =
+      mxf4 ? 4
+           : (desc.kind == TCGEN05_MMA_KIND_I8
+                  ? 8
+                  : tcgen05_narrow_format_bits(desc.a_type));
+  const uint32_t row_bytes = mxf4 ? desc.k / 2 : desc.k;
+  assert(word_columns * 4 >= row_bytes);
+  assert(words.size() == desc.m * word_columns);
+
+  std::vector<uint32_t> values(desc.m * desc.k, 0);
+  for (uint32_t row = 0; row < desc.m; ++row) {
+    for (uint32_t kk = 0; kk < desc.k; ++kk) {
+      const uint32_t byte_offset = mxf4 ? kk / 2 : kk;
+      const uint32_t word =
+          words[row * word_columns + byte_offset / 4];
+      const uint32_t byte = (word >> (8 * (byte_offset % 4))) & 0xff;
+      const uint32_t element =
+          mxf4 ? (byte >> ((kk % 2) * 4)) : byte;
+      values[row * desc.k + kk] = element & ((1u << bits) - 1);
+    }
+  }
+  return values;
 }
 
 } // namespace flash_gpgpu_sim

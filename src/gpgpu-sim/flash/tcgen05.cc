@@ -353,25 +353,60 @@ static bool tcgen05_is_block_scaled(flash_gpgpu_sim::tcgen05_mma_kind_t kind) {
          kind == flash_gpgpu_sim::TCGEN05_MMA_KIND_MXF4NVF4;
 }
 
-// Number of scale factors per operand row from the qualifiers.
-// .block16 is the .scale_vec::4X form at K=64 and .block32 is
-// .scale_vec::1X at K=32 / .scale_vec::2X at K=64; the descriptor
-// decode validates the combination against kind and scale type.
-static uint32_t tcgen05_scale_vec(const ptx_instruction *pI,
-                                  flash_gpgpu_sim::tcgen05_mma_kind_t kind) {
+// The .scale_vectorsize qualifier as written.  When it is omitted
+// the PTX default is .block32 (the only form common to every mx
+// kind), so an omitted qualifier is legal, not an error.  The
+// descriptor decoder resolves the qualifier against kind and K
+// into the effective scale-factor count.
+static flash_gpgpu_sim::tcgen05_scale_qualifier_t
+tcgen05_scale_qualifier(const ptx_instruction *pI) {
   if (tcgen05_has_option(pI, TCGEN05_SCALE_VEC_1X_OPTION))
-    return 1;
+    return flash_gpgpu_sim::TCGEN05_SCALE_QUALIFIER_VEC_1X;
   if (tcgen05_has_option(pI, TCGEN05_SCALE_VEC_2X_OPTION))
-    return 2;
+    return flash_gpgpu_sim::TCGEN05_SCALE_QUALIFIER_VEC_2X;
   if (tcgen05_has_option(pI, TCGEN05_SCALE_VEC_4X_OPTION))
-    return 4;
+    return flash_gpgpu_sim::TCGEN05_SCALE_QUALIFIER_VEC_4X;
   if (tcgen05_has_option(pI, TCGEN05_BLOCK16_OPTION))
-    return 4;
-  if (tcgen05_has_option(pI, TCGEN05_BLOCK32_OPTION))
-    return kind == flash_gpgpu_sim::TCGEN05_MMA_KIND_MXF8F6F4 ? 1 : 2;
-  assert(false && "TCGen05 block-scaled MMA requires .scale_vec/.block16/"
-                  ".block32 qualifier");
-  return 0;
+    return flash_gpgpu_sim::TCGEN05_SCALE_QUALIFIER_BLOCK16;
+  return flash_gpgpu_sim::TCGEN05_SCALE_QUALIFIER_BLOCK32;
+}
+
+// Gather one MN-major (transposed) narrow operand from shared
+// memory into logical row-major element order (rows x k, row = M/N
+// index).  Only 8-bit formats may be MN-major (descriptor decode
+// rejects sub-byte transpose and mxf4 transpose), so each element
+// is the byte at its M/N position within the K line's 16B chunk.
+static std::vector<uint32_t> tcgen05_read_shared_narrow_mn_major(
+    const flash_gpgpu_sim::tcgen05_shared_descriptor_t &desc,
+    flash_gpgpu_sim::tcgen05_mma_kind_t kind, uint8_t format, uint32_t rows,
+    uint32_t k, ptx_thread_info *thread) {
+  assert(kind != flash_gpgpu_sim::TCGEN05_MMA_KIND_MXF4 &&
+         kind != flash_gpgpu_sim::TCGEN05_MMA_KIND_MXF4NVF4 &&
+         "TCGen05 mxf4 operands are K-major only");
+  assert((kind == flash_gpgpu_sim::TCGEN05_MMA_KIND_I8 ||
+          flash_gpgpu_sim::tcgen05_narrow_format_bits(format) == 8) &&
+         "TCGen05 MN-major narrow operands require an 8-bit format");
+  std::vector<uint32_t> values(rows * k, 0);
+  for (uint32_t row = 0; row < rows; ++row) {
+    for (uint32_t kk = 0; kk < k; ++kk) {
+      const uint32_t chunk_addr =
+          flash_gpgpu_sim::tcgen05_shared_mn_major_chunk_address(
+              desc, kk, (row / 16) * 16, rows);
+      uint8_t byte = 0;
+      thread->m_shared_mem->read(chunk_addr + (row % 16), 1, &byte);
+      values[row * k + kk] = byte;
+    }
+  }
+  return values;
+}
+
+static std::vector<uint32_t> tcgen05_transpose_matrix(
+    const std::vector<uint32_t> &values, uint32_t rows, uint32_t cols) {
+  std::vector<uint32_t> transposed(rows * cols, 0);
+  for (uint32_t row = 0; row < rows; ++row)
+    for (uint32_t col = 0; col < cols; ++col)
+      transposed[col * rows + row] = values[row * cols + col];
+  return transposed;
 }
 
 // Gather one K-major narrow operand from shared memory into logical
@@ -558,15 +593,18 @@ void handle_tcgen05_mma_inst(const ptx_instruction *pI,
     mma_desc = flash_gpgpu_sim::tcgen05_decode_f16_mma_descriptor(
         idesc, tcgen05_cta_group(pI));
   } else if (block_scaled) {
-    scale_vec = tcgen05_scale_vec(pI, kind);
+    const unsigned compute_capability =
+        static_cast<unsigned>(thread->get_gpu()->compute_capability_major()) *
+            10 +
+        static_cast<unsigned>(thread->get_gpu()->compute_capability_minor());
     mma_desc = flash_gpgpu_sim::tcgen05_decode_block_scaled_mma_descriptor(
-        idesc, tcgen05_cta_group(pI), kind, scale_vec);
+        idesc, tcgen05_cta_group(pI), kind, tcgen05_scale_qualifier(pI),
+        compute_capability);
+    scale_vec = mma_desc.scale_vec;
   } else {
     mma_desc = flash_gpgpu_sim::tcgen05_decode_narrow_mma_descriptor(
         idesc, tcgen05_cta_group(pI), kind);
   }
-  assert((!mma_desc.transpose_a && !mma_desc.transpose_b) ||
-         kind == flash_gpgpu_sim::TCGEN05_MMA_KIND_F16);
   inst_t::tcgen05_dyn_info_t perf_info;
   perf_info.mma_work = 2ULL * mma_desc.m * mma_desc.n * mma_desc.k;
   const_cast<ptx_instruction *>(pI)->set_tcgen05_dyn_info(thread->get_laneid(),
@@ -611,22 +649,51 @@ void handle_tcgen05_mma_inst(const ptx_instruction *pI,
     output = flash_gpgpu_sim::tcgen05_mma_f16_compute_words(
         mma_desc, a_values, b_values, input_d, enable_input_d);
   } else {
-    assert(!a_desc_op.is_memory_operand() &&
-           "TCGen05 narrow MMA with A in TMEM is not implemented");
-    assert(!mma_desc.transpose_a && !mma_desc.transpose_b &&
-           "TCGen05 narrow MMA transpose (MN-major) is not implemented; "
-           "operands must be K-major");
-    flash_gpgpu_sim::tcgen05_shared_descriptor_t a_desc =
-        flash_gpgpu_sim::tcgen05_decode_shared_descriptor(a_desc_value);
-    std::vector<uint32_t> a_values = tcgen05_read_shared_narrow_k_major(
-        a_desc, kind, mma_desc.a_type, mma_desc.m, mma_desc.k, thread);
-    std::vector<uint32_t> b_values = tcgen05_read_shared_narrow_k_major(
-        b_desc, kind, mma_desc.b_type, mma_desc.n, mma_desc.k, thread);
-    // B was gathered as n rows of k; compute expects k x n logical.
-    std::vector<uint32_t> b_logical(mma_desc.k * mma_desc.n, 0);
-    for (uint32_t col = 0; col < mma_desc.n; ++col)
-      for (uint32_t kk = 0; kk < mma_desc.k; ++kk)
-        b_logical[kk * mma_desc.n + col] = b_values[col * mma_desc.k + kk];
+    // Gather A as m x k and B as n x k logical rows, whichever
+    // majorness each descriptor declares, then hand compute the
+    // orientation its transpose indexing expects (A: k x m when
+    // transpose_a; B: n x k when transpose_b, else k x n).
+    std::vector<uint32_t> a_values;
+    if (a_desc_op.is_memory_operand()) {
+      assert(!mma_desc.transpose_a &&
+             "TCGen05 A operand in TMEM is K-major only");
+      const bool mxf4 = kind == flash_gpgpu_sim::TCGEN05_MMA_KIND_MXF4 ||
+                        kind == flash_gpgpu_sim::TCGEN05_MMA_KIND_MXF4NVF4;
+      const uint32_t word_columns = mxf4 ? mma_desc.k / 8 : mma_desc.k / 4;
+      std::vector<uint32_t> a_words = manager.read_matrix_words(
+          scope, a_tmem_address, mma_desc.m, word_columns);
+      a_values = flash_gpgpu_sim::tcgen05_unpack_tmem_narrow_words(
+          mma_desc, a_words, word_columns);
+    } else {
+      flash_gpgpu_sim::tcgen05_shared_descriptor_t a_desc =
+          flash_gpgpu_sim::tcgen05_decode_shared_descriptor(a_desc_value);
+      a_values =
+          mma_desc.transpose_a
+              ? tcgen05_read_shared_narrow_mn_major(a_desc, kind,
+                                                    mma_desc.a_type,
+                                                    mma_desc.m, mma_desc.k,
+                                                    thread)
+              : tcgen05_read_shared_narrow_k_major(a_desc, kind,
+                                                   mma_desc.a_type,
+                                                   mma_desc.m, mma_desc.k,
+                                                   thread);
+    }
+    if (mma_desc.transpose_a)
+      a_values =
+          tcgen05_transpose_matrix(a_values, mma_desc.m, mma_desc.k);
+    std::vector<uint32_t> b_values =
+        mma_desc.transpose_b
+            ? tcgen05_read_shared_narrow_mn_major(b_desc, kind,
+                                                  mma_desc.b_type,
+                                                  mma_desc.n, mma_desc.k,
+                                                  thread)
+            : tcgen05_read_shared_narrow_k_major(b_desc, kind,
+                                                 mma_desc.b_type, mma_desc.n,
+                                                 mma_desc.k, thread);
+    std::vector<uint32_t> b_logical =
+        mma_desc.transpose_b
+            ? b_values
+            : tcgen05_transpose_matrix(b_values, mma_desc.n, mma_desc.k);
 
     if (kind == flash_gpgpu_sim::TCGEN05_MMA_KIND_F8F6F4) {
       output = flash_gpgpu_sim::tcgen05_mma_f8f6f4_compute_words(

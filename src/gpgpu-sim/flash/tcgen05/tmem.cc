@@ -247,11 +247,23 @@ std::vector<uint8_t> tcgen05_tmem_manager_t::read_scale_matrix(
     uint32_t scale_vec, uint32_t scale_factor_id) const {
   std::lock_guard<tcgen05_tmem_spinlock_t> lock(m_mutex);
   assert(rows > 0 && "TCGen05 TMEM scale read must be non-empty");
-  assert(scale_vec == 1 || scale_vec == 2 || scale_vec == 4);
-  assert(scale_factor_id + scale_vec <= 4 &&
-         "TCGen05 scale-factor ID is out of range for scale_vec");
+  assert(scale_vec == 1 || scale_vec == 2 || scale_vec == 3 ||
+         scale_vec == 4 || scale_vec == 6);
+  assert(scale_factor_id < 4 &&
+         "TCGen05 scale-factor ID must be in 0..3");
+  if (scale_vec == 2 || scale_vec == 6)
+    assert(scale_factor_id % 2 == 0 &&
+           "TCGen05 scale-factor ID must be 0 or 2 for this scale_vec");
+  if (scale_vec == 4)
+    assert(scale_factor_id == 0 &&
+           "TCGen05 .scale_vec::4X scale-factor ID must be zero");
 
-  const uint32_t columns = (rows + 31) / 32;
+  const uint32_t groups = (rows + 31) / 32;
+  const uint32_t group_stride = rows > 128 ? 8 : 4;
+  // Widest column touched: last group, last spilled byte position.
+  const uint32_t last_p = scale_factor_id + scale_vec - 1;
+  const uint32_t columns =
+      (groups - 1) + group_stride * (last_p / 4) + 1;
   const scope_state_t *state = find_scope(scope);
   assert(state && "TCGen05 TMEM scale read from unknown scope");
   const uint32_t base_address = address & 0x00ffffffu;
@@ -263,14 +275,17 @@ std::vector<uint8_t> tcgen05_tmem_manager_t::read_scale_matrix(
   std::vector<uint8_t> result(rows * scale_vec, 0);
   for (uint32_t row = 0; row < rows; ++row) {
     const uint32_t lane = decoded.lane + (row % 32);
-    const uint32_t column = decoded.column + (row / 32);
-    uint32_t word = 0;
-    auto it = state->words.find(tcgen05_encode_tmem_address(lane, column));
-    if (it != state->words.end())
-      word = it->second;
+    const uint32_t group = row / 32;
     for (uint32_t i = 0; i < scale_vec; ++i) {
-      result[row * scale_vec + i] = static_cast<uint8_t>(
-          (word >> (8 * (scale_factor_id + i))) & 0xff);
+      const uint32_t p = scale_factor_id + i;
+      const uint32_t column =
+          decoded.column + group + group_stride * (p / 4);
+      uint32_t word = 0;
+      auto it = state->words.find(tcgen05_encode_tmem_address(lane, column));
+      if (it != state->words.end())
+        word = it->second;
+      result[row * scale_vec + i] =
+          static_cast<uint8_t>((word >> (8 * (p % 4))) & 0xff);
     }
   }
   return result;
