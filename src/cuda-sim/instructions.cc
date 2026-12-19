@@ -4057,6 +4057,247 @@ void ldu_impl(const ptx_instruction *pI, ptx_thread_info *thread) {
   ld_exec(pI, thread);
 }
 
+
+// multimem.ld_reduce / multimem.st / multimem.red (NVLink SHARP).
+// The address must be a multicast VA (cuMemMap of a multicast handle);
+// the reduction runs over every allocation bound at that offset, a store
+// broadcasts to all of them, and red applies the operation in each.
+// A non-multicast address degenerates to a single-location operation.
+#include "vm_memory.h"
+namespace {
+float multimem_half_to_float(uint16_t h) {
+  uint32_t sign = (uint32_t)(h & 0x8000) << 16;
+  uint32_t exp = (h >> 10) & 0x1f;
+  uint32_t frac = h & 0x3ff;
+  uint32_t bits;
+  if (exp == 0) {
+    if (frac == 0) {
+      bits = sign;
+    } else {
+      exp = 1;
+      while (!(frac & 0x400)) { frac <<= 1; exp--; }
+      frac &= 0x3ff;
+      bits = sign | ((exp + 112) << 23) | (frac << 13);
+    }
+  } else if (exp == 31) {
+    bits = sign | 0x7f800000 | (frac << 13);
+  } else {
+    bits = sign | ((exp + 112) << 23) | (frac << 13);
+  }
+  float f;
+  std::memcpy(&f, &bits, 4);
+  return f;
+}
+uint16_t multimem_float_to_half(float f) {
+  uint32_t bits;
+  std::memcpy(&bits, &f, 4);
+  uint32_t sign = (bits >> 16) & 0x8000;
+  int exp = (int)((bits >> 23) & 0xff) - 112;
+  uint32_t frac = bits & 0x7fffff;
+  if (exp >= 31) return (uint16_t)(sign | 0x7c00 | (frac ? 0x200 : 0));
+  if (exp <= 0) {
+    if (exp < -10) return (uint16_t)sign;
+    frac |= 0x800000;
+    uint32_t m = frac >> (14 - exp);
+    if ((frac >> (13 - exp)) & 1) m++;
+    return (uint16_t)(sign | m);
+  }
+  uint32_t h = sign | (exp << 10) | (frac >> 13);
+  if (frac & 0x1000) h++;
+  return (uint16_t)h;
+}
+float multimem_bf16_to_float(uint16_t b) {
+  uint32_t bits = (uint32_t)b << 16;
+  float f;
+  std::memcpy(&f, &bits, 4);
+  return f;
+}
+uint16_t multimem_float_to_bf16(float f) {
+  uint32_t bits;
+  std::memcpy(&bits, &f, 4);
+  if ((bits & 0x7fffffff) > 0x7f800000) return 0x7fc0;
+  uint32_t lsb = (bits >> 16) & 1;
+  bits += 0x7fff + lsb;
+  return (uint16_t)(bits >> 16);
+}
+uint64_t multimem_reduce_elem(unsigned op, unsigned type, uint64_t a,
+                              uint64_t b) {
+  switch (type) {
+    case F16X2_TYPE:
+    case BF16X2_TYPE: {
+      uint64_t out = 0;
+      for (int lane = 0; lane < 2; lane++) {
+        uint16_t ha = (uint16_t)(a >> (16 * lane));
+        uint16_t hb = (uint16_t)(b >> (16 * lane));
+        float fa = type == F16X2_TYPE ? multimem_half_to_float(ha)
+                                      : multimem_bf16_to_float(ha);
+        float fb = type == F16X2_TYPE ? multimem_half_to_float(hb)
+                                      : multimem_bf16_to_float(hb);
+        float r = op == ATOMIC_ADD ? fa + fb
+                  : op == ATOMIC_MIN ? std::fmin(fa, fb)
+                                     : std::fmax(fa, fb);
+        uint16_t hr = type == F16X2_TYPE ? multimem_float_to_half(r)
+                                         : multimem_float_to_bf16(r);
+        out |= (uint64_t)hr << (16 * lane);
+      }
+      return out;
+    }
+    case F32_TYPE: {
+      float fa, fb;
+      uint32_t ua = (uint32_t)a, ub = (uint32_t)b;
+      std::memcpy(&fa, &ua, 4);
+      std::memcpy(&fb, &ub, 4);
+      float r = op == ATOMIC_ADD ? fa + fb
+                : op == ATOMIC_MIN ? std::fmin(fa, fb)
+                                   : std::fmax(fa, fb);
+      uint32_t ur;
+      std::memcpy(&ur, &r, 4);
+      return ur;
+    }
+    case S32_TYPE: {
+      int32_t ia = (int32_t)a, ib = (int32_t)b;
+      int32_t r = op == ATOMIC_ADD ? ia + ib
+                  : op == ATOMIC_MIN ? std::min(ia, ib)
+                  : op == ATOMIC_MAX ? std::max(ia, ib)
+                  : op == ATOMIC_AND ? ia & ib
+                  : op == ATOMIC_OR  ? ia | ib
+                                     : ia ^ ib;
+      return (uint32_t)r;
+    }
+    case S64_TYPE: {
+      int64_t ia = (int64_t)a, ib = (int64_t)b;
+      int64_t r = op == ATOMIC_ADD ? ia + ib
+                  : op == ATOMIC_MIN ? std::min(ia, ib)
+                  : op == ATOMIC_MAX ? std::max(ia, ib)
+                  : op == ATOMIC_AND ? ia & ib
+                  : op == ATOMIC_OR  ? ia | ib
+                                     : ia ^ ib;
+      return (uint64_t)r;
+    }
+    default: {  // U32/U64/B32/B64
+      uint64_t r = op == ATOMIC_ADD ? a + b
+                   : op == ATOMIC_MIN ? std::min(a, b)
+                   : op == ATOMIC_MAX ? std::max(a, b)
+                   : op == ATOMIC_AND ? a & b
+                   : op == ATOMIC_OR  ? a | b
+                                      : a ^ b;
+      return type == U32_TYPE || type == B32_TYPE ? (uint32_t)r : r;
+    }
+  }
+}
+size_t multimem_elem_bytes(unsigned type) {
+  switch (type) {
+    case U64_TYPE: case S64_TYPE: case B64_TYPE: case F64_TYPE: return 8;
+    case F16_TYPE: case BF16_TYPE: case U16_TYPE: case S16_TYPE:
+    case B16_TYPE: return 2;
+    default: return 4;  // f16x2/bf16x2/f32/u32/s32/b32
+  }
+}
+}  // namespace
+
+static void multimem_exec(const ptx_instruction *pI, ptx_thread_info *thread,
+                          int mode) {  // 0 ld_reduce, 1 st, 2 red
+  unsigned type = pI->get_type();
+  unsigned op = pI->get_atomic();
+  unsigned vector_spec = pI->get_vector();
+  unsigned width = vector_spec == V2_TYPE ? 2 : vector_spec == V4_TYPE ? 4 : 1;
+  size_t elem = multimem_elem_bytes(type);
+  size_t total = elem * width;
+
+  const operand_info &addr_op = mode == 0 ? pI->src1() : pI->dst();
+  ptx_reg_t addr_data =
+      thread->get_operand_value(addr_op, addr_op, U64_TYPE, thread, 1);
+  addr_t addr = addr_data.u64;
+
+  if (flash_vm::check_access(addr, total, mode != 0) != 0) {
+    fprintf(stderr,
+            "FlashGPU-Sim: multimem fault addr=0x%llx (unmapped or access "
+            "denied)\n",
+            (unsigned long long)addr);
+    abort();
+  }
+  auto targets = flash_vm::multicast_targets(addr, total);
+
+  uint64_t src_vals[4] = {0, 0, 0, 0};
+  if (mode != 0) {
+    const operand_info &src = pI->src1();
+    if (width == 1) {
+      src_vals[0] = thread->get_operand_value(src, src, type, thread, 1).u64;
+    } else {
+      ptx_reg_t v[8] = {};
+      thread->get_vector_operand_values(src, v, width);
+      for (unsigned i = 0; i < width; i++) src_vals[i] = v[i].u64;
+    }
+  }
+
+  // Gather per-target element values (single global location if the
+  // address is not a multicast mapping).
+  std::vector<std::vector<uint64_t>> per_target;
+  if (!targets.empty()) {
+    for (auto &t : targets) {
+      std::vector<uint64_t> vals(width, 0);
+      std::lock_guard<std::mutex> lock(t.backing->mutex);
+      for (unsigned i = 0; i < width; i++)
+        std::memcpy(&vals[i], t.backing->data + t.offset + i * elem, elem);
+      per_target.push_back(vals);
+    }
+  } else {
+    memory_space_t space = global_space;
+    memory_space *mem = NULL;
+    decode_space(space, thread, addr_op, mem, addr);
+    std::vector<uint64_t> vals(width, 0);
+    for (unsigned i = 0; i < width; i++)
+      mem->read(addr + i * elem, elem, &vals[i]);
+    per_target.push_back(vals);
+    if (mode != 0) {
+      uint64_t out[4];
+      for (unsigned i = 0; i < width; i++)
+        out[i] = mode == 1 ? src_vals[i]
+                           : multimem_reduce_elem(op, type, vals[i],
+                                                  src_vals[i]);
+      for (unsigned i = 0; i < width; i++)
+        mem->write(addr + i * elem, elem, &out[i], thread, pI);
+    }
+  }
+
+  if (mode == 0) {
+    ptx_reg_t values[8] = {};
+    for (unsigned i = 0; i < width; i++) {
+      uint64_t r = per_target[0][i];
+      for (size_t t = 1; t < per_target.size(); t++)
+        r = multimem_reduce_elem(op, type, r, per_target[t][i]);
+      values[i].u64 = r;
+    }
+    if (width == 1)
+      thread->set_operand_value(pI->dst(), values[0], type, thread, pI);
+    else
+      thread->set_vector_operand_values(pI->dst(), values, width);
+  } else if (!targets.empty()) {
+    for (size_t t = 0; t < targets.size(); t++) {
+      std::lock_guard<std::mutex> lock(targets[t].backing->mutex);
+      for (unsigned i = 0; i < width; i++) {
+        uint64_t out = mode == 1 ? src_vals[i]
+                                 : multimem_reduce_elem(
+                                       op, type, per_target[t][i], src_vals[i]);
+        std::memcpy(targets[t].backing->data + targets[t].offset + i * elem,
+                    &out, elem);
+      }
+    }
+  }
+  thread->m_last_effective_address = addr;
+  thread->m_last_memory_space = global_space;
+}
+void multimem_ld_reduce_impl(const ptx_instruction *pI, ptx_thread_info *thread) {
+  multimem_exec(pI, thread, 0);
+}
+void multimem_st_impl(const ptx_instruction *pI, ptx_thread_info *thread) {
+  multimem_exec(pI, thread, 1);
+}
+void multimem_red_impl(const ptx_instruction *pI, ptx_thread_info *thread) {
+  multimem_exec(pI, thread, 2);
+}
+
+
 void mma_st_impl(const ptx_instruction *pI, core_t *core, warp_inst_t &inst) {
   size_t size;
   unsigned smid;
