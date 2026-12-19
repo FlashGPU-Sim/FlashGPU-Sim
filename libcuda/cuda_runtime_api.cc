@@ -1661,19 +1661,21 @@ __host__ cudaError_t CUDARTAPI cudaMemcpy2DInternal(
   }
   CUctx_st *context = GPGPUSim_Context(ctx);
   gpgpu_t *gpu = context->get_device()->get_gpgpu();
-  size_t size = spitch * height;
-  gpgpusim_ptx_assert((dpitch == spitch),
-                      "different src and dst pitch not supported yet");
-  if (kind == cudaMemcpyHostToDevice)
-    gpu->memcpy_to_gpu((size_t)dst, src, size);
-  else if (kind == cudaMemcpyDeviceToHost)
-    gpu->memcpy_from_gpu(dst, (size_t)src, size);
-  else if (kind == cudaMemcpyDeviceToDevice)
-    gpu->memcpy_gpu_to_gpu((size_t)dst, (size_t)src, size);
-  else {
-    printf(
-        "GPGPU-Sim PTX: cudaMemcpy2D - ERROR : unsupported cudaMemcpyKind\n");
-    abort();
+  if (width > dpitch || width > spitch)
+    return g_last_cudaError = cudaErrorInvalidValue;
+  for (size_t row = 0; row < height; row++) {
+    char *d = (char *)dst + row * dpitch;
+    const char *src_row = (const char *)src + row * spitch;
+    if (kind == cudaMemcpyHostToDevice)
+      gpu->memcpy_to_gpu((size_t)d, src_row, width);
+    else if (kind == cudaMemcpyDeviceToHost)
+      gpu->memcpy_from_gpu(d, (size_t)src_row, width);
+    else if (kind == cudaMemcpyDeviceToDevice)
+      gpu->memcpy_gpu_to_gpu((size_t)d, (size_t)src_row, width);
+    else if (kind == cudaMemcpyHostToHost)
+      memcpy(d, src_row, width);
+    else
+      return g_last_cudaError = cudaErrorInvalidValue;
   }
   return g_last_cudaError = cudaSuccess;
 }
@@ -6319,28 +6321,136 @@ CUresult CUDAAPI cuMemcpyAtoA(CUarray dstArray, size_t dstOffset,
   return CUDA_SUCCESS;
 }
 
+
+namespace {
+// Resolve one side of a driver 2D/3D copy to a linear base + pitch.
+// Array sides use the array backing allocation; pitch is the array row
+// pitch when recorded, else width*element size.
+bool driver_copy_side(CUmemorytype type, const void *host, CUdeviceptr device,
+                      CUarray array, size_t pitch, size_t *base,
+                      size_t *pitch_out, bool *is_device) {
+  switch ((int)type) {
+    case CU_MEMORYTYPE_HOST:
+      if (!host) return false;
+      *base = (size_t)host;
+      *pitch_out = pitch;
+      *is_device = false;
+      return true;
+    case CU_MEMORYTYPE_DEVICE:
+    case CU_MEMORYTYPE_UNIFIED:
+      if (!device) return false;
+      *base = (size_t)device;
+      *pitch_out = pitch;
+      *is_device = true;
+      return true;
+    case CU_MEMORYTYPE_ARRAY: {
+      if (!array) return false;
+      const struct cudaArray *a = (const struct cudaArray *)array;
+      if (!a->devPtr) return false;
+      *base = (size_t)a->devPtr;
+      size_t elem = (a->desc.w + a->desc.x + a->desc.y + a->desc.z) / 8;
+      *pitch_out = pitch ? pitch : (size_t)a->width * elem;
+      *is_device = true;
+      return true;
+    }
+    default:
+      return false;
+  }
+}
+
+CUresult driver_memcpy_2d(size_t dst_base, size_t dst_pitch, bool dst_dev,
+                          size_t src_base, size_t src_pitch, bool src_dev,
+                          size_t width, size_t height) {
+  if (width == 0 || height == 0) return CUDA_SUCCESS;
+  if (dst_pitch < width || src_pitch < width)
+    return CUDA_ERROR_INVALID_VALUE;
+  gpgpu_context *ctx = GPGPU_Context();
+  CUctx_st *context = GPGPUSim_Context(ctx);
+  gpgpu_t *gpu = context->get_device()->get_gpgpu();
+  for (size_t row = 0; row < height; row++) {
+    size_t d = dst_base + row * dst_pitch;
+    size_t src = src_base + row * src_pitch;
+    if (dst_dev && !src_dev)
+      gpu->memcpy_to_gpu(d, (const void *)src, width);
+    else if (!dst_dev && src_dev)
+      gpu->memcpy_from_gpu((void *)d, src, width);
+    else if (dst_dev && src_dev)
+      gpu->memcpy_gpu_to_gpu(d, src, width);
+    else
+      memcpy((void *)d, (const void *)src, width);
+  }
+  return CUDA_SUCCESS;
+}
+
+CUresult driver_memcpy2d_params(const CUDA_MEMCPY2D *pCopy) {
+  if (!pCopy) return CUDA_ERROR_INVALID_VALUE;
+  size_t src_base = 0, dst_base = 0, src_pitch = 0, dst_pitch = 0;
+  bool src_dev = false, dst_dev = false;
+  if (!driver_copy_side(pCopy->srcMemoryType, pCopy->srcHost,
+                        pCopy->srcDevice, pCopy->srcArray, pCopy->srcPitch,
+                        &src_base, &src_pitch, &src_dev) ||
+      !driver_copy_side(pCopy->dstMemoryType, pCopy->dstHost,
+                        pCopy->dstDevice, pCopy->dstArray, pCopy->dstPitch,
+                        &dst_base, &dst_pitch, &dst_dev))
+    return CUDA_ERROR_INVALID_VALUE;
+  if (pCopy->srcPitch == 0 && pCopy->srcMemoryType != CU_MEMORYTYPE_ARRAY)
+    src_pitch = pCopy->WidthInBytes;
+  if (pCopy->dstPitch == 0 && pCopy->dstMemoryType != CU_MEMORYTYPE_ARRAY)
+    dst_pitch = pCopy->WidthInBytes;
+  src_base += pCopy->srcY * src_pitch + pCopy->srcXInBytes;
+  dst_base += pCopy->dstY * dst_pitch + pCopy->dstXInBytes;
+  return driver_memcpy_2d(dst_base, dst_pitch, dst_dev, src_base, src_pitch,
+                          src_dev, pCopy->WidthInBytes, pCopy->Height);
+}
+
+template <typename Params>
+CUresult driver_memcpy3d_params(const Params *pCopy) {
+  if (!pCopy) return CUDA_ERROR_INVALID_VALUE;
+  size_t src_base = 0, dst_base = 0, src_pitch = 0, dst_pitch = 0;
+  bool src_dev = false, dst_dev = false;
+  if (!driver_copy_side(pCopy->srcMemoryType, pCopy->srcHost,
+                        pCopy->srcDevice, pCopy->srcArray, pCopy->srcPitch,
+                        &src_base, &src_pitch, &src_dev) ||
+      !driver_copy_side(pCopy->dstMemoryType, pCopy->dstHost,
+                        pCopy->dstDevice, pCopy->dstArray, pCopy->dstPitch,
+                        &dst_base, &dst_pitch, &dst_dev))
+    return CUDA_ERROR_INVALID_VALUE;
+  if (src_pitch == 0) src_pitch = pCopy->WidthInBytes;
+  if (dst_pitch == 0) dst_pitch = pCopy->WidthInBytes;
+  size_t src_height = pCopy->srcHeight ? pCopy->srcHeight : pCopy->Height;
+  size_t dst_height = pCopy->dstHeight ? pCopy->dstHeight : pCopy->Height;
+  for (size_t z = 0; z < pCopy->Depth; z++) {
+    size_t src = src_base + (pCopy->srcZ + z) * src_pitch * src_height +
+                 pCopy->srcY * src_pitch + pCopy->srcXInBytes;
+    size_t dst = dst_base + (pCopy->dstZ + z) * dst_pitch * dst_height +
+                 pCopy->dstY * dst_pitch + pCopy->dstXInBytes;
+    CUresult r = driver_memcpy_2d(dst, dst_pitch, dst_dev, src, src_pitch,
+                                  src_dev, pCopy->WidthInBytes, pCopy->Height);
+    if (r != CUDA_SUCCESS) return r;
+  }
+  return CUDA_SUCCESS;
+}
+}  // namespace
+
 CUresult CUDAAPI cuMemcpy2D(const CUDA_MEMCPY2D *pCopy) {
   if (g_debug_execution >= 3) {
     announce_call(__my_func__);
   }
-  printf("WARNING: this function has not been implemented yet %s\n", __my_func__);
-  return CUDA_SUCCESS;
+  return driver_memcpy2d_params(pCopy);
 }
 
 CUresult CUDAAPI cuMemcpy2DUnaligned(const CUDA_MEMCPY2D *pCopy) {
   if (g_debug_execution >= 3) {
     announce_call(__my_func__);
   }
-  printf("WARNING: this function has not been implemented yet %s\n", __my_func__);
-  return CUDA_SUCCESS;
+  return driver_memcpy2d_params(pCopy);
 }
 
 CUresult CUDAAPI cuMemcpy3D(const CUDA_MEMCPY3D *pCopy) {
   if (g_debug_execution >= 3) {
     announce_call(__my_func__);
   }
-  printf("WARNING: this function has not been implemented yet %s\n", __my_func__);
-  return CUDA_SUCCESS;
+  return driver_memcpy3d_params(pCopy);
 }
 #endif /* CUDART_VERSION >= 3020 */
 
@@ -6349,8 +6459,8 @@ CUresult CUDAAPI cuMemcpy3DPeer(const CUDA_MEMCPY3D_PEER *pCopy) {
   if (g_debug_execution >= 3) {
     announce_call(__my_func__);
   }
-  printf("WARNING: this function has not been implemented yet %s\n", __my_func__);
-  return CUDA_SUCCESS;
+  // Single simulated device/context: a peer copy is a local 3D copy.
+  return driver_memcpy3d_params(pCopy);
 }
 
 CUresult CUDAAPI cuMemcpyAsync(CUdeviceptr dst, CUdeviceptr src,
@@ -6425,16 +6535,16 @@ CUresult CUDAAPI cuMemcpy2DAsync(const CUDA_MEMCPY2D *pCopy, CUstream hStream) {
   if (g_debug_execution >= 3) {
     announce_call(__my_func__);
   }
-  printf("WARNING: this function has not been implemented yet %s\n", __my_func__);
-  return CUDA_SUCCESS;
+  (void)hStream;
+  return driver_memcpy2d_params(pCopy);
 }
 
 CUresult CUDAAPI cuMemcpy3DAsync(const CUDA_MEMCPY3D *pCopy, CUstream hStream) {
   if (g_debug_execution >= 3) {
     announce_call(__my_func__);
   }
-  printf("WARNING: this function has not been implemented yet %s\n", __my_func__);
-  return CUDA_SUCCESS;
+  (void)hStream;
+  return driver_memcpy3d_params(pCopy);
 }
 #endif /* CUDART_VERSION >= 3020 */
 
@@ -6444,8 +6554,8 @@ CUresult CUDAAPI cuMemcpy3DPeerAsync(const CUDA_MEMCPY3D_PEER *pCopy,
   if (g_debug_execution >= 3) {
     announce_call(__my_func__);
   }
-  printf("WARNING: this function has not been implemented yet %s\n", __my_func__);
-  return CUDA_SUCCESS;
+  (void)hStream;
+  return driver_memcpy3d_params(pCopy);
 }
 #endif /* CUDART_VERSION >= 4000 */
 
@@ -8242,26 +8352,14 @@ extern "C" CUresult CUDAAPI cuMemcpyDtoD_v2_ptds(CUdeviceptr dstDevice,
 }
 extern "C" CUresult CUDAAPI
 cuMemcpy2DUnaligned_v2_ptds(const CUDA_MEMCPY2D *pCopy) {
-  if (g_debug_execution >= 3) {
-    announce_call(__my_func__);
-  }
-  printf("WARNING: this function has not been implemented yet %s\n", __my_func__);
-  return CUDA_SUCCESS;
+  return cuMemcpy2DUnaligned(pCopy);
 }
 extern "C" CUresult CUDAAPI cuMemcpy3D_v2_ptds(const CUDA_MEMCPY3D *pCopy) {
-  if (g_debug_execution >= 3) {
-    announce_call(__my_func__);
-  }
-  printf("WARNING: this function has not been implemented yet %s\n", __my_func__);
-  return CUDA_SUCCESS;
+  return cuMemcpy3D(pCopy);
 }
 extern "C" CUresult CUDAAPI
 cuMemcpy3DPeer_ptds(const CUDA_MEMCPY3D_PEER *pCopy) {
-  if (g_debug_execution >= 3) {
-    announce_call(__my_func__);
-  }
-  printf("WARNING: this function has not been implemented yet %s\n", __my_func__);
-  return CUDA_SUCCESS;
+  return cuMemcpy3DPeer(pCopy);
 }
 extern "C" CUresult CUDAAPI cuMemsetD8_v2_ptds(CUdeviceptr dstDevice,
                                                unsigned char uc,
@@ -8327,11 +8425,7 @@ extern "C" CUresult CUDAAPI cuMemsetD2D32_v2_ptds(CUdeviceptr dstDevice,
 //_ptsz
 extern "C" CUresult CUDAAPI
 cuMemcpy3DPeer_ptsz(const CUDA_MEMCPY3D_PEER *pCopy) {
-  if (g_debug_execution >= 3) {
-    announce_call(__my_func__);
-  }
-  printf("WARNING: this function has not been implemented yet %s\n", __my_func__);
-  return CUDA_SUCCESS;
+  return cuMemcpy3DPeer(pCopy);
 }
 
 extern "C" CUresult CUDAAPI cuMemcpyAsync_ptsz(CUdeviceptr dst, CUdeviceptr src,
@@ -8358,22 +8452,25 @@ extern "C" CUresult CUDAAPI cuMemcpyHtoAAsync_v2_ptsz(CUarray dstArray,
                                                       const void *srcHost,
                                                       size_t ByteCount,
                                                       CUstream hStream) {
-  if (g_debug_execution >= 3) {
-    announce_call(__my_func__);
-  }
-  printf("WARNING: this function has not been implemented yet %s\n", __my_func__);
-  return CUDA_SUCCESS;
+  (void)hStream;
+  if (!dstArray || !srcHost) return CUDA_ERROR_INVALID_VALUE;
+  const struct cudaArray *a = (const struct cudaArray *)dstArray;
+  if (!a->devPtr) return CUDA_ERROR_INVALID_VALUE;
+  return driver_memcpy_2d((size_t)a->devPtr + dstOffset, ByteCount, true,
+                          (size_t)srcHost, ByteCount, false, ByteCount, 1);
 }
 extern "C" CUresult CUDAAPI cuMemcpyAtoHAsync_v2_ptsz(void *dstHost,
                                                       CUarray srcArray,
                                                       size_t srcOffset,
                                                       size_t ByteCount,
                                                       CUstream hStream) {
-  if (g_debug_execution >= 3) {
-    announce_call(__my_func__);
-  }
-  printf("WARNING: this function has not been implemented yet %s\n", __my_func__);
-  return CUDA_SUCCESS;
+  (void)hStream;
+  if (!dstHost || !srcArray) return CUDA_ERROR_INVALID_VALUE;
+  const struct cudaArray *a = (const struct cudaArray *)srcArray;
+  if (!a->devPtr) return CUDA_ERROR_INVALID_VALUE;
+  return driver_memcpy_2d((size_t)dstHost, ByteCount, false,
+                          (size_t)a->devPtr + srcOffset, ByteCount, true,
+                          ByteCount, 1);
 }
 extern "C" CUresult CUDAAPI cuMemcpyHtoDAsync_v2_ptsz(CUdeviceptr dstDevice,
                                                       const void *srcHost,
@@ -8407,27 +8504,15 @@ extern "C" CUresult CUDAAPI cuMemcpyDtoDAsync_v2_ptsz(CUdeviceptr dstDevice,
 }
 extern "C" CUresult CUDAAPI cuMemcpy2DAsync_v2_ptsz(const CUDA_MEMCPY2D *pCopy,
                                                     CUstream hStream) {
-  if (g_debug_execution >= 3) {
-    announce_call(__my_func__);
-  }
-  printf("WARNING: this function has not been implemented yet %s\n", __my_func__);
-  return CUDA_SUCCESS;
+  return cuMemcpy2DAsync(pCopy, hStream);
 }
 extern "C" CUresult CUDAAPI cuMemcpy3DAsync_v2_ptsz(const CUDA_MEMCPY3D *pCopy,
                                                     CUstream hStream) {
-  if (g_debug_execution >= 3) {
-    announce_call(__my_func__);
-  }
-  printf("WARNING: this function has not been implemented yet %s\n", __my_func__);
-  return CUDA_SUCCESS;
+  return cuMemcpy3DAsync(pCopy, hStream);
 }
 extern "C" CUresult CUDAAPI
 cuMemcpy3DPeerAsync_ptsz(const CUDA_MEMCPY3D_PEER *pCopy, CUstream hStream) {
-  if (g_debug_execution >= 3) {
-    announce_call(__my_func__);
-  }
-  printf("WARNING: this function has not been implemented yet %s\n", __my_func__);
-  return CUDA_SUCCESS;
+  return cuMemcpy3DPeerAsync(pCopy, hStream);
 }
 
 extern "C" CUresult CUDAAPI cuMemsetD8Async_ptsz(CUdeviceptr dstDevice,
