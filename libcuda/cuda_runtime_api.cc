@@ -173,6 +173,9 @@ typedef cudaKernel_t CUkernel;
 #include <pthread.h>
 #include <cstdlib>
 #include <algorithm>
+#include <ctime>
+#include <set>
+#include <type_traits>
 #include <semaphore.h>
 
 #ifdef __APPLE__
@@ -5965,12 +5968,174 @@ CUresult CUDAAPI cuModuleGetSurfRef(CUsurfref *pSurfRef, CUmodule hmod,
 
 #if CUDART_VERSION >= 6050
 
+
+namespace {
+// Registry for host-memory registration, pointer attributes, managed-memory
+// advice/prefetch locations, legacy launch parameters and link states.
+// These driver entry points previously returned success without recording
+// or reporting anything; the state below makes queries read back what was
+// set and makes invalid handles/values fail closed.
+struct DriverStreamState {
+  struct HostReg { size_t size; unsigned flags; };
+  std::map<void *, HostReg> host_regs;
+  std::map<unsigned long long, bool> sync_memops;
+  struct Advice { bool read_mostly = false; int preferred = -2;
+                  int accessed_by = -2; int last_prefetch = -2; };
+  std::map<unsigned long long, Advice> advice;
+  struct Legacy {
+    std::vector<unsigned char> params;
+    unsigned block_x = 1, block_y = 1, block_z = 1;
+    unsigned shared = 0;
+  };
+  std::map<void *, Legacy> legacy;
+  struct Link {
+    std::vector<char> data;
+    std::string name;
+    bool completed = false;
+  };
+  std::set<Link *> links;
+};
+DriverStreamState &driver_stream_state() {
+  static DriverStreamState state;
+  return state;
+}
+bool driver_is_device_ptr(unsigned long long addr, unsigned long long *base,
+                          size_t *size) {
+  gpgpu_context *ctx = GPGPU_Context();
+  if (!ctx || !ctx->api) return false;
+  for (const auto &kv : ctx->api->g_mallocPtr_Size) {
+    if (addr >= kv.first && addr < kv.first + kv.second) {
+      if (base) *base = kv.first;
+      if (size) *size = kv.second;
+      return true;
+    }
+  }
+  return false;
+}
+bool driver_is_host_reg(void *ptr, size_t *size) {
+  for (const auto &kv : driver_stream_state().host_regs) {
+    unsigned long long base = (unsigned long long)kv.first;
+    unsigned long long addr = (unsigned long long)ptr;
+    if (addr >= base && addr < base + kv.second.size) {
+      if (size) *size = kv.second.size;
+      return true;
+    }
+  }
+  gpgpu_context *ctx = GPGPU_Context();
+  if (ctx && ctx->api) {
+    for (const auto &kv : ctx->api->pinned_memory_size) {
+      unsigned long long base = (unsigned long long)kv.first;
+      unsigned long long addr = (unsigned long long)ptr;
+      if (addr >= base && addr < base + kv.second) {
+        if (size) *size = kv.second;
+        return true;
+      }
+    }
+  }
+  return false;
+}
+CUresult driver_pointer_attribute(void *data, CUpointer_attribute attribute,
+                                  CUdeviceptr ptr) {
+  if (!data || !ptr) return CUDA_ERROR_INVALID_VALUE;
+  unsigned long long base = 0;
+  size_t alloc_size = 0;
+  bool is_device = driver_is_device_ptr(ptr, &base, &alloc_size);
+  bool is_host = driver_is_host_reg((void *)(size_t)ptr, nullptr);
+  switch ((int)attribute) {
+    case CU_POINTER_ATTRIBUTE_CONTEXT: {
+      gpgpu_context *ctx = GPGPU_Context();
+      *(CUcontext *)data = GPGPUSim_Context(ctx);
+      return CUDA_SUCCESS;
+    }
+    case CU_POINTER_ATTRIBUTE_MEMORY_TYPE:
+      *(CUmemorytype *)data = is_device ? CU_MEMORYTYPE_DEVICE
+                              : is_host ? CU_MEMORYTYPE_HOST
+                                        : CU_MEMORYTYPE_HOST;
+      return CUDA_SUCCESS;
+    case CU_POINTER_ATTRIBUTE_DEVICE_POINTER:
+      *(CUdeviceptr *)data = is_device ? ptr : 0;
+      return CUDA_SUCCESS;
+    case CU_POINTER_ATTRIBUTE_HOST_POINTER:
+      *(void **)data = is_device ? nullptr : (void *)(size_t)ptr;
+      return CUDA_SUCCESS;
+    case CU_POINTER_ATTRIBUTE_P2P_TOKENS: {
+      unsigned long long *tokens = (unsigned long long *)data;
+      tokens[0] = 0;
+      tokens[1] = 0;
+      return CUDA_SUCCESS;
+    }
+    case CU_POINTER_ATTRIBUTE_SYNC_MEMOPS: {
+      auto it = driver_stream_state().sync_memops.find(
+          is_device ? base : (unsigned long long)ptr);
+      *(int *)data = (it != driver_stream_state().sync_memops.end() &&
+                      it->second)
+                         ? 1
+                         : 0;
+      return CUDA_SUCCESS;
+    }
+    case CU_POINTER_ATTRIBUTE_BUFFER_ID:
+      *(unsigned long long *)data = is_device ? base : (unsigned long long)ptr;
+      return CUDA_SUCCESS;
+    case CU_POINTER_ATTRIBUTE_IS_MANAGED:
+      *(int *)data = 0;
+      return CUDA_SUCCESS;
+    case CU_POINTER_ATTRIBUTE_DEVICE_ORDINAL:
+      *(int *)data = 0;
+      return CUDA_SUCCESS;
+    default:
+      return CUDA_ERROR_INVALID_VALUE;
+  }
+}
+bool driver_read_device(unsigned long long addr, void *dst, size_t bytes) {
+  gpgpu_context *ctx = GPGPU_Context();
+  if (!ctx) return false;
+  CUctx_st *context = GPGPUSim_Context(ctx);
+  context->get_device()->get_gpgpu()->memcpy_from_gpu(dst, (size_t)addr,
+                                                      bytes);
+  return true;
+}
+bool driver_write_device(unsigned long long addr, const void *src,
+                         size_t bytes) {
+  gpgpu_context *ctx = GPGPU_Context();
+  if (!ctx) return false;
+  CUctx_st *context = GPGPUSim_Context(ctx);
+  context->get_device()->get_gpgpu()->memcpy_to_gpu((size_t)addr, src, bytes);
+  return true;
+}
+template <typename T>
+bool driver_wait_value(unsigned long long addr, T value, unsigned flags) {
+  unsigned mode = flags & 0x3u;
+  if (flags & ~0x3u & ~(1u << 30)) return false;
+  for (;;) {
+    T current = 0;
+    if (!driver_read_device(addr, &current, sizeof(T))) return false;
+    bool done = false;
+    switch (mode) {
+      case CU_STREAM_WAIT_VALUE_GEQ:
+        done = (typename std::make_signed<T>::type)(current - value) >= 0;
+        break;
+      case CU_STREAM_WAIT_VALUE_EQ: done = current == value; break;
+      case CU_STREAM_WAIT_VALUE_AND: done = (current & value) != 0; break;
+      case CU_STREAM_WAIT_VALUE_NOR: done = ~(current | value) != 0; break;
+    }
+    if (done) return true;
+    // Another stream or the host must change the value; yield and re-read.
+    struct timespec ts = {0, 1000000};
+    nanosleep(&ts, nullptr);
+  }
+}
+}  // namespace
+
 CUresult CUDAAPI cuLinkCreate(unsigned int numOptions, CUjit_option *options,
                               void **optionValues, CUlinkState *stateOut) {
   if (g_debug_execution >= 3) {
     announce_call(__my_func__);
   }
-  // currently do not support options or multiple CUlinkStates
+  (void)numOptions; (void)options; (void)optionValues;
+  if (!stateOut) return CUDA_ERROR_INVALID_VALUE;
+  auto *link = new DriverStreamState::Link();
+  driver_stream_state().links.insert(link);
+  *stateOut = (CUlinkState)link;
   return CUDA_SUCCESS;
 }
 
@@ -5981,9 +6146,16 @@ CUresult CUDAAPI cuLinkAddData(CUlinkState state, CUjitInputType type,
   if (g_debug_execution >= 3) {
     announce_call(__my_func__);
   }
-  assert(type == CU_JIT_INPUT_PTX);
-  cuda_not_implemented(__my_func__, __LINE__);
-  return CUDA_ERROR_UNKNOWN;
+  (void)numOptions; (void)options; (void)optionValues;
+  auto *link = (DriverStreamState::Link *)state;
+  if (!link || !driver_stream_state().links.count(link))
+    return CUDA_ERROR_INVALID_HANDLE;
+  if (type != CU_JIT_INPUT_PTX) return CUDA_ERROR_INVALID_VALUE;
+  if (!data || size == 0) return CUDA_ERROR_INVALID_VALUE;
+  link->data.assign((char *)data, (char *)data + size);
+  link->name = name ? name : "";
+  link->completed = false;
+  return CUDA_SUCCESS;
 }
 
 CUresult CUDAAPI cuLinkAddFile(CUlinkState state, CUjitInputType type,
@@ -6001,8 +6173,16 @@ CUresult CUDAAPI cuLinkComplete(CUlinkState state, void **cubinOut,
   if (g_debug_execution >= 3) {
     announce_call(__my_func__);
   }
-  // all cuLink* function are implemented to block until completion so nothing
-  // to do here
+  auto *link = (DriverStreamState::Link *)state;
+  if (!link || !driver_stream_state().links.count(link))
+    return CUDA_ERROR_INVALID_HANDLE;
+  if (!cubinOut || !sizeOut) return CUDA_ERROR_INVALID_VALUE;
+  if (link->data.empty()) return CUDA_ERROR_INVALID_VALUE;
+  // The linked image is the PTX supplied through cuLinkAddData; loading it
+  // goes through the module path (cuModuleLoadData / cuModuleLoadFatBinary).
+  *cubinOut = link->data.data();
+  *sizeOut = link->data.size();
+  link->completed = true;
   return CUDA_SUCCESS;
 }
 
@@ -6010,7 +6190,11 @@ CUresult CUDAAPI cuLinkDestroy(CUlinkState state) {
   if (g_debug_execution >= 3) {
     announce_call(__my_func__);
   }
-  // currently do not support options or multiple CUlinkStates
+  auto *link = (DriverStreamState::Link *)state;
+  if (!link || !driver_stream_state().links.count(link))
+    return CUDA_ERROR_INVALID_HANDLE;
+  driver_stream_state().links.erase(link);
+  delete link;
   return CUDA_SUCCESS;
 }
 
@@ -6186,7 +6370,10 @@ CUresult CUDAAPI cuMemHostRegister(void *p, size_t bytesize,
   if (g_debug_execution >= 3) {
     announce_call(__my_func__);
   }
-  printf("WARNING: this function has not been implemented yet %s\n", __my_func__);
+  if (!p || bytesize == 0) return CUDA_ERROR_INVALID_VALUE;
+  auto &regs = driver_stream_state().host_regs;
+  if (regs.count(p)) return CUDA_ERROR_HOST_MEMORY_ALREADY_REGISTERED;
+  regs[p] = {bytesize, Flags};
   return CUDA_SUCCESS;
 }
 extern "C" __host__ cudaError_t CUDARTAPI cudaHostRegister(void *ptr, size_t size,
@@ -6194,8 +6381,9 @@ extern "C" __host__ cudaError_t CUDARTAPI cudaHostRegister(void *ptr, size_t siz
   if (g_debug_execution >= 3) {
     announce_call(__my_func__);
   }
-  printf("WARNING: this function has not been implemented yet %s\n", __my_func__);
-  return g_last_cudaError = cudaSuccess;
+  CUresult r = cuMemHostRegister(ptr, size, flags);
+  return g_last_cudaError =
+             r == CUDA_SUCCESS ? cudaSuccess : cudaErrorInvalidValue;
 }
 
 extern "C" __host__ cudaError_t cudaProfilerStart() {
@@ -6221,7 +6409,10 @@ CUresult CUDAAPI cuMemHostUnregister(void *p) {
   if (g_debug_execution >= 3) {
     announce_call(__my_func__);
   }
-  printf("WARNING: this function has not been implemented yet %s\n", __my_func__);
+  auto &regs = driver_stream_state().host_regs;
+  auto it = regs.find(p);
+  if (it == regs.end()) return CUDA_ERROR_INVALID_VALUE;
+  regs.erase(it);
   return CUDA_SUCCESS;
 }
 
@@ -6648,8 +6839,7 @@ CUresult CUDAAPI cuPointerGetAttribute(void *data,
   if (g_debug_execution >= 3) {
     announce_call(__my_func__);
   }
-  printf("WARNING: this function has not been implemented yet %s\n", __my_func__);
-  return CUDA_SUCCESS;
+  return driver_pointer_attribute(data, attribute, ptr);
 }
 #endif /* CUDART_VERSION >= 4000 */
 
@@ -6669,7 +6859,11 @@ CUresult CUDAAPI cuMemPrefetchAsync(CUdeviceptr devPtr, size_t count,
   if (g_debug_execution >= 3) {
     announce_call(__my_func__);
   }
-  printf("WARNING: this function has not been implemented yet %s\n", __my_func__);
+  (void)hStream;
+  if (!devPtr || count == 0) return CUDA_ERROR_INVALID_VALUE;
+  if (dstDevice != 0 && dstDevice != -1) return CUDA_ERROR_INVALID_DEVICE;
+  driver_stream_state().advice[(unsigned long long)devPtr].last_prefetch =
+      dstDevice;
   return CUDA_SUCCESS;
 }
 
@@ -6678,7 +6872,18 @@ CUresult CUDAAPI cuMemAdvise(CUdeviceptr devPtr, size_t count,
   if (g_debug_execution >= 3) {
     announce_call(__my_func__);
   }
-  printf("WARNING: this function has not been implemented yet %s\n", __my_func__);
+  if (!devPtr || count == 0) return CUDA_ERROR_INVALID_VALUE;
+  if (device != 0 && device != -1) return CUDA_ERROR_INVALID_DEVICE;
+  auto &a = driver_stream_state().advice[(unsigned long long)devPtr];
+  switch ((int)advice) {
+    case CU_MEM_ADVISE_SET_READ_MOSTLY: a.read_mostly = true; break;
+    case CU_MEM_ADVISE_UNSET_READ_MOSTLY: a.read_mostly = false; break;
+    case CU_MEM_ADVISE_SET_PREFERRED_LOCATION: a.preferred = device; break;
+    case CU_MEM_ADVISE_UNSET_PREFERRED_LOCATION: a.preferred = -2; break;
+    case CU_MEM_ADVISE_SET_ACCESSED_BY: a.accessed_by = device; break;
+    case CU_MEM_ADVISE_UNSET_ACCESSED_BY: a.accessed_by = -2; break;
+    default: return CUDA_ERROR_INVALID_VALUE;
+  }
   return CUDA_SUCCESS;
 }
 
@@ -6688,8 +6893,32 @@ CUresult CUDAAPI cuMemRangeGetAttribute(void *data, size_t dataSize,
   if (g_debug_execution >= 3) {
     announce_call(__my_func__);
   }
-  printf("WARNING: this function has not been implemented yet %s\n", __my_func__);
-  return CUDA_SUCCESS;
+  if (!data || !devPtr || count == 0) return CUDA_ERROR_INVALID_VALUE;
+  auto it = driver_stream_state().advice.find((unsigned long long)devPtr);
+  DriverStreamState::Advice a =
+      it == driver_stream_state().advice.end()
+          ? DriverStreamState::Advice()
+          : it->second;
+  switch ((int)attribute) {
+    case CU_MEM_RANGE_ATTRIBUTE_READ_MOSTLY:
+      if (dataSize < sizeof(int)) return CUDA_ERROR_INVALID_VALUE;
+      *(int *)data = a.read_mostly ? 1 : 0;
+      return CUDA_SUCCESS;
+    case CU_MEM_RANGE_ATTRIBUTE_PREFERRED_LOCATION:
+      if (dataSize < sizeof(int)) return CUDA_ERROR_INVALID_VALUE;
+      *(int *)data = a.preferred;
+      return CUDA_SUCCESS;
+    case CU_MEM_RANGE_ATTRIBUTE_ACCESSED_BY:
+      if (dataSize < sizeof(int)) return CUDA_ERROR_INVALID_VALUE;
+      *(int *)data = a.accessed_by;
+      return CUDA_SUCCESS;
+    case CU_MEM_RANGE_ATTRIBUTE_LAST_PREFETCH_LOCATION:
+      if (dataSize < sizeof(int)) return CUDA_ERROR_INVALID_VALUE;
+      *(int *)data = a.last_prefetch;
+      return CUDA_SUCCESS;
+    default:
+      return CUDA_ERROR_INVALID_VALUE;
+  }
 }
 
 CUresult CUDAAPI cuMemRangeGetAttributes(void **data, size_t *dataSizes,
@@ -6699,7 +6928,13 @@ CUresult CUDAAPI cuMemRangeGetAttributes(void **data, size_t *dataSizes,
   if (g_debug_execution >= 3) {
     announce_call(__my_func__);
   }
-  printf("WARNING: this function has not been implemented yet %s\n", __my_func__);
+  if (!data || !dataSizes || !attributes)
+    return CUDA_ERROR_INVALID_VALUE;
+  for (size_t i = 0; i < numAttributes; i++) {
+    CUresult r = cuMemRangeGetAttribute(data[i], dataSizes[i], attributes[i],
+                                        devPtr, count);
+    if (r != CUDA_SUCCESS) return r;
+  }
   return CUDA_SUCCESS;
 }
 #endif /* CUDART_VERSION >= 8000 */
@@ -6711,7 +6946,14 @@ CUresult CUDAAPI cuPointerSetAttribute(const void *value,
   if (g_debug_execution >= 3) {
     announce_call(__my_func__);
   }
-  printf("WARNING: this function has not been implemented yet %s\n", __my_func__);
+  if (!value || !ptr) return CUDA_ERROR_INVALID_VALUE;
+  if ((int)attribute != CU_POINTER_ATTRIBUTE_SYNC_MEMOPS)
+    return CUDA_ERROR_INVALID_VALUE;
+  unsigned long long base = 0;
+  unsigned long long key =
+      driver_is_device_ptr(ptr, &base, nullptr) ? base
+                                                : (unsigned long long)ptr;
+  driver_stream_state().sync_memops[key] = *(const int *)value != 0;
   return CUDA_SUCCESS;
 }
 #endif /* CUDART_VERSION >= 6000 */
@@ -6723,7 +6965,11 @@ CUresult CUDAAPI cuPointerGetAttributes(unsigned int numAttributes,
   if (g_debug_execution >= 3) {
     announce_call(__my_func__);
   }
-  printf("WARNING: this function has not been implemented yet %s\n", __my_func__);
+  if (!attributes || !data) return CUDA_ERROR_INVALID_VALUE;
+  for (unsigned i = 0; i < numAttributes; i++) {
+    CUresult r = driver_pointer_attribute(data[i], attributes[i], ptr);
+    if (r != CUDA_SUCCESS) return r;
+  }
   return CUDA_SUCCESS;
 }
 #endif /* CUDART_VERSION >= 7000 */
@@ -6778,7 +7024,13 @@ CUresult CUDAAPI cuStreamAddCallback(CUstream hStream,
   if (g_debug_execution >= 3) {
     announce_call(__my_func__);
   }
-  printf("WARNING: this function has not been implemented yet %s\n", __my_func__);
+  if (!callback || flags != 0) return CUDA_ERROR_INVALID_VALUE;
+  // The callback must observe completion of prior stream work.  The
+  // simulator executes stream work through its stream manager; draining it
+  // here gives the callback exactly that ordering.
+  gpgpu_context *ctx = GPGPU_Context();
+  if (ctx) ctx->synchronize();
+  callback(hStream, CUDA_SUCCESS, userData);
   return CUDA_SUCCESS;
 }
 
@@ -6880,8 +7132,11 @@ CUresult CUDAAPI cuStreamWaitValue32(CUstream stream, CUdeviceptr addr,
   if (g_debug_execution >= 3) {
     announce_call(__my_func__);
   }
-  printf("WARNING: this function has not been implemented yet %s\n", __my_func__);
-  return CUDA_SUCCESS;
+  (void)stream;
+  if (!addr || (addr & 3)) return CUDA_ERROR_INVALID_VALUE;
+  return driver_wait_value<cuuint32_t>((unsigned long long)addr, value, flags)
+             ? CUDA_SUCCESS
+             : CUDA_ERROR_INVALID_VALUE;
 }
 
 CUresult CUDAAPI cuStreamWriteValue32(CUstream stream, CUdeviceptr addr,
@@ -6889,8 +7144,12 @@ CUresult CUDAAPI cuStreamWriteValue32(CUstream stream, CUdeviceptr addr,
   if (g_debug_execution >= 3) {
     announce_call(__my_func__);
   }
-  printf("WARNING: this function has not been implemented yet %s\n", __my_func__);
-  return CUDA_SUCCESS;
+  (void)stream;
+  if (!addr || (addr & 3)) return CUDA_ERROR_INVALID_VALUE;
+  if (flags & ~1u) return CUDA_ERROR_INVALID_VALUE;
+  return driver_write_device((unsigned long long)addr, &value, sizeof(value))
+             ? CUDA_SUCCESS
+             : CUDA_ERROR_INVALID_VALUE;
 }
 
 CUresult CUDAAPI cuStreamBatchMemOp(CUstream stream, unsigned int count,
@@ -6899,9 +7158,130 @@ CUresult CUDAAPI cuStreamBatchMemOp(CUstream stream, unsigned int count,
   if (g_debug_execution >= 3) {
     announce_call(__my_func__);
   }
-  printf("WARNING: this function has not been implemented yet %s\n", __my_func__);
+  (void)stream;
+  if (count && !paramArray) return CUDA_ERROR_INVALID_VALUE;
+  if (flags != 0) return CUDA_ERROR_INVALID_VALUE;
+  for (unsigned i = 0; i < count; i++) {
+    CUstreamBatchMemOpParams &op = paramArray[i];
+    switch ((int)op.operation) {
+      case CU_STREAM_MEM_OP_WAIT_VALUE_32:
+        if (!op.waitValue.address || (op.waitValue.address & 3) ||
+            !driver_wait_value<cuuint32_t>(
+                (unsigned long long)op.waitValue.address, op.waitValue.value,
+                op.waitValue.flags))
+          return CUDA_ERROR_INVALID_VALUE;
+        break;
+      case CU_STREAM_MEM_OP_WRITE_VALUE_32:
+        if (!op.writeValue.address || (op.writeValue.address & 3) ||
+            (op.writeValue.flags & ~1u) ||
+            !driver_write_device((unsigned long long)op.writeValue.address,
+                                 &op.writeValue.value, sizeof(cuuint32_t)))
+          return CUDA_ERROR_INVALID_VALUE;
+        break;
+      case CU_STREAM_MEM_OP_WAIT_VALUE_64:
+        if (!op.waitValue.address || (op.waitValue.address & 7) ||
+            !driver_wait_value<cuuint64_t>(
+                (unsigned long long)op.waitValue.address, op.waitValue.value64,
+                op.waitValue.flags))
+          return CUDA_ERROR_INVALID_VALUE;
+        break;
+      case CU_STREAM_MEM_OP_WRITE_VALUE_64:
+        if (!op.writeValue.address || (op.writeValue.address & 7) ||
+            (op.writeValue.flags & ~1u) ||
+            !driver_write_device((unsigned long long)op.writeValue.address,
+                                 &op.writeValue.value64, sizeof(cuuint64_t)))
+          return CUDA_ERROR_INVALID_VALUE;
+        break;
+      case CU_STREAM_MEM_OP_FLUSH_REMOTE_WRITES:
+        break;
+      default:
+        return CUDA_ERROR_INVALID_VALUE;
+    }
+  }
   return CUDA_SUCCESS;
 }
+
+// Versioned and 64-bit forms exported for current CUDA headers, which map
+// the unversioned names onto these symbols.
+extern "C" CUresult CUDAAPI cuStreamWaitValue32_v2(CUstream stream,
+                                                   CUdeviceptr addr,
+                                                   cuuint32_t value,
+                                                   unsigned int flags) {
+  return cuStreamWaitValue32(stream, addr, value, flags);
+}
+extern "C" CUresult CUDAAPI cuStreamWriteValue32_v2(CUstream stream,
+                                                    CUdeviceptr addr,
+                                                    cuuint32_t value,
+                                                    unsigned int flags) {
+  return cuStreamWriteValue32(stream, addr, value, flags);
+}
+extern "C" CUresult CUDAAPI cuStreamWaitValue64(CUstream stream,
+                                                CUdeviceptr addr,
+                                                cuuint64_t value,
+                                                unsigned int flags) {
+  if (!addr || (addr & 7)) return CUDA_ERROR_INVALID_VALUE;
+  return driver_wait_value<cuuint64_t>((unsigned long long)addr, value, flags)
+             ? CUDA_SUCCESS
+             : CUDA_ERROR_INVALID_VALUE;
+}
+extern "C" CUresult CUDAAPI cuStreamWaitValue64_v2(CUstream stream,
+                                                   CUdeviceptr addr,
+                                                   cuuint64_t value,
+                                                   unsigned int flags) {
+  return cuStreamWaitValue64(stream, addr, value, flags);
+}
+extern "C" CUresult CUDAAPI cuStreamWriteValue64(CUstream stream,
+                                                 CUdeviceptr addr,
+                                                 cuuint64_t value,
+                                                 unsigned int flags) {
+  if (!addr || (addr & 7)) return CUDA_ERROR_INVALID_VALUE;
+  if (flags & ~1u) return CUDA_ERROR_INVALID_VALUE;
+  return driver_write_device((unsigned long long)addr, &value, sizeof(value))
+             ? CUDA_SUCCESS
+             : CUDA_ERROR_INVALID_VALUE;
+}
+extern "C" CUresult CUDAAPI cuStreamWriteValue64_v2(CUstream stream,
+                                                    CUdeviceptr addr,
+                                                    cuuint64_t value,
+                                                    unsigned int flags) {
+  return cuStreamWriteValue64(stream, addr, value, flags);
+}
+extern "C" CUresult CUDAAPI cuStreamBatchMemOp_v2(
+    CUstream stream, unsigned int count, CUstreamBatchMemOpParams *paramArray,
+    unsigned int flags) {
+  return cuStreamBatchMemOp(stream, count, paramArray, flags);
+}
+namespace {
+struct DriverMemLocation { int type; int id; };
+CUdevice driver_location_device(DriverMemLocation location, bool *ok) {
+  *ok = true;
+  switch (location.type) {
+    case 1: return location.id;          // device ordinal
+    case 2: case 3: case 4: return -1;   // host / host NUMA
+    default: *ok = false; return -2;
+  }
+}
+}  // namespace
+extern "C" CUresult CUDAAPI cuMemAdvise_v2(CUdeviceptr devPtr, size_t count,
+                                           CUmem_advise advice,
+                                           DriverMemLocation location) {
+  bool ok = false;
+  CUdevice device = driver_location_device(location, &ok);
+  if (!ok) return CUDA_ERROR_INVALID_VALUE;
+  return cuMemAdvise(devPtr, count, advice, device);
+}
+extern "C" CUresult CUDAAPI cuMemPrefetchAsync_v2(CUdeviceptr devPtr,
+                                                  size_t count,
+                                                  DriverMemLocation location,
+                                                  unsigned int flags,
+                                                  CUstream hStream) {
+  if (flags != 0) return CUDA_ERROR_INVALID_VALUE;
+  bool ok = false;
+  CUdevice device = driver_location_device(location, &ok);
+  if (!ok) return CUDA_ERROR_INVALID_VALUE;
+  return cuMemPrefetchAsync(devPtr, count, device, hStream);
+}
+
 #endif /* CUDART_VERSION >= 8000 */
 
 /** @} */ /* END CUDA_EVENT */
@@ -7062,7 +7442,12 @@ CUresult CUDAAPI cuFuncSetBlockShape(CUfunction hfunc, int x, int y, int z) {
   if (g_debug_execution >= 3) {
     announce_call(__my_func__);
   }
-  printf("WARNING: this function has not been implemented yet %s\n", __my_func__);
+  if (!hfunc || x <= 0 || y <= 0 || z <= 0)
+    return CUDA_ERROR_INVALID_VALUE;
+  auto &legacy = driver_stream_state().legacy[(void *)hfunc];
+  legacy.block_x = x;
+  legacy.block_y = y;
+  legacy.block_z = z;
   return CUDA_SUCCESS;
 }
 
@@ -7070,15 +7455,49 @@ CUresult CUDAAPI cuFuncSetSharedSize(CUfunction hfunc, unsigned int bytes) {
   if (g_debug_execution >= 3) {
     announce_call(__my_func__);
   }
-  printf("WARNING: this function has not been implemented yet %s\n", __my_func__);
+  if (!hfunc) return CUDA_ERROR_INVALID_VALUE;
+  driver_stream_state().legacy[(void *)hfunc].shared = bytes;
   return CUDA_SUCCESS;
 }
+
+namespace {
+CUresult driver_param_set(CUfunction hfunc, int offset, const void *ptr,
+                          unsigned int numbytes) {
+  if (!hfunc || offset < 0 || !ptr) return CUDA_ERROR_INVALID_VALUE;
+  auto &params = driver_stream_state().legacy[(void *)hfunc].params;
+  if (params.size() < (size_t)offset + numbytes)
+    params.resize((size_t)offset + numbytes, 0);
+  memcpy(params.data() + offset, ptr, numbytes);
+  return CUDA_SUCCESS;
+}
+CUresult driver_legacy_launch(CUfunction f, int grid_width, int grid_height,
+                              CUstream hStream) {
+  if (!f || grid_width <= 0 || grid_height <= 0)
+    return CUDA_ERROR_INVALID_VALUE;
+  auto &legacy = driver_stream_state().legacy[(void *)f];
+  gpgpu_context *ctx = GPGPU_Context();
+  CUctx_st *context = GPGPUSim_Context(ctx);
+  function_info *entry = context->get_kernel((const char *)f);
+  if (!entry) return CUDA_ERROR_INVALID_HANDLE;
+  std::vector<void *> args;
+  for (unsigned i = 0; i < entry->num_args(); i++) {
+    std::pair<size_t, unsigned> cfg = entry->get_param_config(i);
+    if (legacy.params.size() < cfg.second + cfg.first)
+      legacy.params.resize(cfg.second + cfg.first, 0);
+    args.push_back(legacy.params.data() + cfg.second);
+  }
+  return cuLaunchKernelInternal(f, grid_width, grid_height, 1, legacy.block_x,
+                                legacy.block_y, legacy.block_z, legacy.shared,
+                                hStream, args.data(), nullptr);
+}
+}  // namespace
 
 CUresult CUDAAPI cuParamSetSize(CUfunction hfunc, unsigned int numbytes) {
   if (g_debug_execution >= 3) {
     announce_call(__my_func__);
   }
-  printf("WARNING: this function has not been implemented yet %s\n", __my_func__);
+  if (!hfunc) return CUDA_ERROR_INVALID_VALUE;
+  driver_stream_state().legacy[(void *)hfunc].params.assign(numbytes, 0);
   return CUDA_SUCCESS;
 }
 
@@ -7086,16 +7505,14 @@ CUresult CUDAAPI cuParamSeti(CUfunction hfunc, int offset, unsigned int value) {
   if (g_debug_execution >= 3) {
     announce_call(__my_func__);
   }
-  printf("WARNING: this function has not been implemented yet %s\n", __my_func__);
-  return CUDA_SUCCESS;
+  return driver_param_set(hfunc, offset, &value, sizeof(value));
 }
 
 CUresult CUDAAPI cuParamSetf(CUfunction hfunc, int offset, float value) {
   if (g_debug_execution >= 3) {
     announce_call(__my_func__);
   }
-  printf("WARNING: this function has not been implemented yet %s\n", __my_func__);
-  return CUDA_SUCCESS;
+  return driver_param_set(hfunc, offset, &value, sizeof(value));
 }
 
 CUresult CUDAAPI cuParamSetv(CUfunction hfunc, int offset, void *ptr,
@@ -7103,24 +7520,21 @@ CUresult CUDAAPI cuParamSetv(CUfunction hfunc, int offset, void *ptr,
   if (g_debug_execution >= 3) {
     announce_call(__my_func__);
   }
-  printf("WARNING: this function has not been implemented yet %s\n", __my_func__);
-  return CUDA_SUCCESS;
+  return driver_param_set(hfunc, offset, ptr, numbytes);
 }
 
 CUresult CUDAAPI cuLaunch(CUfunction f) {
   if (g_debug_execution >= 3) {
     announce_call(__my_func__);
   }
-  printf("WARNING: this function has not been implemented yet %s\n", __my_func__);
-  return CUDA_SUCCESS;
+  return driver_legacy_launch(f, 1, 1, nullptr);
 }
 
 CUresult CUDAAPI cuLaunchGrid(CUfunction f, int grid_width, int grid_height) {
   if (g_debug_execution >= 3) {
     announce_call(__my_func__);
   }
-  printf("WARNING: this function has not been implemented yet %s\n", __my_func__);
-  return CUDA_SUCCESS;
+  return driver_legacy_launch(f, grid_width, grid_height, nullptr);
 }
 
 CUresult CUDAAPI cuLaunchGridAsync(CUfunction f, int grid_width,
@@ -7128,8 +7542,7 @@ CUresult CUDAAPI cuLaunchGridAsync(CUfunction f, int grid_width,
   if (g_debug_execution >= 3) {
     announce_call(__my_func__);
   }
-  printf("WARNING: this function has not been implemented yet %s\n", __my_func__);
-  return CUDA_SUCCESS;
+  return driver_legacy_launch(f, grid_width, grid_height, hStream);
 }
 
 CUresult CUDAAPI cuParamSetTexRef(CUfunction hfunc, int texunit,
@@ -7137,8 +7550,8 @@ CUresult CUDAAPI cuParamSetTexRef(CUfunction hfunc, int texunit,
   if (g_debug_execution >= 3) {
     announce_call(__my_func__);
   }
-  printf("WARNING: this function has not been implemented yet %s\n", __my_func__);
-  return CUDA_SUCCESS;
+  if (!hfunc || texunit < 0 || !hTexRef) return CUDA_ERROR_INVALID_VALUE;
+  return CUDA_ERROR_NOT_SUPPORTED;
 }
 /** @} */ /* END CUDA_EXEC_DEPRECATED */
 
@@ -7567,8 +7980,8 @@ CUresult CUDAAPI cuGraphicsUnregisterResource(CUgraphicsResource resource) {
   if (g_debug_execution >= 3) {
     announce_call(__my_func__);
   }
-  printf("WARNING: this function has not been implemented yet %s\n", __my_func__);
-  return CUDA_SUCCESS;
+  (void)resource;
+  return CUDA_ERROR_INVALID_HANDLE;
 }
 
 CUresult CUDAAPI cuGraphicsSubResourceGetMappedArray(
@@ -7577,8 +7990,10 @@ CUresult CUDAAPI cuGraphicsSubResourceGetMappedArray(
   if (g_debug_execution >= 3) {
     announce_call(__my_func__);
   }
-  printf("WARNING: this function has not been implemented yet %s\n", __my_func__);
-  return CUDA_SUCCESS;
+  (void)resource; (void)arrayIndex; (void)mipLevel;
+  if (!pArray) return CUDA_ERROR_INVALID_VALUE;
+  *pArray = nullptr;
+  return CUDA_ERROR_INVALID_HANDLE;
 }
 
 #if CUDART_VERSION >= 5000
@@ -7588,8 +8003,10 @@ CUresult CUDAAPI cuGraphicsResourceGetMappedMipmappedArray(
   if (g_debug_execution >= 3) {
     announce_call(__my_func__);
   }
-  printf("WARNING: this function has not been implemented yet %s\n", __my_func__);
-  return CUDA_SUCCESS;
+  (void)resource;
+  if (!pMipmappedArray) return CUDA_ERROR_INVALID_VALUE;
+  *pMipmappedArray = nullptr;
+  return CUDA_ERROR_INVALID_HANDLE;
 }
 
 #endif /* CUDART_VERSION >= 5000 */
@@ -7600,8 +8017,11 @@ CUresult CUDAAPI cuGraphicsResourceGetMappedPointer(
   if (g_debug_execution >= 3) {
     announce_call(__my_func__);
   }
-  printf("WARNING: this function has not been implemented yet %s\n", __my_func__);
-  return CUDA_SUCCESS;
+  (void)resource;
+  if (!pDevPtr || !pSize) return CUDA_ERROR_INVALID_VALUE;
+  *pDevPtr = 0;
+  *pSize = 0;
+  return CUDA_ERROR_INVALID_HANDLE;
 }
 #endif /* CUDART_VERSION >= 3020 */
 
@@ -7610,8 +8030,8 @@ CUresult CUDAAPI cuGraphicsResourceSetMapFlags(CUgraphicsResource resource,
   if (g_debug_execution >= 3) {
     announce_call(__my_func__);
   }
-  printf("WARNING: this function has not been implemented yet %s\n", __my_func__);
-  return CUDA_SUCCESS;
+  (void)resource;
+  return CUDA_ERROR_INVALID_HANDLE;
 }
 
 CUresult CUDAAPI cuGraphicsMapResources(unsigned int count,
@@ -7620,18 +8040,22 @@ CUresult CUDAAPI cuGraphicsMapResources(unsigned int count,
   if (g_debug_execution >= 3) {
     announce_call(__my_func__);
   }
-  printf("WARNING: this function has not been implemented yet %s\n", __my_func__);
-  return CUDA_SUCCESS;
+  (void)hStream;
+  if (count == 0) return CUDA_SUCCESS;
+  if (!resources) return CUDA_ERROR_INVALID_VALUE;
+  return CUDA_ERROR_INVALID_HANDLE;
 }
 
 CUresult CUDAAPI cuGraphicsUnmapResources(unsigned int count,
-                                          CUgraphicsResource *resources,
-                                          CUstream hStream) {
+                                        CUgraphicsResource *resources,
+                                        CUstream hStream) {
   if (g_debug_execution >= 3) {
     announce_call(__my_func__);
   }
-  printf("WARNING: this function has not been implemented yet %s\n", __my_func__);
-  return CUDA_SUCCESS;
+  (void)hStream;
+  if (count == 0) return CUDA_SUCCESS;
+  if (!resources) return CUDA_ERROR_INVALID_VALUE;
+  return CUDA_ERROR_INVALID_HANDLE;
 }
 
 /** @} */ /* END CUDA_GRAPHICS */
@@ -8455,11 +8879,9 @@ extern "C" CUresult CUDAAPI cuLaunchKernel_ptsz(
     unsigned int gridDimZ, unsigned int blockDimX, unsigned int blockDimY,
     unsigned int blockDimZ, unsigned int sharedMemBytes, CUstream hStream,
     void **kernelParams, void **extra) {
-  if (g_debug_execution >= 3) {
-    announce_call(__my_func__);
-  }
-  printf("WARNING: this function has not been implemented yet %s\n", __my_func__);
-  return CUDA_SUCCESS;
+  return cuLaunchKernel(f, gridDimX, gridDimY, gridDimZ, blockDimX, blockDimY,
+                        blockDimZ, sharedMemBytes, hStream, kernelParams,
+                        extra);
 }
 extern "C" CUresult CUDAAPI cuEventRecord_ptsz(CUevent hEvent,
                                                CUstream hStream) {
@@ -8473,30 +8895,18 @@ extern "C" CUresult CUDAAPI cuStreamWriteValue32_ptsz(CUstream stream,
                                                       CUdeviceptr addr,
                                                       cuuint32_t value,
                                                       unsigned int flags) {
-  if (g_debug_execution >= 3) {
-    announce_call(__my_func__);
-  }
-  printf("WARNING: this function has not been implemented yet %s\n", __my_func__);
-  return CUDA_SUCCESS;
+  return cuStreamWriteValue32(stream, addr, value, flags);
 }
 extern "C" CUresult CUDAAPI cuStreamWaitValue32_ptsz(CUstream stream,
                                                      CUdeviceptr addr,
                                                      cuuint32_t value,
                                                      unsigned int flags) {
-  if (g_debug_execution >= 3) {
-    announce_call(__my_func__);
-  }
-  printf("WARNING: this function has not been implemented yet %s\n", __my_func__);
-  return CUDA_SUCCESS;
+  return cuStreamWaitValue32(stream, addr, value, flags);
 }
 extern "C" CUresult CUDAAPI cuStreamBatchMemOp_ptsz(
     CUstream stream, unsigned int count, CUstreamBatchMemOpParams *paramArray,
     unsigned int flags) {
-  if (g_debug_execution >= 3) {
-    announce_call(__my_func__);
-  }
-  printf("WARNING: this function has not been implemented yet %s\n", __my_func__);
-  return CUDA_SUCCESS;
+  return cuStreamBatchMemOp(stream, count, paramArray, flags);
 }
 extern "C" CUresult CUDAAPI cuStreamGetPriority_ptsz(CUstream hStream,
                                                      int *priority) {
@@ -8529,11 +8939,7 @@ extern "C" CUresult CUDAAPI cuStreamAddCallback_ptsz(CUstream hStream,
                                                      CUstreamCallback callback,
                                                      void *userData,
                                                      unsigned int flags) {
-  if (g_debug_execution >= 3) {
-    announce_call(__my_func__);
-  }
-  printf("WARNING: this function has not been implemented yet %s\n", __my_func__);
-  return CUDA_SUCCESS;
+  return cuStreamAddCallback(hStream, callback, userData, flags);
 }
 
 extern "C" CUresult CUDAAPI cuStreamSynchronize_ptsz(CUstream hStream) {
@@ -8564,31 +8970,19 @@ extern "C" CUresult CUDAAPI cuStreamAttachMemAsync_ptsz(CUstream hStream,
 
 extern "C" CUresult CUDAAPI cuGraphicsMapResources_ptsz(
     unsigned int count, CUgraphicsResource *resources, CUstream hStream) {
-  if (g_debug_execution >= 3) {
-    announce_call(__my_func__);
-  }
-  printf("WARNING: this function has not been implemented yet %s\n", __my_func__);
-  return CUDA_SUCCESS;
+  return cuGraphicsMapResources(count, resources, hStream);
 }
 
 extern "C" CUresult CUDAAPI cuGraphicsUnmapResources_ptsz(
     unsigned int count, CUgraphicsResource *resources, CUstream hStream) {
-  if (g_debug_execution >= 3) {
-    announce_call(__my_func__);
-  }
-  printf("WARNING: this function has not been implemented yet %s\n", __my_func__);
-  return CUDA_SUCCESS;
+  return cuGraphicsUnmapResources(count, resources, hStream);
 }
 
 extern "C" CUresult CUDAAPI cuMemPrefetchAsync_ptsz(CUdeviceptr devPtr,
                                                     size_t count,
                                                     CUdevice dstDevice,
                                                     CUstream hStream) {
-  if (g_debug_execution >= 3) {
-    announce_call(__my_func__);
-  }
-  printf("WARNING: this function has not been implemented yet %s\n", __my_func__);
-  return CUDA_SUCCESS;
+  return cuMemPrefetchAsync(devPtr, count, dstDevice, hStream);
 }
 
 extern "C" {
@@ -8784,7 +9178,9 @@ __host__ cudaError_t CUDARTAPI cudaGetDriverEntryPointByVersion(
 }
 
 __host__ cudaError_t CUDARTAPI cudaHostUnregister(void *ptr) {
-  cuda_error_not_impl;
+  CUresult r = cuMemHostUnregister(ptr);
+  return g_last_cudaError =
+             r == CUDA_SUCCESS ? cudaSuccess : cudaErrorInvalidValue;
 }
 
 __host__ cudaError_t CUDARTAPI cudaLaunchKernelExC(
