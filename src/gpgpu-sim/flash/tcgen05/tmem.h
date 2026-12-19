@@ -80,6 +80,18 @@ public:
   std::vector<uint16_t>
   read_matrix_packed_u16(const tcgen05_tmem_scope_t &scope, uint32_t address,
                          uint32_t rows, uint32_t columns) const;
+  // Scattered single-word accesses at encoded TMEM addresses, for the
+  // datapath-layout cell maps (D / A / sparsity metadata).
+  void write_cells(const tcgen05_tmem_scope_t &scope,
+                   const std::vector<uint32_t> &addresses,
+                   const std::vector<uint32_t> &values);
+  std::vector<uint32_t>
+  read_cells(const tcgen05_tmem_scope_t &scope,
+             const std::vector<uint32_t> &addresses) const;
+  // tcgen05.shift.down: the 32-byte (8-column) row elements of the
+  // 32-lane block at the given address shift down one lane; lane 0 is
+  // zero-filled (PTX leaves it unspecified).
+  void shift_down(const tcgen05_tmem_scope_t &scope, uint32_t address);
 
   void clear_cta(unsigned sm_id, unsigned cta_id);
   void reset();
