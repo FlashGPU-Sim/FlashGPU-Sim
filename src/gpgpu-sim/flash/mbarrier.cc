@@ -203,8 +203,9 @@ bool mbarrier_manager_t::try_wait(gpgpu_sim *gpu,
   if (test_wait(gpu, thread_index, addr, parity))
     return true;
   auto *mbarrier = get_mbarrier(thread_index.sw_cta_id, addr);
-  if (mbarrier && mbarrier->m_pending_arrival_count == 0 &&
-      mbarrier->m_tx_count == 0 && (mbarrier->m_phase & 1) == parity) {
+  if (mbarrier && !mbarrier->m_completion_held &&
+      mbarrier->m_pending_arrival_count == 0 && mbarrier->m_tx_count == 0 &&
+      (mbarrier->m_phase & 1) == parity) {
     std::set<int> released = try_advance(gpu, thread_index, mbarrier);
     if (released_on_advance)
       released_on_advance->insert(released.begin(), released.end());
@@ -222,9 +223,18 @@ void mbarrier_manager_t::enqueue_wait(const thread_index_t &thread_index,
 }
 
 std::set<int> mbarrier_manager_t::try_advance(
-    gpgpu_sim *gpu, const thread_index_t &thread_index, mbarrier_t *mbarrier) {
+    gpgpu_sim *gpu, const thread_index_t &thread_index, mbarrier_t *mbarrier,
+    bool allow_complete) {
 
+  if (!allow_complete) {
+    // arrive.noComplete drained the arrivals: hold the phase open until
+    // a completing operation, even if the tx count is already zero.
+    if (mbarrier->m_pending_arrival_count == 0)
+      mbarrier->m_completion_held = true;
+    return {};
+  }
   if (mbarrier->m_pending_arrival_count == 0 && mbarrier->m_tx_count == 0) {
+    mbarrier->m_completion_held = false;
     // Release all waiting warps.
     std::set<int> released_warps = mbarrier->m_waiting_warps;
     mbarrier->m_waiting_warps.clear();
@@ -301,7 +311,8 @@ mbarrier_manager_t::take_satisfied_remote_waiters(int sw_cta_id,
 
 std::set<int> mbarrier_manager_t::arrive(gpgpu_sim *gpu,
                                          const thread_index_t &thread_index,
-                                         uint64_t addr, int arrival_count) {
+                                         uint64_t addr, int arrival_count,
+                                         bool no_complete, bool drop) {
   auto key = std::make_pair(thread_index.sw_cta_id, addr);
   auto it = addr_to_mbarrier_map.find(key);
   if (it == addr_to_mbarrier_map.end()) {
@@ -327,12 +338,17 @@ std::set<int> mbarrier_manager_t::arrive(gpgpu_sim *gpu,
       (unsigned)addr, arrival_count, mbarrier->m_pending_arrival_count,
       mbarrier->m_expected_count, mbarrier->m_tx_count);
 
+  if (drop) {
+    // arrive_drop also lowers the expected count for later phases.
+    mbarrier->m_expected_count =
+        std::max(1, mbarrier->m_expected_count - arrival_count);
+  }
   if (arrival_count >= mbarrier->m_pending_arrival_count) {
     mbarrier->m_pending_arrival_count = 0;
   } else {
     mbarrier->m_pending_arrival_count -= arrival_count;
   }
-  return try_advance(gpu, thread_index, mbarrier);
+  return try_advance(gpu, thread_index, mbarrier, !no_complete);
 }
 
 void mbarrier_manager_t::prepare_async_arrival(
@@ -387,6 +403,7 @@ mbarrier_manager_t::complete_tx(gpgpu_sim *gpu,
   // PTX tx-count is signed: completion may precede expect_tx. Clamping at
   // zero loses that credit and can strand a later arrive.expect_tx phase.
   mbarrier->m_tx_count -= completed_tx_count;
+  mbarrier->m_completion_held = false;
   return try_advance(gpu, thread_index, mbarrier);
 }
 
@@ -447,7 +464,7 @@ parse_mbarrier_arrive_expect_tx_options(const ptx_instruction *pI) {
   bool is_arrive = false;
   bool is_expect_tx = false;
   for (auto op : pI->get_options()) {
-    if (op == ARRIVE_OPTION) {
+    if (op == ARRIVE_OPTION || op == ARRIVE_DROP_OPTION) {
       is_arrive = true;
     }
     if (op == EXPECT_TX_OPTION) {
@@ -691,6 +708,25 @@ void handle_mbarrier_inst(const ptx_instruction *pIin,
     // wait state.  Writing a provisional value here would let functional and
     // timing state disagree.
 
+  } else if (bar_op == TEST_WAIT_OPTION) {
+    // mbarrier.test_wait{.parity} pred, [addr], parityOrState:
+    // non-blocking phase query; the state form's token encodes the
+    // phase generation in its low bits, so parity is bit 0.
+    assert(pI->get_num_operands() == 3);
+    uint64_t raw_addr = get_mbar_addr(pI->src1());
+    uint32_t parity;
+    if (pI->parity_op()) {
+      parity = get_u32_value(pI->src2()) & 1;
+    } else {
+      parity = static_cast<uint32_t>(
+                   thread->get_operand_value(pI->src2(), pI->src2(), U64_TYPE,
+                                             thread, 0)
+                       .u64) &
+               1;
+    }
+    resolve_and_fill_mbar_info(raw_addr, (unsigned)-1, parity != 0);
+    assert(!pI->get_mbarrier_info(laneid).is_remote &&
+           "mbarrier.test_wait is only valid on shared::cta");
   } else if (bar_op == COMPLETE_TX_OPTION) {
 
     assert(pI->get_num_operands() == 2);
@@ -761,6 +797,14 @@ void handle_mbarrier_inst(const ptx_instruction *pIin,
           "arrival_count %u\n",
           ctaid, hw_tid, laneid, (unsigned long long)raw_addr, arrival_count);
       resolve_and_fill_mbar_info(raw_addr, arrival_count, false);
+      {
+        inst_t::mbarrier_info_t info = pI->get_mbarrier_info(laneid);
+        for (int option : pI->get_options()) {
+          info.no_complete |= option == NOCOMPLETE_OPTION;
+          info.arrive_drop |= option == ARRIVE_DROP_OPTION;
+        }
+        pI->set_mbarrier_info(laneid, info);
+      }
 
     } else if (is_expect_tx) {
       assert(pI->get_num_operands() == 2);
@@ -1414,10 +1458,48 @@ void barrier_set_t::warp_reaches_mbarrier_ptx(unsigned cta_id, unsigned warp_id,
       if (!is_valid_mbarrier_info(mbar_info))
         continue;
 
+      if (mbar_info.has_cta_mask) {
+        // tcgen05.commit.multicast::cluster: arrive-one on the mbarrier
+        // at the same shared offset in every CTA selected by ctaMask
+        // (bit = cluster rank), including the issuer when selected.
+        flash_gpgpu_sim::for_each_tb_cluster_peer(
+            m_shader, cta_id,
+            [&](shader_core_ctx *peer, unsigned slot) {
+              peer->remote_mbarrier_arrive(slot, mbar_info.bar_id, 1);
+            },
+            /*include_issuer=*/true, /*use_mask=*/true,
+            mbar_info.cta_mask);
+        return;
+      }
       auto released_warps = m_mbarrier_manager.arrive(
           m_shader->get_gpu(), thread_index, mbar_info.bar_id, 1);
       notify_mbarrier_phase_change(released_warps);
       return;
+    }
+    return;
+  }
+
+  if (pI->barrier_op() == TEST_WAIT_OPTION) {
+    // Non-blocking: resolve every lane against the current phase and
+    // write the predicate immediately; never park or register a waiter.
+    for (unsigned lane = 0; lane < m_shader->get_config()->warp_size;
+         lane++) {
+      if (!active_mask.test(lane))
+        continue;
+      const auto &mbar_info = dynamic_inst->get_mbarrier_info(lane);
+      if (!is_valid_mbarrier_info(mbar_info))
+        continue;
+      const bool complete = m_mbarrier_manager.test_wait(
+          m_shader->get_gpu(), thread_index, mbar_info.bar_id,
+          mbar_info.bar_parity ? 1 : 0);
+      ptx_thread_info *thread =
+          m_shader->get_thread_info()[warp_id *
+                                          m_shader->get_config()->warp_size +
+                                      lane];
+      ptx_reg_t pred;
+      pred.pred = complete ? 0 : 1;  // PTXPlus: 0 = true, 1 = false
+      thread->set_operand_value(pI->dst(), pred, PRED_TYPE, thread,
+                                const_cast<ptx_instruction *>(pI));
     }
     return;
   }
@@ -1776,8 +1858,20 @@ void barrier_set_t::warp_reaches_mbarrier_ptx(unsigned cta_id, unsigned warp_id,
         notify_remote_waiters(cta_id, addr);
 
       } else if (is_arrive) {
+        // State token: phase generation captured before the arrive, so
+        // mbarrier.test_wait on it reports this phase's completion.
+        if (auto *barrier =
+                m_mbarrier_manager.get_mbarrier(logical_cta_id, addr)) {
+          ptx_thread_info *thread =
+              m_shader->get_thread_info()[warp_id * warp_size + lane];
+          ptx_reg_t token;
+          token.u64 = static_cast<uint64_t>(barrier->m_phase);
+          thread->set_operand_value(pI->dst(), token, U64_TYPE, thread,
+                                    const_cast<ptx_instruction *>(pI));
+        }
         auto released_warps = m_mbarrier_manager.arrive(
-            m_shader->get_gpu(), thread_index, addr, count);
+            m_shader->get_gpu(), thread_index, addr, count,
+            mbar_info.no_complete, mbar_info.arrive_drop);
         notify_mbarrier_phase_change(released_warps);
         release_warps(released_warps);
         notify_remote_waiters(cta_id, addr);

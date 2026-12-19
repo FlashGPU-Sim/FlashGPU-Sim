@@ -956,6 +956,7 @@ public:
       MBARRIER_INVALID = 0,
       MBARRIER_INIT,
       MBARRIER_TRY_WAIT,
+      MBARRIER_TEST_WAIT,
       MBARRIER_COMPLETE_TX,
       MBARRIER_ARRIVE_EXPECT_TX,
       MBARRIER_INVAL,
@@ -1168,6 +1169,11 @@ public:
     bool is_remote = false;
     unsigned remote_cid = 0;
     unsigned remote_hw_cta = 0;
+    // mbarrier.arrive modifiers and tcgen05.commit multicast mask.
+    bool no_complete = false;
+    bool arrive_drop = false;
+    bool has_cta_mask = false;
+    uint16_t cta_mask = 0;
 
     void reset() {
       bar_id = (unsigned)-1;
@@ -1178,6 +1184,10 @@ public:
       is_remote = false;
       remote_cid = 0;
       remote_hw_cta = 0;
+      no_complete = false;
+      arrive_drop = false;
+      has_cta_mask = false;
+      cta_mask = 0;
     }
   };
   void set_mbarrier_info(int laneid, const mbarrier_info_t &info) {
