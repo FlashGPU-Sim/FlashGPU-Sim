@@ -1,6 +1,7 @@
 // CUDA Graphs: stream capture, explicit construction, instantiation,
-// repeated launch, dependencies, exec update, fork/join capture, and
-// fail-closed behavior for unsupported nodes / capture-unsafe calls.
+// repeated launch, dependencies, exec update, fork/join capture,
+// conditional nodes (IF/ELSE/WHILE/SWITCH, nested, captured bodies),
+// and fail-closed behavior for unsupported nodes / capture-unsafe calls.
 #include <cuda_runtime.h>
 #include <gtest/gtest.h>
 
@@ -21,6 +22,50 @@ __global__ void scale_kernel(int *data, int factor, int n) {
 
 __global__ void sum_kernel(const int *a, const int *b, int *out) {
   if (threadIdx.x == 0) *out = a[0] + b[0];
+}
+
+__global__ void set_conditional_kernel(cudaGraphConditionalHandle handle,
+                                       const int *value) {
+  if (threadIdx.x == 0)
+    cudaGraphSetConditional(handle, static_cast<unsigned int>(*value));
+}
+
+__global__ void decrement_and_set_kernel(cudaGraphConditionalHandle handle,
+                                         int *counter) {
+  if (threadIdx.x == 0) {
+    *counter -= 1;
+    cudaGraphSetConditional(handle, *counter > 0 ? 1u : 0u);
+  }
+}
+
+// Add a 1-block kernel node; `args` are deep-copied by the graph layer.
+cudaError_t add_kernel_node(cudaGraph_t graph, cudaGraphNode_t *node,
+                            const cudaGraphNode_t *deps, size_t num_deps,
+                            void *func, void **args, int block) {
+  cudaKernelNodeParams params{};
+  params.func = func;
+  params.gridDim = dim3(1);
+  params.blockDim = dim3(block);
+  params.kernelParams = args;
+  return cudaGraphAddKernelNode(node, graph, deps, num_deps, &params);
+}
+
+cudaError_t add_conditional_node(cudaGraph_t graph, cudaGraphNode_t *node,
+                                 const cudaGraphNode_t *deps,
+                                 size_t num_deps,
+                                 cudaGraphConditionalHandle handle,
+                                 cudaGraphConditionalNodeType type,
+                                 unsigned int size,
+                                 cudaGraphNodeParams *params_out) {
+  cudaGraphNodeParams params{};
+  params.type = cudaGraphNodeTypeConditional;
+  params.conditional.handle = handle;
+  params.conditional.type = type;
+  params.conditional.size = size;
+  cudaError_t error =
+      cudaGraphAddNode(node, graph, deps, num_deps, &params);
+  if (params_out) *params_out = params;
+  return error;
 }
 
 int g_host_calls = 0;
@@ -362,10 +407,11 @@ TEST(CudaGraphs, UnsupportedNodesAndCaptureInvalidation) {
   // Unsupported node kinds fail closed.
   ASSERT_EQ(cudaGraphCreate(&graph, 0), cudaSuccess);
   cudaGraphNode_t node;
+  // A conditional node without a valid handle is rejected.
   cudaGraphNodeParams conditional{};
   conditional.type = cudaGraphNodeTypeConditional;
   EXPECT_EQ(cudaGraphAddNode(&node, graph, nullptr, 0, &conditional),
-            (cudaError_t)801);
+            cudaErrorInvalidValue);
   cudaMemAllocNodeParams alloc_params{};
   EXPECT_EQ(cudaGraphAddMemAllocNode(&node, graph, nullptr, 0,
                                      &alloc_params),
@@ -459,6 +505,424 @@ TEST(CudaGraphs, MemsetAndMemcpyNodes) {
   EXPECT_NE(std::strstr(buffer, "memset"), nullptr);
 
   EXPECT_EQ(cudaGraphExecDestroy(exec), cudaSuccess);
+  EXPECT_EQ(cudaGraphDestroy(graph), cudaSuccess);
+  EXPECT_EQ(cudaStreamDestroy(stream), cudaSuccess);
+}
+
+TEST(CudaGraphs, ConditionalIfElseSetFromDevice) {
+  cudaStream_t stream;
+  ASSERT_EQ(cudaStreamCreate(&stream), cudaSuccess);
+  DeviceBuffer device(0), flag(1);
+
+  cudaGraph_t graph;
+  ASSERT_EQ(cudaGraphCreate(&graph, 0), cudaSuccess);
+  cudaGraphConditionalHandle handle;
+  ASSERT_EQ(cudaGraphConditionalHandleCreate(&handle, graph), cudaSuccess);
+  EXPECT_NE(handle, 0ull);
+
+  void *set_args[] = {&handle, &flag.ptr};
+  cudaGraphNode_t set_node;
+  ASSERT_EQ(add_kernel_node(graph, &set_node, nullptr, 0,
+                            (void *)set_conditional_kernel, set_args, 1),
+            cudaSuccess);
+  cudaGraphNode_t cond_node;
+  cudaGraphNodeParams cond_params{};
+  ASSERT_EQ(add_conditional_node(graph, &cond_node, &set_node, 1, handle,
+                                 cudaGraphCondTypeIf, 2, &cond_params),
+            cudaSuccess);
+  cudaGraphNodeType type;
+  ASSERT_EQ(cudaGraphNodeGetType(cond_node, &type), cudaSuccess);
+  EXPECT_EQ(type, cudaGraphNodeTypeConditional);
+  ASSERT_NE(cond_params.conditional.phGraph_out, nullptr);
+  cudaGraph_t then_body = cond_params.conditional.phGraph_out[0];
+  cudaGraph_t else_body = cond_params.conditional.phGraph_out[1];
+  ASSERT_NE(then_body, nullptr);
+  ASSERT_NE(else_body, nullptr);
+  EXPECT_NE(then_body, else_body);
+
+  int n = kN;
+  int then_delta = 10, else_delta = 100;
+  void *then_args[] = {&device.ptr, &then_delta, &n};
+  void *else_args[] = {&device.ptr, &else_delta, &n};
+  cudaGraphNode_t body_node;
+  ASSERT_EQ(add_kernel_node(then_body, &body_node, nullptr, 0,
+                            (void *)add_kernel, then_args, kN),
+            cudaSuccess);
+  ASSERT_EQ(add_kernel_node(else_body, &body_node, nullptr, 0,
+                            (void *)add_kernel, else_args, kN),
+            cudaSuccess);
+
+  cudaGraphExec_t exec;
+  ASSERT_EQ(cudaGraphInstantiate(&exec, graph, 0), cudaSuccess);
+
+  // flag == 1: then-body runs.
+  ASSERT_EQ(cudaGraphLaunch(exec, stream), cudaSuccess);
+  ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+  for (int v : device.read()) EXPECT_EQ(v, 10);
+
+  // flag == 0: else-body runs.
+  int zero = 0;
+  ASSERT_EQ(cudaMemcpy(flag.ptr, &zero, sizeof(int),
+                       cudaMemcpyHostToDevice),
+            cudaSuccess);
+  ASSERT_EQ(cudaGraphLaunch(exec, stream), cudaSuccess);
+  ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+  for (int v : device.read()) EXPECT_EQ(v, 110);
+
+  // Disabling the conditional node skips both bodies.
+  ASSERT_EQ(cudaGraphNodeSetEnabled(exec, cond_node, 0), cudaSuccess);
+  ASSERT_EQ(cudaGraphLaunch(exec, stream), cudaSuccess);
+  ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+  for (int v : device.read()) EXPECT_EQ(v, 110);
+  ASSERT_EQ(cudaGraphNodeSetEnabled(exec, cond_node, 1), cudaSuccess);
+
+  EXPECT_EQ(cudaGraphExecDestroy(exec), cudaSuccess);
+  EXPECT_EQ(cudaGraphDestroy(graph), cudaSuccess);
+  EXPECT_EQ(cudaStreamDestroy(stream), cudaSuccess);
+}
+
+TEST(CudaGraphs, ConditionalWhileLoopWithDefault) {
+  cudaStream_t stream;
+  ASSERT_EQ(cudaStreamCreate(&stream), cudaSuccess);
+  DeviceBuffer device(0), counter(5);
+
+  cudaGraph_t graph;
+  ASSERT_EQ(cudaGraphCreate(&graph, 0), cudaSuccess);
+  cudaGraphConditionalHandle handle;
+  ASSERT_EQ(cudaGraphConditionalHandleCreate(&handle, graph, 1,
+                                             cudaGraphCondAssignDefault),
+            cudaSuccess);
+  cudaGraphNode_t cond_node;
+  cudaGraphNodeParams cond_params{};
+  ASSERT_EQ(add_conditional_node(graph, &cond_node, nullptr, 0, handle,
+                                 cudaGraphCondTypeWhile, 1, &cond_params),
+            cudaSuccess);
+  cudaGraph_t body = cond_params.conditional.phGraph_out[0];
+  int n = kN;
+  int delta = 1;
+  void *add_args[] = {&device.ptr, &delta, &n};
+  cudaGraphNode_t add_node, dec_node;
+  ASSERT_EQ(add_kernel_node(body, &add_node, nullptr, 0,
+                            (void *)add_kernel, add_args, kN),
+            cudaSuccess);
+  void *dec_args[] = {&handle, &counter.ptr};
+  ASSERT_EQ(add_kernel_node(body, &dec_node, &add_node, 1,
+                            (void *)decrement_and_set_kernel, dec_args, 1),
+            cudaSuccess);
+
+  cudaGraphExec_t exec;
+  ASSERT_EQ(cudaGraphInstantiate(&exec, graph, 0), cudaSuccess);
+  ASSERT_EQ(cudaGraphLaunch(exec, stream), cudaSuccess);
+  ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+  for (int v : device.read()) EXPECT_EQ(v, 5);
+  EXPECT_EQ(counter.read()[0], 0);
+
+  // Default is re-applied on the next launch, so the loop runs again
+  // once the counter is reset.
+  int three = 3;
+  ASSERT_EQ(cudaMemcpy(counter.ptr, &three, sizeof(int),
+                       cudaMemcpyHostToDevice),
+            cudaSuccess);
+  ASSERT_EQ(cudaGraphLaunch(exec, stream), cudaSuccess);
+  ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+  for (int v : device.read()) EXPECT_EQ(v, 8);
+  EXPECT_EQ(counter.read()[0], 0);
+
+  EXPECT_EQ(cudaGraphExecDestroy(exec), cudaSuccess);
+  EXPECT_EQ(cudaGraphDestroy(graph), cudaSuccess);
+  EXPECT_EQ(cudaStreamDestroy(stream), cudaSuccess);
+}
+
+TEST(CudaGraphs, ConditionalWhileDefaultZeroSkipsBody) {
+  cudaStream_t stream;
+  ASSERT_EQ(cudaStreamCreate(&stream), cudaSuccess);
+  DeviceBuffer device(7);
+
+  cudaGraph_t graph;
+  ASSERT_EQ(cudaGraphCreate(&graph, 0), cudaSuccess);
+  cudaGraphConditionalHandle handle;
+  ASSERT_EQ(cudaGraphConditionalHandleCreate(&handle, graph, 0,
+                                             cudaGraphCondAssignDefault),
+            cudaSuccess);
+  cudaGraphNode_t cond_node;
+  cudaGraphNodeParams cond_params{};
+  ASSERT_EQ(add_conditional_node(graph, &cond_node, nullptr, 0, handle,
+                                 cudaGraphCondTypeWhile, 1, &cond_params),
+            cudaSuccess);
+  int n = kN;
+  int delta = 1;
+  void *add_args[] = {&device.ptr, &delta, &n};
+  cudaGraphNode_t body_node;
+  ASSERT_EQ(add_kernel_node(cond_params.conditional.phGraph_out[0],
+                            &body_node, nullptr, 0, (void *)add_kernel,
+                            add_args, kN),
+            cudaSuccess);
+  cudaGraphExec_t exec;
+  ASSERT_EQ(cudaGraphInstantiate(&exec, graph, 0), cudaSuccess);
+  ASSERT_EQ(cudaGraphLaunch(exec, stream), cudaSuccess);
+  ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+  for (int v : device.read()) EXPECT_EQ(v, 7);
+
+  EXPECT_EQ(cudaGraphExecDestroy(exec), cudaSuccess);
+  EXPECT_EQ(cudaGraphDestroy(graph), cudaSuccess);
+  EXPECT_EQ(cudaStreamDestroy(stream), cudaSuccess);
+}
+
+TEST(CudaGraphs, ConditionalSwitch) {
+  cudaStream_t stream;
+  ASSERT_EQ(cudaStreamCreate(&stream), cudaSuccess);
+  DeviceBuffer device(0), selector(0);
+
+  cudaGraph_t graph;
+  ASSERT_EQ(cudaGraphCreate(&graph, 0), cudaSuccess);
+  cudaGraphConditionalHandle handle;
+  ASSERT_EQ(cudaGraphConditionalHandleCreate(&handle, graph), cudaSuccess);
+  void *set_args[] = {&handle, &selector.ptr};
+  cudaGraphNode_t set_node;
+  ASSERT_EQ(add_kernel_node(graph, &set_node, nullptr, 0,
+                            (void *)set_conditional_kernel, set_args, 1),
+            cudaSuccess);
+  cudaGraphNode_t cond_node;
+  cudaGraphNodeParams cond_params{};
+  ASSERT_EQ(add_conditional_node(graph, &cond_node, &set_node, 1, handle,
+                                 cudaGraphCondTypeSwitch, 3, &cond_params),
+            cudaSuccess);
+  int n = kN;
+  int deltas[] = {1, 10, 100};
+  for (int i = 0; i < 3; i++) {
+    void *args[] = {&device.ptr, &deltas[i], &n};
+    cudaGraphNode_t body_node;
+    ASSERT_EQ(add_kernel_node(cond_params.conditional.phGraph_out[i],
+                              &body_node, nullptr, 0, (void *)add_kernel,
+                              args, kN),
+            cudaSuccess);
+  }
+  cudaGraphExec_t exec;
+  ASSERT_EQ(cudaGraphInstantiate(&exec, graph, 0), cudaSuccess);
+
+  const int selectors[] = {0, 1, 2, 7};
+  const int expected[] = {1, 11, 111, 111};  // 7 matches no case
+  for (int i = 0; i < 4; i++) {
+    ASSERT_EQ(cudaMemcpy(selector.ptr, &selectors[i], sizeof(int),
+                         cudaMemcpyHostToDevice),
+              cudaSuccess);
+    ASSERT_EQ(cudaGraphLaunch(exec, stream), cudaSuccess);
+    ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+    for (int v : device.read()) EXPECT_EQ(v, expected[i]);
+  }
+
+  EXPECT_EQ(cudaGraphExecDestroy(exec), cudaSuccess);
+  EXPECT_EQ(cudaGraphDestroy(graph), cudaSuccess);
+  EXPECT_EQ(cudaStreamDestroy(stream), cudaSuccess);
+}
+
+TEST(CudaGraphs, ConditionalNestedAndCapturedBody) {
+  cudaStream_t stream;
+  ASSERT_EQ(cudaStreamCreate(&stream), cudaSuccess);
+  DeviceBuffer device(0), counter(3), flag(1);
+
+  // WHILE (counter) { IF (inner default 1) { device += 2 } counter-- }
+  cudaGraph_t graph;
+  ASSERT_EQ(cudaGraphCreate(&graph, 0), cudaSuccess);
+  cudaGraphConditionalHandle while_handle, if_handle;
+  ASSERT_EQ(cudaGraphConditionalHandleCreate(&while_handle, graph, 1,
+                                             cudaGraphCondAssignDefault),
+            cudaSuccess);
+  ASSERT_EQ(cudaGraphConditionalHandleCreate(&if_handle, graph, 1,
+                                             cudaGraphCondAssignDefault),
+            cudaSuccess);
+  cudaGraphNode_t while_node;
+  cudaGraphNodeParams while_params{};
+  ASSERT_EQ(add_conditional_node(graph, &while_node, nullptr, 0,
+                                 while_handle, cudaGraphCondTypeWhile, 1,
+                                 &while_params),
+            cudaSuccess);
+  cudaGraph_t while_body = while_params.conditional.phGraph_out[0];
+  cudaGraphNode_t if_node;
+  cudaGraphNodeParams if_params{};
+  ASSERT_EQ(add_conditional_node(while_body, &if_node, nullptr, 0,
+                                 if_handle, cudaGraphCondTypeIf, 1,
+                                 &if_params),
+            cudaSuccess);
+  int n = kN;
+  int delta = 2;
+  void *add_args[] = {&device.ptr, &delta, &n};
+  cudaGraphNode_t body_node;
+  ASSERT_EQ(add_kernel_node(if_params.conditional.phGraph_out[0],
+                            &body_node, nullptr, 0, (void *)add_kernel,
+                            add_args, kN),
+            cudaSuccess);
+  void *dec_args[] = {&while_handle, &counter.ptr};
+  cudaGraphNode_t dec_node;
+  ASSERT_EQ(add_kernel_node(while_body, &dec_node, &if_node, 1,
+                            (void *)decrement_and_set_kernel, dec_args, 1),
+            cudaSuccess);
+  cudaGraphExec_t exec;
+  ASSERT_EQ(cudaGraphInstantiate(&exec, graph, 0), cudaSuccess);
+  ASSERT_EQ(cudaGraphLaunch(exec, stream), cudaSuccess);
+  ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+  for (int v : device.read()) EXPECT_EQ(v, 6);
+  EXPECT_EQ(counter.read()[0], 0);
+  EXPECT_EQ(cudaGraphExecDestroy(exec), cudaSuccess);
+  EXPECT_EQ(cudaGraphDestroy(graph), cudaSuccess);
+
+  // Body populated by stream capture into the body graph.
+  ASSERT_EQ(cudaGraphCreate(&graph, 0), cudaSuccess);
+  cudaGraphConditionalHandle handle;
+  ASSERT_EQ(cudaGraphConditionalHandleCreate(&handle, graph), cudaSuccess);
+  void *set_args[] = {&handle, &flag.ptr};
+  cudaGraphNode_t set_node;
+  ASSERT_EQ(add_kernel_node(graph, &set_node, nullptr, 0,
+                            (void *)set_conditional_kernel, set_args, 1),
+            cudaSuccess);
+  cudaGraphNode_t cond_node;
+  cudaGraphNodeParams cond_params{};
+  ASSERT_EQ(add_conditional_node(graph, &cond_node, &set_node, 1, handle,
+                                 cudaGraphCondTypeIf, 1, &cond_params),
+            cudaSuccess);
+  cudaGraph_t body = cond_params.conditional.phGraph_out[0];
+  ASSERT_EQ(cudaStreamBeginCaptureToGraph(stream, body, nullptr, nullptr,
+                                          0,
+                                          cudaStreamCaptureModeRelaxed),
+            cudaSuccess);
+  add_kernel<<<1, kN, 0, stream>>>(device.ptr, 5, kN);
+  cudaGraph_t ended = nullptr;
+  ASSERT_EQ(cudaStreamEndCapture(stream, &ended), cudaSuccess);
+  EXPECT_EQ(ended, body);
+  ASSERT_EQ(cudaGraphInstantiate(&exec, graph, 0), cudaSuccess);
+  ASSERT_EQ(cudaGraphLaunch(exec, stream), cudaSuccess);
+  ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+  for (int v : device.read()) EXPECT_EQ(v, 11);
+  int zero = 0;
+  ASSERT_EQ(cudaMemcpy(flag.ptr, &zero, sizeof(int),
+                       cudaMemcpyHostToDevice),
+            cudaSuccess);
+  ASSERT_EQ(cudaGraphLaunch(exec, stream), cudaSuccess);
+  ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+  for (int v : device.read()) EXPECT_EQ(v, 11);
+
+  EXPECT_EQ(cudaGraphExecDestroy(exec), cudaSuccess);
+  EXPECT_EQ(cudaGraphDestroy(graph), cudaSuccess);
+  EXPECT_EQ(cudaStreamDestroy(stream), cudaSuccess);
+}
+
+TEST(CudaGraphs, ConditionalRestrictionsAndExecUpdate) {
+  cudaStream_t stream;
+  ASSERT_EQ(cudaStreamCreate(&stream), cudaSuccess);
+  DeviceBuffer device(0);
+
+  cudaGraph_t graph;
+  ASSERT_EQ(cudaGraphCreate(&graph, 0), cudaSuccess);
+  // Bad handle-creation arguments.
+  EXPECT_EQ(cudaGraphConditionalHandleCreate(nullptr, graph),
+            cudaErrorInvalidValue);
+  cudaGraphConditionalHandle handle;
+  EXPECT_EQ(cudaGraphConditionalHandleCreate(&handle, graph, 0, 0x8000),
+            cudaErrorInvalidValue);
+  ASSERT_EQ(cudaGraphConditionalHandleCreate(&handle, graph, 1,
+                                             cudaGraphCondAssignDefault),
+            cudaSuccess);
+
+  // Invalid conditional shapes leave the graph unchanged.
+  cudaGraphNode_t node;
+  EXPECT_EQ(add_conditional_node(graph, &node, nullptr, 0, handle,
+                                 cudaGraphCondTypeWhile, 2, nullptr),
+            cudaErrorInvalidValue);
+  EXPECT_EQ(add_conditional_node(graph, &node, nullptr, 0, handle,
+                                 cudaGraphCondTypeIf, 3, nullptr),
+            cudaErrorInvalidValue);
+  EXPECT_EQ(add_conditional_node(graph, &node, nullptr, 0, handle,
+                                 cudaGraphCondTypeSwitch, 0, nullptr),
+            cudaErrorInvalidValue);
+  size_t num_nodes = 99;
+  ASSERT_EQ(cudaGraphGetNodes(graph, nullptr, &num_nodes), cudaSuccess);
+  EXPECT_EQ(num_nodes, 0u);
+
+  cudaGraphNodeParams cond_params{};
+  ASSERT_EQ(add_conditional_node(graph, &node, nullptr, 0, handle,
+                                 cudaGraphCondTypeIf, 1, &cond_params),
+            cudaSuccess);
+  cudaGraph_t body = cond_params.conditional.phGraph_out[0];
+  // The same handle cannot drive a second conditional node.
+  cudaGraphNode_t second;
+  EXPECT_EQ(add_conditional_node(graph, &second, nullptr, 0, handle,
+                                 cudaGraphCondTypeIf, 1, nullptr),
+            cudaErrorInvalidValue);
+  // Body graphs are owned by the node.
+  EXPECT_EQ(cudaGraphDestroy(body), cudaErrorInvalidValue);
+  // Host nodes are not allowed inside a conditional body.
+  int host_add = 1;
+  cudaHostNodeParams host_params{host_fn, &host_add};
+  EXPECT_NE(cudaGraphAddHostNode(&second, body, nullptr, 0, &host_params),
+            cudaSuccess);
+  // Conditional node parameters cannot be changed after creation.
+  EXPECT_EQ(cudaGraphNodeSetParams(node, &cond_params), (cudaError_t)801);
+
+  int n = kN;
+  int delta = 4;
+  void *add_args[] = {&device.ptr, &delta, &n};
+  cudaGraphNode_t body_node;
+  ASSERT_EQ(add_kernel_node(body, &body_node, nullptr, 0,
+                            (void *)add_kernel, add_args, kN),
+            cudaSuccess);
+
+  // A conditional graph cannot be cloned or used as a child graph.
+  cudaGraph_t clone = nullptr;
+  EXPECT_NE(cudaGraphClone(&clone, graph), cudaSuccess);
+  cudaGraph_t parent;
+  ASSERT_EQ(cudaGraphCreate(&parent, 0), cudaSuccess);
+  cudaGraphNode_t child_node;
+  EXPECT_NE(cudaGraphAddChildGraphNode(&child_node, parent, nullptr, 0,
+                                       graph),
+            cudaSuccess);
+  EXPECT_EQ(cudaGraphDestroy(parent), cudaSuccess);
+
+  cudaGraphExec_t exec;
+  ASSERT_EQ(cudaGraphInstantiate(&exec, graph, 0), cudaSuccess);
+  // Only one live instantiation.
+  cudaGraphExec_t exec2 = nullptr;
+  EXPECT_NE(cudaGraphInstantiate(&exec2, graph, 0), cudaSuccess);
+  EXPECT_EQ(exec2, nullptr);
+
+  ASSERT_EQ(cudaGraphLaunch(exec, stream), cudaSuccess);
+  ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+  for (int v : device.read()) EXPECT_EQ(v, 4);
+
+  // Exec update with a changed body kernel parameter.
+  delta = 6;
+  cudaKernelNodeParams params{};
+  params.func = (void *)add_kernel;
+  params.gridDim = dim3(1);
+  params.blockDim = dim3(kN);
+  params.kernelParams = add_args;
+  ASSERT_EQ(cudaGraphKernelNodeSetParams(body_node, &params), cudaSuccess);
+  cudaGraphExecUpdateResultInfo update_info{};
+  ASSERT_EQ(cudaGraphExecUpdate(exec, graph, &update_info), cudaSuccess);
+  EXPECT_EQ(update_info.result, cudaGraphExecUpdateSuccess);
+  ASSERT_EQ(cudaGraphLaunch(exec, stream), cudaSuccess);
+  ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+  for (int v : device.read()) EXPECT_EQ(v, 10);
+
+  // Topology change inside the body is rejected.
+  cudaGraphNode_t extra;
+  ASSERT_EQ(cudaGraphAddEmptyNode(&extra, body, &body_node, 1),
+            cudaSuccess);
+  EXPECT_NE(cudaGraphExecUpdate(exec, graph, &update_info), cudaSuccess);
+  EXPECT_EQ(update_info.result, cudaGraphExecUpdateErrorTopologyChanged);
+
+  EXPECT_EQ(cudaGraphExecDestroy(exec), cudaSuccess);
+  // After destroying the exec, instantiating again works -- but the
+  // body now has the extra empty node, which is fine.
+  ASSERT_EQ(cudaGraphInstantiate(&exec, graph, 0), cudaSuccess);
+  EXPECT_EQ(cudaGraphExecDestroy(exec), cudaSuccess);
+  EXPECT_EQ(cudaGraphDestroy(graph), cudaSuccess);
+
+  // A handle never associated with a node fails instantiation.
+  ASSERT_EQ(cudaGraphCreate(&graph, 0), cudaSuccess);
+  ASSERT_EQ(cudaGraphConditionalHandleCreate(&handle, graph), cudaSuccess);
+  exec = nullptr;
+  EXPECT_NE(cudaGraphInstantiate(&exec, graph, 0), cudaSuccess);
+  EXPECT_EQ(exec, nullptr);
   EXPECT_EQ(cudaGraphDestroy(graph), cudaSuccess);
   EXPECT_EQ(cudaStreamDestroy(stream), cudaSuccess);
 }

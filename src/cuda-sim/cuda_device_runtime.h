@@ -32,6 +32,21 @@ class device_launch_operation_t {
 
 class gpgpu_context;
 
+// CUDA graph conditional handles (cudaGraphConditionalHandleCreate /
+// device-side cudaGraphSetConditional).  The graph layer in libcuda owns
+// the handle objects and registers the address of each handle's atomic
+// condition cell here, keyed by the opaque handle value handed to user
+// and device code, so the PTX intrinsic handler below can write the
+// cell a kernel names without depending on libcuda types.
+#include <atomic>
+void flash_graph_conditional_register(
+    unsigned long long handle, std::atomic<unsigned int> *value_cell);
+void flash_graph_conditional_unregister(unsigned long long handle);
+// Returns false when `handle` was never registered (or already
+// unregistered): the caller must fail closed rather than write blindly.
+bool flash_graph_conditional_set(unsigned long long handle,
+                                 unsigned int value);
+
 class cuda_device_runtime {
  public:
   cuda_device_runtime(gpgpu_context* ctx) {
@@ -57,6 +72,9 @@ class cuda_device_runtime {
   void gpgpusim_cuda_streamCreateWithFlags(const ptx_instruction* pI,
                                            ptx_thread_info* thread,
                                            const function_info* target_func);
+  void gpgpusim_cuda_graphSetConditional(const ptx_instruction* pI,
+                                         ptx_thread_info* thread,
+                                         const function_info* target_func);
   void gpgpusim_cuda_getParameterBufferV2(const ptx_instruction* pI,
                                           ptx_thread_info* thread,
                                           const function_info* target_func);

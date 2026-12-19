@@ -24,13 +24,37 @@
 //  * Stream capture records into the same node model.  Fork/join through
 //    events joins the waiting stream into the capture; the origin stream
 //    waiting on an event recorded on a joined stream merges it back.
+//  * Conditional nodes (IF / IF-ELSE / WHILE / SWITCH, CUDA 12.4/12.8)
+//    own body graphs populated through cudaGraphAddNode's phGraph_out.
+//    A handle's condition cell is written by device code through the
+//    cudaGraphSetConditional PTX extern-function intrinsic (handled in
+//    cuda_device_runtime.cc) and/or seeded from the handle's default at
+//    each launch.  Because the branch decision depends on work already
+//    enqueued on the launch stream, replay synchronizes the stream at
+//    each conditional node, evaluates the cell on the host, and then
+//    replays the selected body (repeatedly for WHILE, with a safety
+//    iteration cap).  That makes conditional graph launch partially
+//    synchronous -- a timing-model simplification, not a functional
+//    one, like the branch serialization above.  CUDA's restrictions are
+//    enforced: a graph containing a conditional node cannot be cloned,
+//    used as a child-graph node, captured as a child node, or have
+//    more than one live instantiation; conditional bodies may only
+//    contain kernel/empty/child-graph/memset/memcpy/conditional nodes.
+//    Device-side setting is supported on the PTX execution path; in
+//    strict SASS functional mode the call is a driver-patched CALL.ABS
+//    with no resolvable target, so kernels using it fail there rather
+//    than silently mis-branching.  Concurrent launches of the same
+//    conditional exec graph share one condition cell and are not
+//    modeled (CUDA allows only one instantiation; serialize launches).
 //  * Unsupported node kinds (external semaphores, graph memory
-//    alloc/free, conditional nodes, batch mem ops, device-side update)
+//    alloc/free, batch mem ops, device-side update)
 //    fail closed with cudaErrorNotSupported and a printed reason instead
 //    of aborting or silently succeeding.  Capture-unsafe calls
 //    (synchronous copies/memsets, allocation, synchronization, stream
 //    callbacks) invalidate the capture, matching CUDA semantics.
 
+#include <atomic>
+#include <cstdlib>
 #include <map>
 #include <memory>
 #include <mutex>
@@ -74,6 +98,24 @@ const cudaError_t kGraphExecUpdateFailure = (cudaError_t)910;
 struct Graph;
 struct Exec;
 struct UserObject;
+struct Node;
+
+// One cudaGraphConditionalHandle.  The opaque value handed to user and
+// device code is this object's address; the condition cell is registered
+// with the device-runtime layer so a kernel calling
+// cudaGraphSetConditional(handle, value) writes `value_cell` directly.
+// Refcounted: the creating graph holds one reference, each conditional
+// node (template or instantiated snapshot) naming it holds another, so
+// the handle survives template destruction after instantiation.
+struct ConditionalHandle {
+  std::atomic<unsigned int> value_cell{0};
+  unsigned int default_value = 0;
+  unsigned int flags = 0;  // cudaGraphCondAssignDefault or 0
+  Graph *owner = nullptr;  // graph it was created on
+  Node *node = nullptr;    // associated conditional node, if any
+  unsigned refcount = 0;
+  unsigned live_execs = 0;  // instantiations naming this handle
+};
 
 struct KernelArg {
   size_t offset = 0;
@@ -107,6 +149,13 @@ struct Node {
   Graph *child = nullptr;
   // Event record/wait node.
   cudaEvent_t event = nullptr;
+  // Conditional node: handle, kind, and owned body graphs
+  // (IF: [then] or [then, else]; WHILE: [body]; SWITCH: [case0..n-1]).
+  ConditionalHandle *cond_handle = nullptr;
+  enum cudaGraphConditionalNodeType cond_type = cudaGraphCondTypeIf;
+  std::vector<Graph *> cond_bodies;
+  // Stable storage for cudaConditionalNodeParams::phGraph_out.
+  std::vector<cudaGraph_t> cond_body_handles;
 
   void rebuild_arg_ptrs() {
     arg_ptrs.clear();
@@ -118,6 +167,14 @@ struct Node {
 struct Graph {
   std::vector<std::unique_ptr<Node>> nodes;
   std::map<UserObject *, unsigned> user_objects;
+  // Conditional handles created on this graph (one reference each).
+  std::vector<ConditionalHandle *> conditional_handles;
+  // Containing graph when this graph is a conditional body or a cloned
+  // child graph; nullptr for user-created top-level graphs.
+  Graph *parent = nullptr;
+  // True for conditional body graphs: owned by their node, populated by
+  // the user through phGraph_out, not destroyable directly.
+  bool owned_by_conditional = false;
   // Set when this graph is the body of a capture that has not ended; the
   // template must not be edited or destroyed underneath the capture.
   bool capturing = false;
@@ -128,6 +185,9 @@ struct Exec {
   Graph *source = nullptr;        // template it was instantiated from
   std::vector<Node *> source_nodes;  // index-parallel to graph->nodes
   unsigned long long flags = 0;
+  // Conditional handles named by the snapshot, for the
+  // one-live-instantiation rule.
+  std::vector<ConditionalHandle *> cond_handles;
 };
 
 struct UserObject {
@@ -161,6 +221,7 @@ struct Registry {
   std::unordered_set<Graph *> graphs;
   std::unordered_set<Exec *> execs;
   std::unordered_set<UserObject *> user_objects;
+  std::unordered_set<ConditionalHandle *> conditional_handles;
   std::map<cudaStream_t, CaptureSession *> captures;  // stream -> session
   std::unordered_set<CaptureSession *> sessions;
   unsigned long long next_capture_id = 1;
@@ -228,14 +289,82 @@ Graph *new_graph() {
 
 void release_user_object_locked(UserObject *object, unsigned count);
 
+// Caller must hold registry().lock.
+bool valid_handle(ConditionalHandle *handle) {
+  return handle && registry().conditional_handles.count(handle);
+}
+ConditionalHandle *as_handle_obj(cudaGraphConditionalHandle handle) {
+  return reinterpret_cast<ConditionalHandle *>(
+      static_cast<uintptr_t>(handle));
+}
+cudaGraphConditionalHandle as_handle_value(ConditionalHandle *handle) {
+  return static_cast<cudaGraphConditionalHandle>(
+      reinterpret_cast<uintptr_t>(handle));
+}
+void retain_handle_locked(ConditionalHandle *handle) {
+  if (handle) handle->refcount++;
+}
+void release_handle_locked(ConditionalHandle *handle) {
+  if (!valid_handle(handle)) return;
+  if (--handle->refcount > 0) return;
+  registry().conditional_handles.erase(handle);
+  flash_graph_conditional_unregister(as_handle_value(handle));
+  delete handle;
+}
+
 void destroy_graph_locked(Graph *graph) {
   if (!valid_graph(graph)) return;
   registry().graphs.erase(graph);
-  for (auto &node : graph->nodes)
+  for (auto &node : graph->nodes) {
     if (node->child) destroy_graph_locked(node->child);
+    for (Graph *body : node->cond_bodies) destroy_graph_locked(body);
+    if (node->cond_handle) {
+      if (node->cond_handle->node == node.get())
+        node->cond_handle->node = nullptr;
+      release_handle_locked(node->cond_handle);
+      node->cond_handle = nullptr;
+    }
+  }
+  for (ConditionalHandle *handle : graph->conditional_handles) {
+    if (handle->owner == graph) handle->owner = nullptr;
+    release_handle_locked(handle);
+  }
   for (auto &kv : graph->user_objects)
     release_user_object_locked(kv.first, kv.second);
   delete graph;
+}
+
+// True when `graph` or anything nested in it (child graphs, conditional
+// bodies) contains a conditional node.
+bool contains_conditional(Graph *graph) {
+  for (auto &node : graph->nodes) {
+    if (node->type == cudaGraphNodeTypeConditional) return true;
+    if (node->child && contains_conditional(node->child)) return true;
+    for (Graph *body : node->cond_bodies)
+      if (contains_conditional(body)) return true;
+  }
+  return false;
+}
+
+// Every conditional handle named by a conditional node in the subtree.
+void collect_handles(Graph *graph,
+                     std::vector<ConditionalHandle *> *out) {
+  for (auto &node : graph->nodes) {
+    if (node->type == cudaGraphNodeTypeConditional && node->cond_handle &&
+        std::find(out->begin(), out->end(), node->cond_handle) ==
+            out->end())
+      out->push_back(node->cond_handle);
+    if (node->child) collect_handles(node->child, out);
+    for (Graph *body : node->cond_bodies) collect_handles(body, out);
+  }
+}
+
+// True when `graph` is a conditional body or nested inside one (through
+// child-graph clones), where CUDA restricts the allowed node types.
+bool in_conditional_body(Graph *graph) {
+  for (Graph *g = graph; g; g = g->parent)
+    if (g->owned_by_conditional) return true;
+  return false;
 }
 
 void release_user_object_locked(UserObject *object, unsigned count) {
@@ -341,7 +470,26 @@ Graph *clone_graph_locked(Graph *source,
     node->memset_params = src->memset_params;
     node->host_params = src->host_params;
     node->event = src->event;
-    if (src->child) node->child = clone_graph_locked(src->child, nullptr);
+    if (src->child) {
+      node->child = clone_graph_locked(src->child, nullptr);
+      node->child->parent = clone;
+    }
+    node->cond_type = src->cond_type;
+    if (src->cond_handle) {
+      // Snapshots share the template's handle object (condition cell,
+      // default, flags): CUDA allows only one live instantiation of a
+      // conditional graph, so there is no second exec to alias with,
+      // and kernel arguments already carry this handle's value.
+      node->cond_handle = src->cond_handle;
+      retain_handle_locked(node->cond_handle);
+    }
+    for (Graph *body : src->cond_bodies) {
+      Graph *body_clone = clone_graph_locked(body, nullptr);
+      body_clone->parent = clone;
+      body_clone->owned_by_conditional = true;
+      node->cond_bodies.push_back(body_clone);
+      node->cond_body_handles.push_back(as_handle(body_clone));
+    }
     if (source_nodes_out) source_nodes_out->push_back(src.get());
   }
   for (size_t i = 0; i < source->nodes.size(); i++)
@@ -596,6 +744,70 @@ cudaError_t capture_unsafe_gate(const char *what) {
 
 cudaError_t replay_graph(Graph *graph, cudaStream_t stream);
 
+// Wait for everything enqueued so far on the launch stream.  A
+// conditional node's decision reads a cell device code may have just
+// written, so evaluation cannot happen at enqueue time; synchronizing
+// here (only at conditional nodes) is what makes the branch correct.
+// It also waits for unrelated prior work on the stream -- timing only.
+void synchronize_stream(cudaStream_t stream) {
+  if (stream)
+    reinterpret_cast<CUstream_st *>(stream)->synchronize();
+  else
+    GPGPU_Context()->synchronize();
+}
+
+// Safety bound on WHILE iterations so a body that never clears its
+// condition fails with an error instead of hanging the simulation
+// forever.  Override with FLASHGPU_GRAPH_WHILE_MAX_ITERATIONS.
+unsigned long long while_iteration_cap() {
+  static const unsigned long long cap = [] {
+    const char *env = getenv("FLASHGPU_GRAPH_WHILE_MAX_ITERATIONS");
+    if (env) {
+      unsigned long long parsed = strtoull(env, nullptr, 10);
+      if (parsed > 0) return parsed;
+    }
+    return 1000000ull;
+  }();
+  return cap;
+}
+
+cudaError_t replay_conditional(Node *node, cudaStream_t stream) {
+  if (!node->cond_handle || node->cond_bodies.empty())
+    return cudaErrorInvalidValue;
+  const unsigned int value =
+      node->cond_handle->value_cell.load(std::memory_order_acquire);
+  switch (node->cond_type) {
+    case cudaGraphCondTypeIf:
+      if (value != 0) return replay_graph(node->cond_bodies[0], stream);
+      if (node->cond_bodies.size() > 1)
+        return replay_graph(node->cond_bodies[1], stream);
+      return cudaSuccess;
+    case cudaGraphCondTypeSwitch:
+      if (value < node->cond_bodies.size())
+        return replay_graph(node->cond_bodies[value], stream);
+      return cudaSuccess;
+    case cudaGraphCondTypeWhile: {
+      unsigned long long iterations = 0;
+      while (node->cond_handle->value_cell.load(
+                 std::memory_order_acquire) != 0) {
+        if (++iterations > while_iteration_cap())
+          return fail((cudaError_t)719 /*cudaErrorLaunchFailure*/,
+                      "conditional WHILE node exceeded the iteration "
+                      "cap (FLASHGPU_GRAPH_WHILE_MAX_ITERATIONS); the "
+                      "body never cleared its condition");
+        cudaError_t error = replay_graph(node->cond_bodies[0], stream);
+        if (error != cudaSuccess) return error;
+        // The body may have updated the condition from device code;
+        // wait for it before re-evaluating.
+        synchronize_stream(stream);
+      }
+      return cudaSuccess;
+    }
+    default:
+      return fail(kNotSupported, "unknown conditional node type");
+  }
+}
+
 cudaError_t replay_node(Node *node, cudaStream_t stream) {
   if (!node->enabled) return cudaSuccess;
   gpgpu_context *ctx = GPGPU_Context();
@@ -670,6 +882,9 @@ cudaError_t replay_node(Node *node, cudaStream_t stream) {
       return cudaEventRecordInternal(node->event, stream, ctx);
     case cudaGraphNodeTypeWaitEvent:
       return cudaStreamWaitEventInternal(stream, node->event, 0, ctx);
+    case cudaGraphNodeTypeConditional:
+      synchronize_stream(stream);
+      return replay_conditional(node, stream);
     default:
       return fail(kNotSupported, "unsupported graph node type at launch");
   }
@@ -691,14 +906,30 @@ cudaError_t replay_graph(Graph *graph, cudaStream_t stream) {
 // work fails at instantiate time with the offending node identified
 // rather than midway through a launch.
 cudaError_t validate_graph(Graph *graph, Node **bad_node) {
+  if (graph->capturing) {
+    if (bad_node) *bad_node = nullptr;
+    return fail(kCaptureInvalidated,
+                "graph is still being captured into");
+  }
   std::vector<Node *> order;
   if (!topo_order(graph, &order)) {
     if (bad_node) *bad_node = nullptr;
     return cudaErrorInvalidValue;
   }
+  const bool in_body = in_conditional_body(graph);
   for (auto &node : graph->nodes) {
     cudaError_t error = cudaSuccess;
-    switch (node->type) {
+    if (in_body && node->type != cudaGraphNodeTypeKernel &&
+        node->type != cudaGraphNodeTypeEmpty &&
+        node->type != cudaGraphNodeTypeGraph &&
+        node->type != cudaGraphNodeTypeMemcpy &&
+        node->type != cudaGraphNodeTypeMemset &&
+        node->type != cudaGraphNodeTypeConditional)
+      error = fail(kNotSupported,
+                   "conditional body graphs may only contain kernel, "
+                   "empty, child-graph, memcpy, memset and conditional "
+                   "nodes");
+    if (error == cudaSuccess) switch (node->type) {
       case cudaGraphNodeTypeKernel:
         if (!node->func) error = cudaErrorInvalidValue;
         break;
@@ -714,6 +945,28 @@ cudaError_t validate_graph(Graph *graph, Node **bad_node) {
       case cudaGraphNodeTypeGraph:
         if (node->child) error = validate_graph(node->child, bad_node);
         break;
+      case cudaGraphNodeTypeConditional: {
+        if (!node->cond_handle || node->cond_bodies.empty()) {
+          error = cudaErrorInvalidValue;
+          break;
+        }
+        const size_t bodies = node->cond_bodies.size();
+        if ((node->cond_type == cudaGraphCondTypeWhile && bodies != 1) ||
+            (node->cond_type == cudaGraphCondTypeIf &&
+             bodies != 1 && bodies != 2) ||
+            (node->cond_type == cudaGraphCondTypeSwitch && bodies == 0) ||
+            (node->cond_type != cudaGraphCondTypeIf &&
+             node->cond_type != cudaGraphCondTypeWhile &&
+             node->cond_type != cudaGraphCondTypeSwitch)) {
+          error = cudaErrorInvalidValue;
+          break;
+        }
+        for (Graph *body : node->cond_bodies) {
+          error = validate_graph(body, bad_node);
+          if (error != cudaSuccess) break;
+        }
+        break;
+      }
       case cudaGraphNodeTypeEmpty:
       case cudaGraphNodeTypeEventRecord:
       case cudaGraphNodeTypeWaitEvent:
@@ -726,6 +979,17 @@ cudaError_t validate_graph(Graph *graph, Node **bad_node) {
       if (bad_node && !*bad_node) *bad_node = node.get();
       return error;
     }
+  }
+  // Handles created on this graph must be associated with a conditional
+  // node in this graph or one of its children/bodies.
+  if (!graph->conditional_handles.empty()) {
+    std::vector<ConditionalHandle *> used;
+    collect_handles(graph, &used);
+    for (ConditionalHandle *handle : graph->conditional_handles)
+      if (std::find(used.begin(), used.end(), handle) == used.end())
+        return fail(cudaErrorInvalidValue,
+                    "conditional handle created on this graph is not "
+                    "associated with a conditional node");
   }
   return cudaSuccess;
 }
@@ -1044,6 +1308,10 @@ __host__ cudaError_t CUDARTAPI cudaGraphDestroy(cudaGraph_t graph) {
   if (g->capturing)
     return fail(kCaptureInvalidated,
                 "cannot destroy a graph that is being captured into");
+  if (g->owned_by_conditional)
+    return fail(cudaErrorInvalidValue,
+                "conditional body graphs are owned by their node and "
+                "cannot be destroyed directly");
   destroy_graph_locked(g);
   return g_last_cudaError = cudaSuccess;
 }
@@ -1054,6 +1322,9 @@ __host__ cudaError_t CUDARTAPI cudaGraphClone(cudaGraph_t *pGraphClone,
   std::lock_guard<std::mutex> guard(registry().lock);
   Graph *source = as_graph(originalGraph);
   if (!valid_graph(source)) return g_last_cudaError = cudaErrorInvalidValue;
+  if (contains_conditional(source))
+    return fail(kNotSupported,
+                "a graph containing conditional nodes cannot be cloned");
   *pGraphClone = as_handle(clone_graph_locked(source, nullptr));
   return g_last_cudaError = cudaSuccess;
 }
@@ -1093,6 +1364,14 @@ static cudaError_t add_node(cudaGraphNode_t *pGraphNode, cudaGraph_t graph,
     return fail(kCaptureInvalidated,
                 "cannot add nodes directly to a graph being captured "
                 "into");
+  if (in_conditional_body(g) && type != cudaGraphNodeTypeKernel &&
+      type != cudaGraphNodeTypeEmpty && type != cudaGraphNodeTypeGraph &&
+      type != cudaGraphNodeTypeMemcpy && type != cudaGraphNodeTypeMemset &&
+      type != cudaGraphNodeTypeConditional)
+    return fail(kNotSupported,
+                "conditional body graphs may only contain kernel, "
+                "empty, child-graph, memcpy, memset and conditional "
+                "nodes");
   std::vector<Node *> deps;
   cudaError_t error = check_deps_locked(g, pDependencies, numDependencies,
                                         &deps);
@@ -1101,6 +1380,11 @@ static cudaError_t add_node(cudaGraphNode_t *pGraphNode, cudaGraph_t graph,
   error = fill(node);
   if (error != cudaSuccess) {
     if (node->child) destroy_graph_locked(node->child);
+    for (Graph *body : node->cond_bodies) destroy_graph_locked(body);
+    if (node->cond_handle) {
+      if (node->cond_handle->node == node) node->cond_handle->node = nullptr;
+      release_handle_locked(node->cond_handle);
+    }
     g->nodes.pop_back();
     return g_last_cudaError = error;
   }
@@ -1178,7 +1462,13 @@ __host__ cudaError_t CUDARTAPI cudaGraphAddChildGraphNode(
                     Graph *child = as_graph(childGraph);
                     if (!valid_graph(child) || child == node->graph)
                       return cudaErrorInvalidValue;
+                    if (contains_conditional(child))
+                      return fail(kNotSupported,
+                                  "a graph containing conditional "
+                                  "nodes cannot be used in a "
+                                  "child-graph node");
                     node->child = clone_graph_locked(child, nullptr);
+                    node->child->parent = node->graph;
                     return cudaSuccess;
                   });
 }
@@ -1222,8 +1512,8 @@ __host__ cudaError_t CUDARTAPI cudaGraphAddEventWaitNode(
                         cudaGraphNodeTypeWaitEvent, event);
 }
 
-// Unified node creation (CUDA 12.2+).  Conditional / external-semaphore /
-// memory alloc-free nodes fail closed.
+// Unified node creation (CUDA 12.2+).  External-semaphore and memory
+// alloc/free nodes fail closed; conditional nodes are implemented.
 static cudaError_t add_node_params(cudaGraphNode_t *pGraphNode,
                                    cudaGraph_t graph,
                                    const cudaGraphNode_t *pDependencies,
@@ -1278,11 +1568,65 @@ static cudaError_t add_node_params(cudaGraphNode_t *pGraphNode,
       return cudaGraphAddEventWaitNode(pGraphNode, graph, pDependencies,
                                        numDependencies,
                                        nodeParams->eventWait.event);
+    case cudaGraphNodeTypeConditional:
+      return add_node(
+          pGraphNode, graph, pDependencies, numDependencies,
+          cudaGraphNodeTypeConditional, [&](Node *node) {
+            const cudaConditionalNodeParams &params =
+                nodeParams->conditional;
+            ConditionalHandle *handle = as_handle_obj(params.handle);
+            if (!valid_handle(handle)) return cudaErrorInvalidValue;
+            const unsigned int size = params.size;
+            switch (params.type) {
+              case cudaGraphCondTypeIf:
+                if (size != 1 && size != 2) return cudaErrorInvalidValue;
+                break;
+              case cudaGraphCondTypeWhile:
+                if (size != 1) return cudaErrorInvalidValue;
+                break;
+              case cudaGraphCondTypeSwitch:
+                if (size == 0 || size > 4096)
+                  return cudaErrorInvalidValue;
+                break;
+              default:
+                return cudaErrorInvalidValue;
+            }
+            if (handle->node)
+              return fail(cudaErrorInvalidValue,
+                          "conditional handle is already associated "
+                          "with a conditional node");
+            // The handle must have been created on this graph or an
+            // ancestor (a conditional body inherits its parent graph's
+            // handles for nested conditionals).
+            bool owner_ok = false;
+            for (Graph *g = node->graph; g; g = g->parent)
+              if (g == handle->owner) owner_ok = true;
+            if (!owner_ok)
+              return fail(cudaErrorInvalidValue,
+                          "conditional handle was not created on this "
+                          "graph or one of its parents");
+            node->cond_handle = handle;
+            node->cond_type = params.type;
+            retain_handle_locked(handle);
+            handle->node = node;
+            for (unsigned int i = 0; i < size; i++) {
+              Graph *body = new_graph();
+              body->parent = node->graph;
+              body->owned_by_conditional = true;
+              node->cond_bodies.push_back(body);
+              node->cond_body_handles.push_back(as_handle(body));
+            }
+            // CUDA-owned output array, valid for the node's lifetime;
+            // the caller populates phGraph_out[i] from here.
+            nodeParams->conditional.phGraph_out =
+                node->cond_body_handles.data();
+            return cudaSuccess;
+          });
     default:
       return fail(kNotSupported,
-                  "graph node type is not supported (conditional, "
-                  "external-semaphore and memory alloc/free nodes are "
-                  "not modeled)");
+                  "graph node type is not supported (external-"
+                  "semaphore and memory alloc/free nodes are not "
+                  "modeled)");
   }
 }
 
@@ -1345,7 +1689,12 @@ static cudaError_t set_node_params(Node *node,
     case cudaGraphNodeTypeGraph: {
       Graph *child = as_graph(nodeParams->graph.graph);
       if (!valid_graph(child)) return cudaErrorInvalidValue;
+      if (contains_conditional(child))
+        return fail(kNotSupported,
+                    "a graph containing conditional nodes cannot be "
+                    "used in a child-graph node");
       Graph *clone = clone_graph_locked(child, nullptr);
+      clone->parent = node->graph;
       if (node->child) destroy_graph_locked(node->child);
       node->child = clone;
       return cudaSuccess;
@@ -1362,6 +1711,12 @@ static cudaError_t set_node_params(Node *node,
       return cudaSuccess;
     case cudaGraphNodeTypeEmpty:
       return cudaSuccess;
+    case cudaGraphNodeTypeConditional:
+      // CUDA: conditional node parameters cannot be changed after
+      // creation (body contents and handle default/flags update
+      // through whole-graph cudaGraphExecUpdate instead).
+      return fail(kNotSupported,
+                  "conditional node parameters cannot be changed");
     default:
       return kNotSupported;
   }
@@ -1722,6 +2077,12 @@ __host__ cudaError_t CUDARTAPI cudaGraphDestroyNode(cudaGraphNode_t node) {
     deps.erase(std::remove(deps.begin(), deps.end(), n), deps.end());
   }
   if (n->child) destroy_graph_locked(n->child);
+  for (Graph *body : n->cond_bodies) destroy_graph_locked(body);
+  if (n->cond_handle) {
+    if (n->cond_handle->node == n) n->cond_handle->node = nullptr;
+    release_handle_locked(n->cond_handle);
+    n->cond_handle = nullptr;
+  }
   g->nodes.erase(std::remove_if(g->nodes.begin(), g->nodes.end(),
                                 [&](const std::unique_ptr<Node> &p) {
                                   return p.get() == n;
@@ -1748,8 +2109,11 @@ __host__ cudaError_t CUDARTAPI cudaGraphDebugDotPrint(cudaGraph_t graph,
   for (size_t i = 0; i < g->nodes.size(); i++) {
     Node *node = g->nodes[i].get();
     index[node] = i;
-    const char *name =
-        (int)node->type < 8 ? type_names[(int)node->type] : "unsupported";
+    const char *name = node->type == cudaGraphNodeTypeConditional
+                           ? "conditional"
+                           : (int)node->type < 8
+                                 ? type_names[(int)node->type]
+                                 : "unsupported";
     fprintf(out, "  node_%zu [label=\"%zu: %s\"];\n", i, i, name);
   }
   for (auto &node : g->nodes)
@@ -1795,9 +2159,18 @@ static cudaError_t instantiate(cudaGraphExec_t *pGraphExec, cudaGraph_t graph,
                         : cudaGraphInstantiateInvalidStructure;
     return fail(error, "graph failed instantiation validation");
   }
+  std::vector<ConditionalHandle *> handles;
+  collect_handles(source, &handles);
+  for (ConditionalHandle *handle : handles)
+    if (handle->live_execs > 0)
+      return fail(cudaErrorInvalidValue,
+                  "only one instantiation of a graph containing "
+                  "conditional nodes may exist at a time");
   Exec *exec = new Exec();
   exec->source = source;
   exec->flags = flags;
+  exec->cond_handles = handles;
+  for (ConditionalHandle *handle : handles) handle->live_execs++;
   exec->graph = clone_graph_locked(source, &exec->source_nodes);
   registry().execs.insert(exec);
   if (result_out) *result_out = cudaGraphInstantiateSuccess;
@@ -1836,6 +2209,8 @@ __host__ cudaError_t CUDARTAPI cudaGraphExecDestroy(
   Exec *exec = as_exec(graphExec);
   if (!valid_exec(exec)) return g_last_cudaError = cudaErrorInvalidValue;
   registry().execs.erase(exec);
+  for (ConditionalHandle *handle : exec->cond_handles)
+    if (handle->live_execs > 0) handle->live_execs--;
   destroy_graph_locked(exec->graph);
   delete exec;
   return g_last_cudaError = cudaSuccess;
@@ -1950,8 +2325,14 @@ __host__ cudaError_t CUDARTAPI cudaGraphExecChildGraphNodeSetParams(
                            Graph *child = as_graph(childGraph);
                            if (!valid_graph(child))
                              return cudaErrorInvalidValue;
+                           if (contains_conditional(child))
+                             return fail(kNotSupported,
+                                         "a graph containing "
+                                         "conditional nodes cannot be "
+                                         "used in a child-graph node");
                            Graph *clone =
                                clone_graph_locked(child, nullptr);
+                           clone->parent = n->graph;
                            if (n->child) destroy_graph_locked(n->child);
                            n->child = clone;
                            return cudaSuccess;
@@ -1993,9 +2374,129 @@ __host__ cudaError_t CUDARTAPI cudaGraphNodeGetEnabled(
   return g_last_cudaError = cudaSuccess;
 }
 
+
+// Recursive structural comparison for cudaGraphExecUpdate: node types,
+// dependency edges by position, conditional kind/body count, and the
+// same checks inside child graphs and conditional bodies.  Returns
+// cudaSuccess, or the exec-update result describing the mismatch.
+static enum cudaGraphExecUpdateResult exec_update_structure_matches(
+    Graph *source, Graph *snapshot, Node **error_node) {
+  if (source->nodes.size() != snapshot->nodes.size())
+    return cudaGraphExecUpdateErrorTopologyChanged;
+  std::unordered_map<Node *, size_t> source_index;
+  for (size_t i = 0; i < source->nodes.size(); i++)
+    source_index[source->nodes[i].get()] = i;
+  for (size_t i = 0; i < source->nodes.size(); i++) {
+    Node *src = source->nodes[i].get();
+    Node *dst = snapshot->nodes[i].get();
+    if (src->type != dst->type) {
+      *error_node = src;
+      return cudaGraphExecUpdateErrorNodeTypeChanged;
+    }
+    std::vector<size_t> src_deps, dst_deps;
+    for (Node *dep : src->deps) src_deps.push_back(source_index[dep]);
+    for (Node *dep : dst->deps) {
+      size_t dep_index = snapshot->nodes.size();
+      for (size_t j = 0; j < snapshot->nodes.size(); j++)
+        if (snapshot->nodes[j].get() == dep) dep_index = j;
+      dst_deps.push_back(dep_index);
+    }
+    std::sort(src_deps.begin(), src_deps.end());
+    std::sort(dst_deps.begin(), dst_deps.end());
+    if (src_deps != dst_deps) {
+      *error_node = src;
+      return cudaGraphExecUpdateErrorTopologyChanged;
+    }
+    if (src->type == cudaGraphNodeTypeConditional) {
+      if (src->cond_type != dst->cond_type ||
+          src->cond_bodies.size() != dst->cond_bodies.size()) {
+        *error_node = src;
+        return cudaGraphExecUpdateErrorParametersChanged;
+      }
+      for (size_t b = 0; b < src->cond_bodies.size(); b++) {
+        enum cudaGraphExecUpdateResult result =
+            exec_update_structure_matches(src->cond_bodies[b],
+                                          dst->cond_bodies[b], error_node);
+        if (result != cudaGraphExecUpdateSuccess) return result;
+      }
+    }
+    if (src->type == cudaGraphNodeTypeGraph) {
+      if (!src->child || !dst->child) {
+        *error_node = src;
+        return cudaGraphExecUpdateErrorTopologyChanged;
+      }
+      enum cudaGraphExecUpdateResult result =
+          exec_update_structure_matches(src->child, dst->child, error_node);
+      if (result != cudaGraphExecUpdateSuccess) return result;
+    }
+  }
+  return cudaGraphExecUpdateSuccess;
+}
+
+// After cloning the update source, rebind its conditional nodes to the
+// executable graph's existing handle objects: handle identity (and the
+// value kernel arguments carry) must not change across an update, only
+// the default value and flags are copied over.  Kernel arguments that
+// are exactly one handle value are rewritten to the exec's handle.
+static void exec_update_rebind_handles(
+    Graph *clone, Graph *snapshot,
+    std::vector<std::pair<ConditionalHandle *, ConditionalHandle *>>
+        *mapping) {
+  for (size_t i = 0; i < clone->nodes.size(); i++) {
+    Node *node = clone->nodes[i].get();
+    Node *old = snapshot->nodes[i].get();
+    if (node->type == cudaGraphNodeTypeConditional && node->cond_handle &&
+        old->cond_handle && node->cond_handle != old->cond_handle) {
+      mapping->push_back({node->cond_handle, old->cond_handle});
+      old->cond_handle->default_value = node->cond_handle->default_value;
+      old->cond_handle->flags = node->cond_handle->flags;
+      release_handle_locked(node->cond_handle);
+      node->cond_handle = old->cond_handle;
+      retain_handle_locked(node->cond_handle);
+    } else if (node->type == cudaGraphNodeTypeConditional &&
+               node->cond_handle && old->cond_handle) {
+      old->cond_handle->default_value = node->cond_handle->default_value;
+      old->cond_handle->flags = node->cond_handle->flags;
+    }
+    if (node->child && old->child)
+      exec_update_rebind_handles(node->child, old->child, mapping);
+    for (size_t b = 0; b < node->cond_bodies.size() &&
+                        b < old->cond_bodies.size();
+         b++)
+      exec_update_rebind_handles(node->cond_bodies[b],
+                                 old->cond_bodies[b], mapping);
+  }
+}
+
+static void exec_update_rewrite_handle_args(
+    Graph *graph,
+    const std::vector<std::pair<ConditionalHandle *,
+                                ConditionalHandle *>> &mapping) {
+  if (mapping.empty()) return;
+  for (auto &node : graph->nodes) {
+    for (auto &arg : node->args) {
+      if (arg.bytes.size() != sizeof(cudaGraphConditionalHandle))
+        continue;
+      cudaGraphConditionalHandle value;
+      memcpy(&value, arg.bytes.data(), sizeof(value));
+      for (auto &pair : mapping)
+        if (value == as_handle_value(pair.first)) {
+          value = as_handle_value(pair.second);
+          memcpy(arg.bytes.data(), &value, sizeof(value));
+        }
+    }
+    if (node->child) exec_update_rewrite_handle_args(node->child, mapping);
+    for (Graph *body : node->cond_bodies)
+      exec_update_rewrite_handle_args(body, mapping);
+  }
+}
+
 // Whole-graph update: topology (node count, types, dependency edges by
-// position) must match; parameters are then copied node by node.  Any
-// mismatch leaves the executable graph untouched and reports why.
+// position) must match, recursively through child graphs and
+// conditional bodies; parameters are then copied node by node.
+// Conditional node parameters themselves cannot change, but body node
+// parameters and handle defaults/flags update.  Any mismatch leaves
+// the executable graph untouched and reports why.
 __host__ cudaError_t CUDARTAPI cudaGraphExecUpdate(
     cudaGraphExec_t hGraphExec, cudaGraph_t hGraph,
     cudaGraphExecUpdateResultInfo *resultInfo) {
@@ -2021,30 +2522,12 @@ __host__ cudaError_t CUDARTAPI cudaGraphExecUpdate(
                 "the instantiated graph");
   };
   Graph *snapshot = exec->graph;
-  if (source->nodes.size() != snapshot->nodes.size())
-    return reject(cudaGraphExecUpdateErrorTopologyChanged, nullptr,
-                  nullptr);
-  std::unordered_map<Node *, size_t> source_index;
-  for (size_t i = 0; i < source->nodes.size(); i++)
-    source_index[source->nodes[i].get()] = i;
-  for (size_t i = 0; i < source->nodes.size(); i++) {
-    Node *src = source->nodes[i].get();
-    Node *dst = snapshot->nodes[i].get();
-    if (src->type != dst->type)
-      return reject(cudaGraphExecUpdateErrorNodeTypeChanged, src, nullptr);
-    std::vector<size_t> src_deps, dst_deps;
-    for (Node *dep : src->deps) src_deps.push_back(source_index[dep]);
-    for (Node *dep : dst->deps) {
-      size_t dep_index = snapshot->nodes.size();
-      for (size_t j = 0; j < snapshot->nodes.size(); j++)
-        if (snapshot->nodes[j].get() == dep) dep_index = j;
-      dst_deps.push_back(dep_index);
-    }
-    std::sort(src_deps.begin(), src_deps.end());
-    std::sort(dst_deps.begin(), dst_deps.end());
-    if (src_deps != dst_deps)
-      return reject(cudaGraphExecUpdateErrorTopologyChanged, src, nullptr);
-  }
+  Node *structure_error_node = nullptr;
+  enum cudaGraphExecUpdateResult structure_result =
+      exec_update_structure_matches(source, snapshot,
+                                    &structure_error_node);
+  if (structure_result != cudaGraphExecUpdateSuccess)
+    return reject(structure_result, structure_error_node, nullptr);
   Node *bad = nullptr;
   cudaError_t error = validate_graph(source, &bad);
   if (error != cudaSuccess)
@@ -2053,6 +2536,12 @@ __host__ cudaError_t CUDARTAPI cudaGraphExecUpdate(
   // the executable graph half-updated, then swap snapshots.
   std::vector<Node *> new_source_nodes;
   Graph *clone = clone_graph_locked(source, &new_source_nodes);
+  {
+    std::vector<std::pair<ConditionalHandle *, ConditionalHandle *>>
+        mapping;
+    exec_update_rebind_handles(clone, snapshot, &mapping);
+    exec_update_rewrite_handle_args(clone, mapping);
+  }
   // Preserve per-node enabled state from the executable graph.
   for (size_t i = 0; i < clone->nodes.size(); i++)
     clone->nodes[i]->enabled = snapshot->nodes[i]->enabled;
@@ -2080,12 +2569,28 @@ __host__ cudaError_t CUDARTAPI cudaGraphLaunch(cudaGraphExec_t graphExec,
   cudaError_t error = capture_gate(stream, "cudaGraphLaunch", &session);
   if (error != cudaSuccess) return g_last_cudaError = error;
   if (session) {
+    if (contains_conditional(snapshot))
+      return fail(kNotSupported,
+                  "a graph containing conditional nodes cannot be "
+                  "launched into a capture (child-graph node)");
     std::lock_guard<std::mutex> guard(registry().lock);
     Node *node = add_node_locked(session->graph, cudaGraphNodeTypeGraph,
                                  {});
     node->child = clone_graph_locked(snapshot, nullptr);
+    node->child->parent = session->graph;
     capture_advance_locked(session, stream, node);
     return g_last_cudaError = cudaSuccess;
+  }
+  // Seed condition cells from handle defaults at the beginning of each
+  // graph execution (cudaGraphCondAssignDefault handles only; other
+  // handles keep whatever device code last wrote).
+  {
+    std::vector<ConditionalHandle *> handles;
+    collect_handles(snapshot, &handles);
+    for (ConditionalHandle *handle : handles)
+      if (handle->flags & cudaGraphCondAssignDefault)
+        handle->value_cell.store(handle->default_value,
+                                 std::memory_order_release);
   }
   error = replay_graph(snapshot, stream);
   if (error != cudaSuccess) return g_last_cudaError = error;
@@ -2163,6 +2668,36 @@ __host__ cudaError_t CUDARTAPI cudaGraphReleaseUserObject(
   return g_last_cudaError = cudaSuccess;
 }
 
+__host__ cudaError_t CUDARTAPI cudaGraphConditionalHandleCreate(
+    cudaGraphConditionalHandle *pHandle_out, cudaGraph_t graph,
+    unsigned int defaultLaunchValue, unsigned int flags) {
+  if (!pHandle_out) return g_last_cudaError = cudaErrorInvalidValue;
+  *pHandle_out = 0;
+  if (flags & ~cudaGraphCondAssignDefault)
+    return fail(cudaErrorInvalidValue,
+                "unknown conditional handle flags");
+  std::lock_guard<std::mutex> guard(registry().lock);
+  Graph *g = as_graph(graph);
+  if (!valid_graph(g)) return g_last_cudaError = cudaErrorInvalidValue;
+  if (g->capturing)
+    return fail(kCaptureInvalidated,
+                "cannot create a conditional handle on a graph being "
+                "captured into");
+  ConditionalHandle *handle = new ConditionalHandle();
+  handle->default_value = defaultLaunchValue;
+  handle->flags = flags;
+  handle->owner = g;
+  handle->refcount = 1;  // held by the creating graph
+  handle->value_cell.store(defaultLaunchValue,
+                           std::memory_order_release);
+  registry().conditional_handles.insert(handle);
+  g->conditional_handles.push_back(handle);
+  flash_graph_conditional_register(as_handle_value(handle),
+                                   &handle->value_cell);
+  *pHandle_out = as_handle_value(handle);
+  return g_last_cudaError = cudaSuccess;
+}
+
 // ---------------------------------------------------------------------------
 // Unsupported node kinds: fail closed with a clear error, never abort.
 // ---------------------------------------------------------------------------
@@ -2218,10 +2753,6 @@ GRAPH_UNSUPPORTED(cudaGraphAddMemFreeNode,
                   )
 GRAPH_UNSUPPORTED(cudaGraphMemFreeNodeGetParams,
                   (cudaGraphNode_t, void *), )
-GRAPH_UNSUPPORTED(cudaGraphConditionalHandleCreate,
-                  (cudaGraphConditionalHandle *, cudaGraph_t, unsigned int,
-                   unsigned int),
-                  )
 #undef GRAPH_UNSUPPORTED
 
 __host__ cudaError_t CUDARTAPI cudaDeviceGetGraphMemAttribute(

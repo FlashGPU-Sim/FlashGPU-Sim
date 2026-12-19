@@ -1324,11 +1324,19 @@ cudaError_t cudaLaunchInternal(const char *hostFun,
       node->shared_mem = (unsigned)config.shared_mem();
       node->has_cluster = cluster_launch;
       node->cluster_dim = cluster_dim;
-      for (const gpgpu_ptx_sim_arg &arg : config.get_args()) {
+      // kernel_config::set_arg push_fronts, so get_args() is in reverse
+      // parameter order; store node args in parameter order (matching
+      // explicit kernel nodes), or replay's cudaSetupArgument sequence
+      // would reverse them a second time and bind values to the wrong
+      // parameters.
+      const gpgpu_ptx_sim_arg_list_t captured_args = config.get_args();
+      for (auto it = captured_args.rbegin(); it != captured_args.rend();
+           ++it) {
         KernelArg copied;
-        copied.offset = arg.m_offset;
-        copied.bytes.resize(arg.m_nbytes);
-        if (arg.m_nbytes) memcpy(copied.bytes.data(), arg.m_start, arg.m_nbytes);
+        copied.offset = it->m_offset;
+        copied.bytes.resize(it->m_nbytes);
+        if (it->m_nbytes)
+          memcpy(copied.bytes.data(), it->m_start, it->m_nbytes);
         node->args.push_back(std::move(copied));
       }
       node->rebuild_arg_ptrs();
