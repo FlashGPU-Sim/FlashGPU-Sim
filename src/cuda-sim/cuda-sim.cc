@@ -1669,6 +1669,8 @@ void ptx_instruction::set_opcode_and_latency() {
       }
       break;
     case SHFL_OP:
+    case REDUX_OP:
+    case MATCH_OP:
       latency = int_latency[5];
       initiation_interval = int_init[5];
       break;

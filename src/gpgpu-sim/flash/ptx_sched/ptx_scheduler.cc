@@ -1355,6 +1355,7 @@ inst_class_t classify_inst(const ptx_instruction *inst) {
   case CVT_OP:
   case ABS_OP:
   case NEG_OP:
+  case COPYSIGN_OP:
   case SETP_OP:
   case SET_OP:
   case SLCT_OP:
@@ -1362,6 +1363,8 @@ inst_class_t classify_inst(const ptx_instruction *inst) {
                                           : inst_class_t::intp;
 
   case SHFL_OP:
+  case REDUX_OP:
+  case MATCH_OP:
     return inst_class_t::shfl;
 
   case NOP_OP:
