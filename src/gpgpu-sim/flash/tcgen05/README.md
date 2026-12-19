@@ -8,6 +8,13 @@ Current scope:
 - `cta_group::1` only.
 - Dense `.kind::f16` MMA with f16/bf16 inputs and f32 accumulator output.
 - TMEM allocation, deallocation, register load/store, and accumulator storage.
+- `tcgen05.cp` for all data-movement shapes, including multicast
+  (`.warpx2::02_13`, `.warpx2::01_23`, `.warpx4`, replicated across the
+  128 TMEM lanes) and optional decompression (`.b8x16.b6x16_p32`,
+  `.b8x16.b4x16_p64`: sub-byte elements widened into byte containers,
+  padding ignored). Illegal shape/multicast/format combinations abort
+  with the violated constraint named. The shared-memory source gather
+  remains linearized, as for MMA operands.
 - Parsing and validation for the TCGen05 instruction family; functional
   support is limited to the variants described here.
 - A per-SM asynchronous timing unit with thread-stream MMA/CP/shift ordering,

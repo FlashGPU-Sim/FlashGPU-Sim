@@ -284,34 +284,85 @@ static std::vector<uint32_t> tcgen05_read_shared_words_linearized(
   return values;
 }
 
-static bool tcgen05_cp_shape_words(const ptx_instruction *pI, uint32_t *rows,
-                                   uint32_t *words_per_row) {
-  if (tcgen05_has_option(pI, TCGEN05_128X256B_OPTION)) {
-    *rows = 128;
-    *words_per_row = 8;
-    return true;
+static unsigned tcgen05_option_count(const ptx_instruction *pI, int option) {
+  unsigned count = 0;
+  std::list<int> options = pI->get_options();
+  for (std::list<int>::const_iterator i = options.begin(); i != options.end();
+       ++i) {
+    if (*i == option)
+      ++count;
   }
-  if (tcgen05_has_option(pI, TCGEN05_128X128B_OPTION)) {
-    *rows = 128;
-    *words_per_row = 4;
-    return true;
+  return count;
+}
+
+[[noreturn]] static void tcgen05_cp_fatal(const char *message) {
+  fprintf(stderr, "GPGPU-Sim: %s\n", message);
+  abort();
+}
+
+// Decode and validate the tcgen05.cp qualifiers. Illegal combinations
+// abort with the violated constraint named, in release builds too,
+// instead of being silently ignored (the previous behavior for the
+// multicast qualifiers) or failing to parse (decompression formats).
+static void tcgen05_decode_cp_qualifiers(
+    const ptx_instruction *pI, flash_gpgpu_sim::tcgen05_cp_shape_t *shape,
+    flash_gpgpu_sim::tcgen05_cp_multicast_t *multicast,
+    flash_gpgpu_sim::tcgen05_cp_src_fmt_t *src_fmt) {
+  using flash_gpgpu_sim::tcgen05_cp_multicast_t;
+  using flash_gpgpu_sim::tcgen05_cp_shape_t;
+  using flash_gpgpu_sim::tcgen05_cp_src_fmt_t;
+
+  const struct {
+    int option;
+    tcgen05_cp_shape_t shape;
+  } shapes[] = {
+      {TCGEN05_128X256B_OPTION, tcgen05_cp_shape_t::k128x256b},
+      {TCGEN05_128X128B_OPTION, tcgen05_cp_shape_t::k128x128b},
+      {TCGEN05_64X128B_OPTION, tcgen05_cp_shape_t::k64x128b},
+      {TCGEN05_32X128B_OPTION, tcgen05_cp_shape_t::k32x128b},
+      {TCGEN05_4X256B_OPTION, tcgen05_cp_shape_t::k4x256b},
+  };
+  unsigned shape_count = 0;
+  for (const auto &entry : shapes) {
+    unsigned count = tcgen05_option_count(pI, entry.option);
+    shape_count += count;
+    if (count != 0)
+      *shape = entry.shape;
   }
-  if (tcgen05_has_option(pI, TCGEN05_64X128B_OPTION)) {
-    *rows = 64;
-    *words_per_row = 4;
-    return true;
+  if (shape_count != 1)
+    tcgen05_cp_fatal("tcgen05.cp requires exactly one shape qualifier "
+                     "(.128x256b/.4x256b/.128x128b/.64x128b/.32x128b)");
+
+  const struct {
+    int option;
+    tcgen05_cp_multicast_t multicast;
+  } multicasts[] = {
+      {TCGEN05_WARPX2_02_13_OPTION, tcgen05_cp_multicast_t::kWarpx2_02_13},
+      {TCGEN05_WARPX2_01_23_OPTION, tcgen05_cp_multicast_t::kWarpx2_01_23},
+      {TCGEN05_WARPX4_OPTION, tcgen05_cp_multicast_t::kWarpx4},
+  };
+  *multicast = tcgen05_cp_multicast_t::kNone;
+  unsigned multicast_count = 0;
+  for (const auto &entry : multicasts) {
+    unsigned count = tcgen05_option_count(pI, entry.option);
+    multicast_count += count;
+    if (count != 0)
+      *multicast = entry.multicast;
   }
-  if (tcgen05_has_option(pI, TCGEN05_32X128B_OPTION)) {
-    *rows = 32;
-    *words_per_row = 4;
-    return true;
-  }
-  if (tcgen05_has_option(pI, TCGEN05_4X256B_OPTION)) {
-    *rows = 4;
-    *words_per_row = 8;
-    return true;
-  }
-  return false;
+  if (multicast_count > 1)
+    tcgen05_cp_fatal("tcgen05.cp takes at most one multicast qualifier");
+
+  unsigned dst_fmt_count = tcgen05_option_count(pI, TCGEN05_B8X16_OPTION);
+  unsigned b6_count = tcgen05_option_count(pI, TCGEN05_B6X16_P32_OPTION);
+  unsigned b4_count = tcgen05_option_count(pI, TCGEN05_B4X16_P64_OPTION);
+  *src_fmt = b6_count != 0 ? tcgen05_cp_src_fmt_t::kB6x16P32
+             : b4_count != 0 ? tcgen05_cp_src_fmt_t::kB4x16P64
+                             : tcgen05_cp_src_fmt_t::kNone;
+
+  const char *error = flash_gpgpu_sim::tcgen05_cp_qualifier_error(
+      *shape, *multicast, dst_fmt_count, b6_count + b4_count);
+  if (error != nullptr)
+    tcgen05_cp_fatal(error);
 }
 
 static void tcgen05_check_disable_output_lane_zero(const operand_info &op,
@@ -548,10 +599,13 @@ void handle_tcgen05_cp_inst(const ptx_instruction *pI,
   tcgen05_assert_cta_group1(pI);
   assert(pI->get_num_operands() >= 2);
 
-  uint32_t rows = 0;
-  uint32_t words_per_row = 0;
-  assert(tcgen05_cp_shape_words(pI, &rows, &words_per_row) &&
-         "Unsupported TCGen05 CP tile shape");
+  flash_gpgpu_sim::tcgen05_cp_shape_t shape;
+  flash_gpgpu_sim::tcgen05_cp_multicast_t multicast;
+  flash_gpgpu_sim::tcgen05_cp_src_fmt_t src_fmt;
+  tcgen05_decode_cp_qualifiers(pI, &shape, &multicast, &src_fmt);
+  const uint32_t rows = flash_gpgpu_sim::tcgen05_cp_shape_rows(shape);
+  const uint32_t words_per_row =
+      flash_gpgpu_sim::tcgen05_cp_shape_words_per_row(shape);
 
   const operand_info &dst_tmem = pI->operand_lookup(0);
   uint32_t dst_address =
@@ -562,18 +616,36 @@ void handle_tcgen05_cp_inst(const ptx_instruction *pI,
   std::vector<uint32_t> values = tcgen05_read_shared_words_linearized(
       src_desc, rows, words_per_row, thread);
 
+  // Decompress each 16-byte chunk of the gathered tile, then replicate
+  // multicast tiles across the warp blocks so all 128 TMEM lanes hold
+  // the data the consuming MMA will read.
+  flash_gpgpu_sim::tcgen05_cp_decompress_tile(&values, rows, words_per_row,
+                                              src_fmt);
+  std::vector<uint32_t> expanded = flash_gpgpu_sim::tcgen05_cp_expand_multicast(
+      values, rows, words_per_row, multicast);
+  const uint32_t dst_rows =
+      multicast == flash_gpgpu_sim::tcgen05_cp_multicast_t::kNone ? rows
+                                                                   : 128;
+  uint32_t dst_lane =
+      flash_gpgpu_sim::tcgen05_decode_tmem_address(dst_address).lane;
+  if (dst_lane + dst_rows > 128)
+    tcgen05_cp_fatal("tcgen05.cp destination lane range exceeds the 128 "
+                     "TMEM lanes");
+
   flash_gpgpu_sim::tcgen05_tmem_manager_t &manager =
       thread->get_gpu()->get_tcgen05_tmem_manager();
   flash_gpgpu_sim::tcgen05_tmem_scope_t scope = tcgen05_tmem_scope(pI, thread);
   if (GPTRACE_CORE(TCGEN05, thread->get_hw_sid())) {
     GPPRINTF_GPU_CORE(thread->get_gpu(), thread->get_hw_sid(), TCGEN05,
                       "cp line=%u tid=%u lane=%u scope=(%u,%u,%u) "
-                      "dst=%u rows=%u row_words=%u\n",
+                      "dst=%u rows=%u dst_rows=%u row_words=%u\n",
                       pI->source_line(), thread->get_tid().x,
                       thread->get_laneid(), scope.sm_id, scope.cta_id,
-                      scope.cta_group, dst_address, rows, words_per_row);
+                      scope.cta_group, dst_address, rows, dst_rows,
+                      words_per_row);
   }
-  manager.write_matrix_words(scope, dst_address, values, rows, words_per_row);
+  manager.write_matrix_words(scope, dst_address, expanded, dst_rows,
+                             words_per_row);
 }
 
 void handle_tcgen05_shift_inst(const ptx_instruction *pI,
