@@ -5,6 +5,7 @@ config = "SM100_B200"
 [workloads]
 sources = [
   "unit/ptx_timing_isolation_test.cc",
+  "unit/checkpoint_policy_atom_test.cc",
   "host_checks/ptx_tensor_coords_test.cc",
   "unit/ptx_control_predecode_test.cc",
   "host_checks/ptx_integer_literal_test.cc",
@@ -26,6 +27,7 @@ sources = [
   "integration/ldst_multi_sector_test.cu",
   "integration/cp_async_src_size_test.cu",
   "integration/shared_atomic_address_test.cu",
+  "integration/checkpoint_policy_atom_test.cu",
   "integration/cluster_basic_test.cu",
   "integration/cluster_launch_api_test.cu",
   "integration/cluster_multicast_multicluster_test.cu",

@@ -185,6 +185,14 @@ class ptx_recognizer;
 %token SAT_OPTION
 %token SATFINITE_OPTION
 %token FTZ_OPTION
+%token NOFTZ_OPTION
+%token FRACTIONAL_OPTION
+%token RANGE_OPTION
+%token EVICT_NORMAL_OPTION
+%token EVICT_FIRST_OPTION
+%token EVICT_LAST_OPTION
+%token EVICT_UNCHANGED_OPTION
+%token EVICT_NO_ALLOCATE_OPTION
 %token NEG_OPTION
 %token SYNC_OPTION
 %token RED_OPTION
@@ -676,6 +684,14 @@ option: type_spec
 	| SATFINITE_OPTION { recognizer->add_option(SATFINITE_OPTION); recognizer->add_wgmma_option(SATFINITE_OPTION); }
 	| WGMMA_SHAPE { recognizer->add_wgmma_option($1); }
 	| FTZ_OPTION { recognizer->add_option(FTZ_OPTION); }
+	| NOFTZ_OPTION { recognizer->add_option(NOFTZ_OPTION); }
+	| FRACTIONAL_OPTION { recognizer->add_option(FRACTIONAL_OPTION); }
+	| RANGE_OPTION { recognizer->add_option(RANGE_OPTION); }
+	| EVICT_NORMAL_OPTION { recognizer->add_option(EVICT_NORMAL_OPTION); }
+	| EVICT_FIRST_OPTION { recognizer->add_option(EVICT_FIRST_OPTION); }
+	| EVICT_LAST_OPTION { recognizer->add_option(EVICT_LAST_OPTION); }
+	| EVICT_UNCHANGED_OPTION { recognizer->add_option(EVICT_UNCHANGED_OPTION); }
+	| EVICT_NO_ALLOCATE_OPTION { recognizer->add_option(EVICT_NO_ALLOCATE_OPTION); }
 	| NEG_OPTION { recognizer->add_option(NEG_OPTION); }
 	| APPROX_OPTION { recognizer->add_option(APPROX_OPTION); }
 	| FULL_OPTION { recognizer->add_option(FULL_OPTION); }

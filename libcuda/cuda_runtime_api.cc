@@ -122,6 +122,7 @@
 #include <sstream>
 #include <string>
 #include <sys/stat.h>
+#include <sys/syscall.h>
 #include <vector>
 #ifdef OPENGL_SUPPORT
 #define GL_GLEXT_PROTOTYPES
@@ -165,6 +166,7 @@ typedef enum CUoutput_mode_enum {
 #include "../src/gpgpusim_entrypoint.h"
 #include "../src/stream_manager.h"
 #include "../src/trace.h"
+#include "checkpoint_state.h"
 #include "cuda_api_object.h"
 #include "gpgpu_context.h"
 
@@ -202,6 +204,14 @@ struct cudaArray {
 #endif /* !__dv */
 
 cudaError_t g_last_cudaError = cudaSuccess;
+
+// CUDA process checkpoint state for this (simulator) process.  See
+// checkpoint_state.h for the transition table and model.
+static flash_gpgpu_sim::checkpoint_process_state g_checkpoint_state;
+
+static bool checkpoint_accepts_new_work() {
+  return g_checkpoint_state.accepts_new_work();
+}
 
 void register_ptx_function(const char *name, function_info *impl) {
   // no longer need this
@@ -1179,6 +1189,15 @@ cudaError_t cudaLaunchInternal(const char *hostFun,
       ctx->api->g_cuda_launch_stack.pop_back();
       return g_last_cudaError = cudaErrorInvalidConfiguration;
     }
+  }
+  if (!checkpoint_accepts_new_work()) {
+    // Locked/checkpointed: reject new work, consuming the launch frame
+    // exactly once like the invalid-configuration paths above.
+    printf(
+        "GPGPU-Sim PTX: ERROR ** kernel launch rejected while the process "
+        "is checkpoint-locked/checkpointed\n");
+    ctx->api->g_cuda_launch_stack.pop_back();
+    return g_last_cudaError = cudaErrorNotSupported;
   }
   struct CUstream_st *stream = config.get_stream();
 
@@ -2794,7 +2813,10 @@ CUresult CUDAAPI cuLaunchKernelInternal(
     }
   }
   cudaError_t launch_result = cudaLaunchInternal(hostFun, ctx);
-  return launch_result == cudaSuccess ? CUDA_SUCCESS : CUDA_ERROR_INVALID_VALUE;
+  if (launch_result == cudaSuccess) return CUDA_SUCCESS;
+  if (launch_result == cudaErrorNotSupported)
+    return static_cast<CUresult>(801);  // CUDA_ERROR_NOT_SUPPORTED
+  return CUDA_ERROR_INVALID_VALUE;
 }
 #endif /* CUDART_VERSION >= 4000 */
 
@@ -5331,6 +5353,123 @@ CUresult CUDAAPI cuInit(unsigned int Flags) {
   }
   printf("WARNING: this function has not been implemented yet %s\n", __my_func__);
   return CUDA_SUCCESS;
+}
+
+// CUDA checkpoint driver APIs.  Argument blocks are taken as void* so the
+// symbols exist regardless of toolkit version; their 64-byte layouts are
+// validated word by word (see checkpoint_state.h).  Only the calling
+// process can be checkpointed: device memory lives in this process's
+// simulator structures, so checkpoint/restore are quiesce + state
+// transitions and memory contents are preserved exactly.  Custom storage,
+// GPU remapping, another process, and nonzero reserved words fail closed.
+namespace {
+constexpr CUresult kCheckpointNotSupported =
+    static_cast<CUresult>(801);  // CUDA_ERROR_NOT_SUPPORTED
+
+CUresult checkpoint_check_pid(int pid) {
+  if (pid <= 0) return CUDA_ERROR_INVALID_VALUE;
+  if (pid != static_cast<int>(getpid())) return kCheckpointNotSupported;
+  return CUDA_SUCCESS;
+}
+
+const uint64_t *checkpoint_words(const void *args) {
+  return static_cast<const uint64_t *>(args);
+}
+
+CUresult checkpoint_apply(int pid,
+                          flash_gpgpu_sim::checkpoint_transition transition) {
+  CUresult result = checkpoint_check_pid(pid);
+  if (result != CUDA_SUCCESS) return result;
+  if (transition == flash_gpgpu_sim::checkpoint_transition::checkpoint) {
+    // Quiesce submitted work before the state change; a failed sync leaves
+    // the process locked, not checkpointed.
+    if (g_checkpoint_state.state() !=
+        flash_gpgpu_sim::checkpoint_state::locked) {
+      return CUDA_ERROR_INVALID_VALUE;
+    }
+    cudaError_t sync = cudaDeviceSynchronizeInternal();
+    if (sync != cudaSuccess) return CUDA_ERROR_UNKNOWN;
+  }
+  if (!g_checkpoint_state.apply(transition)) {
+    return CUDA_ERROR_INVALID_VALUE;
+  }
+  return CUDA_SUCCESS;
+}
+}  // namespace
+
+extern "C" CUresult CUDAAPI cuCheckpointProcessLock(int pid, void *args) {
+  if (args != nullptr) {
+    // timeoutMs (low word) is accepted; reserved0 and reserved1 must be 0.
+    if ((checkpoint_words(args)[0] >> 32) != 0 ||
+        !flash_gpgpu_sim::checkpoint_args_reserved_zero(args, 1, 8)) {
+      return CUDA_ERROR_INVALID_VALUE;
+    }
+  }
+  return checkpoint_apply(pid, flash_gpgpu_sim::checkpoint_transition::lock);
+}
+
+extern "C" CUresult CUDAAPI cuCheckpointProcessCheckpoint(int pid,
+                                                          void *args) {
+  if (args != nullptr) {
+    if (checkpoint_words(args)[0] != 0) {
+      return kCheckpointNotSupported;  // customStorageInfo_out
+    }
+    if (!flash_gpgpu_sim::checkpoint_args_reserved_zero(args, 1, 8)) {
+      return CUDA_ERROR_INVALID_VALUE;
+    }
+  }
+  return checkpoint_apply(
+      pid, flash_gpgpu_sim::checkpoint_transition::checkpoint);
+}
+
+extern "C" CUresult CUDAAPI cuCheckpointProcessRestore(int pid, void *args) {
+  if (args != nullptr) {
+    const uint64_t *words = checkpoint_words(args);
+    if (words[0] != 0 || (words[1] & 0xffffffffULL) != 0 ||
+        words[2] != 0) {
+      // GPU remapping (gpuPairs/gpuPairsCount) and custom storage.
+      return kCheckpointNotSupported;
+    }
+    if ((words[1] >> 32) != 0 ||
+        !flash_gpgpu_sim::checkpoint_args_reserved_zero(args, 3, 8)) {
+      return CUDA_ERROR_INVALID_VALUE;
+    }
+  }
+  return checkpoint_apply(pid,
+                          flash_gpgpu_sim::checkpoint_transition::restore);
+}
+
+extern "C" CUresult CUDAAPI cuCheckpointProcessUnlock(int pid, void *args) {
+  if (!flash_gpgpu_sim::checkpoint_args_reserved_zero(args, 0, 8)) {
+    return CUDA_ERROR_INVALID_VALUE;
+  }
+  return checkpoint_apply(pid,
+                          flash_gpgpu_sim::checkpoint_transition::unlock);
+}
+
+extern "C" CUresult CUDAAPI cuCheckpointProcessGetState(int pid,
+                                                        int *state) {
+  if (state == nullptr) return CUDA_ERROR_INVALID_VALUE;
+  CUresult result = checkpoint_check_pid(pid);
+  if (result != CUDA_SUCCESS) return result;
+  *state = static_cast<int>(g_checkpoint_state.state());
+  return CUDA_SUCCESS;
+}
+
+extern "C" CUresult CUDAAPI cuCheckpointProcessGetRestoreThreadId(int pid,
+                                                                  int *tid) {
+  if (tid == nullptr) return CUDA_ERROR_INVALID_VALUE;
+  CUresult result = checkpoint_check_pid(pid);
+  if (result != CUDA_SUCCESS) return result;
+  *tid = static_cast<int>(syscall(SYS_gettid));
+  return CUDA_SUCCESS;
+}
+
+extern "C" CUresult CUDAAPI cuCheckpointOperationComplete(void *handle) {
+  (void)handle;
+  // Custom-storage operations are never issued (see above), so there is
+  // never a valid handle to complete.
+  return kCheckpointNotSupported;
 }
 
 extern "C" CUresult CUDAAPI cuTensorMapEncodeTiled(

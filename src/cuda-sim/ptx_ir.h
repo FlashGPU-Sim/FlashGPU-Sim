@@ -1235,6 +1235,14 @@ class ptx_instruction : public warp_inst_t {
   memory_space_t get_space2() const { return m_space_spec2; }
   unsigned get_vector() const { return m_vector_spec; }
   unsigned get_atomic() const { return m_atomic_spec; }
+  bool noftz() const { return m_noftz; }
+  // createpolicy: kind 0 = fractional, 1 = range; priorities use the
+  // evict_priority numbering in cache_policy_atom.h (7 = absent).
+  int createpolicy_kind() const { return m_createpolicy_kind; }
+  unsigned createpolicy_primary() const { return m_createpolicy_primary; }
+  unsigned createpolicy_secondary() const {
+    return m_createpolicy_secondary;
+  }
 
   int get_wmma_type() const { return m_wmma_type; }
   int get_wmma_layout(int index) const {
@@ -1420,6 +1428,10 @@ class ptx_instruction : public warp_inst_t {
   int m_geom_spec;
   int m_vector_spec;
   int m_atomic_spec;
+  bool m_noftz = false;
+  int m_createpolicy_kind = -1;
+  unsigned m_createpolicy_primary = 7;
+  unsigned m_createpolicy_secondary = 7;
   enum vote_mode_t m_vote_mode;
   int m_membar_level;
   int m_instr_mem_index;  // index into m_instr_mem array

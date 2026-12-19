@@ -37,6 +37,7 @@
 #include "../gpgpu-sim/flash/mma/mma_trace.h"
 #include "../gpgpu-sim/flash/mma/tensor_mma.h"
 #include "half.h"
+#include "cache_policy_atom.h"
 #include "half.hpp"
 #include "opcodes.h"
 #include "ptx_ir.h"
@@ -1368,6 +1369,91 @@ void bar_callback(const inst_t *inst, ptx_thread_info *thread) {
   thread->set_operand_value(dst, data, pI->get_type(), thread, pI);
 }
 
+namespace {
+// Shared f32 read-modify-write for the supported atom/red subset.  The
+// .noftz helpers preserve subnormals; plain f32 add/min/max in this subset
+// use the same operation so scalar and .v2 forms cannot diverge.
+float atom_red_f32_result(unsigned atomic_spec, float old_value,
+                          float operand) {
+  switch (atomic_spec) {
+    case ATOMIC_ADD:
+      return flash_gpgpu_sim::atom_f32_add_noftz(old_value, operand);
+    case ATOMIC_MIN:
+      return flash_gpgpu_sim::atom_f32_min_noftz(old_value, operand);
+    case ATOMIC_MAX:
+      return flash_gpgpu_sim::atom_f32_max_noftz(old_value, operand);
+    default:
+      printf("Execution error: unsupported f32 atom/red operation\n");
+      fflush(stdout);
+      abort();
+  }
+}
+
+[[noreturn]] void fail_createpolicy(const ptx_instruction *pI,
+                                    const char *why) {
+  printf("GPGPU-Sim PTX: ERROR ** createpolicy %s: %s\n", why,
+         pI->get_source());
+  fflush(stdout);
+  abort();
+}
+}  // namespace
+
+void createpolicy_impl(const ptx_instruction *pI, ptx_thread_info *thread) {
+  const operand_info &dst = pI->dst();
+  uint64_t bits = 0;
+  bool ok = false;
+  if (pI->createpolicy_kind() == 0) {
+    const operand_info &fraction_op = pI->src1();
+    float fraction = 0.0f;
+    if (fraction_op.is_literal()) {
+      // PTX writes the fraction as a decimal literal (1.0, 0.5); the lexer
+      // carries it as a double.  Reject values that are not exactly the
+      // f32 the policy would encode.
+      double value = 0.0;
+      if (fraction_op.get_type() == double_op_t) {
+        value = fraction_op.get_literal_value().f64;
+      } else if (fraction_op.get_type() == float_op_t) {
+        value = fraction_op.get_literal_value().f32;
+      } else if (fraction_op.get_type() == int_t ||
+                 fraction_op.get_type() == unsigned_t) {
+        value = static_cast<double>(fraction_op.get_literal_value().s64);
+      } else {
+        fail_createpolicy(pI, "fraction operand is not a numeric literal");
+      }
+      fraction = static_cast<float>(value);
+      if (static_cast<double>(fraction) != value) {
+        fail_createpolicy(pI, "fraction is not representable as f32");
+      }
+    } else {
+      fraction = thread->get_operand_value(fraction_op, dst, F32_TYPE,
+                                           thread, 1)
+                     .f32;
+    }
+    ok = flash_gpgpu_sim::encode_fractional_policy(
+        pI->createpolicy_primary(), pI->createpolicy_secondary(), fraction,
+        &bits);
+  } else {
+    const operand_info &base_op = pI->src1();
+    const uint64_t base =
+        thread->get_operand_value(base_op, base_op, B64_TYPE, thread, 1).u64;
+    const uint64_t primary_size =
+        thread->get_operand_value(pI->src2(), dst, U64_TYPE, thread, 1).u64;
+    const uint64_t total_size =
+        thread->get_operand_value(pI->src3(), dst, U64_TYPE, thread, 1).u64;
+    ok = flash_gpgpu_sim::encode_range_policy(
+        pI->createpolicy_primary(), pI->createpolicy_secondary(), base,
+        primary_size, total_size, &bits);
+  }
+  if (!ok) {
+    fail_createpolicy(
+        pI, "arguments outside the supported subset (fraction in [0,1], "
+            "or 0 < total-size and primary-size <= total-size)");
+  }
+  ptx_reg_t data;
+  data.u64 = bits;
+  thread->set_operand_value(dst, data, B64_TYPE, thread, pI);
+}
+
 void atom_callback(const inst_t *inst, ptx_thread_info *thread) {
   const ptx_instruction *pI = dynamic_cast<const ptx_instruction *>(inst);
 
@@ -1392,7 +1478,10 @@ void atom_callback(const inst_t *inst, ptx_thread_info *thread) {
 
   // Get operand values
   src1_data = thread->get_operand_value(src1, src1, to_type, thread, 1);  // a
-  if (dst.get_symbol()->type()) {
+  if (pI->get_vector() != 0) {
+    // .v2.f32: handled below once the address is decoded; the scalar
+    // operand fetch would misread the vector source/destination.
+  } else if (dst.get_symbol()->type()) {
     src2_data = thread->get_operand_value(src2, dst, to_type, thread, 1);  // b
   } else {
     // This is the case whent he first argument (dest) is '_'
@@ -1413,6 +1502,36 @@ void atom_callback(const inst_t *inst, ptx_thread_info *thread) {
   decode_space(space, thread, src1, mem, effective_address);
   assert(mem);
   assert(space == global_space || space == shared_space);
+
+  if (pI->get_vector() != 0) {
+    // .v2.f32 add/min/max (validated in ptx_instruction): one 8-byte
+    // read-modify-write, old pair to the vector destination.
+    if ((effective_address & 7ULL) != 0 || !dst.is_vector() ||
+        dst.get_vect_nelem() != 2 || !src2.is_vector() ||
+        src2.get_vect_nelem() != 2) {
+      printf(
+          "Execution error: atom .v2.f32 needs an 8-byte aligned address "
+          "and two-element vector operands\n");
+      fflush(stdout);
+      abort();
+    }
+    float old_pair[2] = {0.0f, 0.0f};
+    mem->read(effective_address, sizeof(old_pair), old_pair);
+    ptx_reg_t operand_pair[2] = {};
+    thread->get_vector_operand_values(src2, operand_pair, 2);
+    float new_pair[2];
+    for (unsigned i = 0; i < 2; ++i) {
+      new_pair[i] = atom_red_f32_result(pI->get_atomic(), old_pair[i],
+                                        operand_pair[i].f32);
+      if (!dst.vector_element_is_sink(i)) {
+        ptx_reg_t old_reg;
+        old_reg.f32 = old_pair[i];
+        thread->set_reg(dst.vec_symbol(i), old_reg);
+      }
+    }
+    mem->write(effective_address, sizeof(new_pair), new_pair, thread, pI);
+    return;
+  }
 
   // Copy value pointed to in operand 'a' into register 'd'
   // (i.e. copy src1_data to dst)
@@ -1637,6 +1756,11 @@ void atom_callback(const inst_t *inst, ptx_thread_info *thread) {
           op_result.s64 = MY_MIN_I(data.s64, src2_data.s64);
           data_ready = true;
           break;
+        case F32_TYPE:
+          op_result.f32 =
+              atom_red_f32_result(ATOMIC_MIN, data.f32, src2_data.f32);
+          data_ready = true;
+          break;
         default:
           printf(
               "Execution error: type mismatch with instruction\natom.MIN only "
@@ -1664,6 +1788,11 @@ void atom_callback(const inst_t *inst, ptx_thread_info *thread) {
           break;
         case S64_TYPE:
           op_result.s64 = MY_MAX_I(data.s64, src2_data.s64);
+          data_ready = true;
+          break;
+        case F32_TYPE:
+          op_result.f32 =
+              atom_red_f32_result(ATOMIC_MAX, data.f32, src2_data.f32);
           data_ready = true;
           break;
         default:
@@ -5566,8 +5695,90 @@ void rcp_impl(const ptx_instruction *pI, ptx_thread_info *thread) {
   thread->set_operand_value(dst, data, i_type, thread, pI);
 }
 
+namespace {
+void red_callback(const inst_t *inst, ptx_thread_info *thread) {
+  const ptx_instruction *pI = dynamic_cast<const ptx_instruction *>(inst);
+  const operand_info &dst = pI->dst();   // [a]
+  const operand_info &src1 = pI->src1();  // b
+  addr_t effective_address =
+      thread->get_operand_value(dst, dst, F32_TYPE, thread, 1).u64;
+  memory_space_t space = pI->get_space();
+  normalize_scoped_shared_space(space, pI);
+  if (space == undefined_space) space = generic_space;
+  if (space == shared_space && effective_address < SHARED_GENERIC_START)
+    effective_address &= 0x00000000FFFFFFFFULL;
+  memory_space *mem = NULL;
+  decode_space(space, thread, dst, mem, effective_address);
+  assert(mem);
+  assert(space == global_space || space == shared_space);
+  if (pI->get_vector() != 0) {
+    if ((effective_address & 7ULL) != 0 || !src1.is_vector() ||
+        src1.get_vect_nelem() != 2) {
+      printf(
+          "Execution error: red .v2.f32 needs an 8-byte aligned address "
+          "and a two-element vector operand\n");
+      fflush(stdout);
+      abort();
+    }
+    float pair[2] = {0.0f, 0.0f};
+    mem->read(effective_address, sizeof(pair), pair);
+    ptx_reg_t operand_pair[2] = {};
+    thread->get_vector_operand_values(src1, operand_pair, 2);
+    for (unsigned i = 0; i < 2; ++i) {
+      pair[i] = atom_red_f32_result(pI->get_atomic(), pair[i],
+                                    operand_pair[i].f32);
+    }
+    mem->write(effective_address, sizeof(pair), pair, thread, pI);
+    return;
+  }
+  float old_value = 0.0f;
+  mem->read(effective_address, sizeof(old_value), &old_value);
+  const float operand =
+      thread->get_operand_value(src1, src1, F32_TYPE, thread, 1).f32;
+  const float new_value =
+      atom_red_f32_result(pI->get_atomic(), old_value, operand);
+  mem->write(effective_address, sizeof(new_value), &new_value, thread, pI);
+}
+}  // namespace
+
 void red_impl(const ptx_instruction *pI, ptx_thread_info *thread) {
-  inst_not_implemented(pI);
+  // Supported subset: red{.space}.add/min/max{.noftz}{.v2}.f32 [a], b;
+  // every other red form fails closed here rather than being dropped.
+  const bool f32_rmw =
+      pI->get_type() == F32_TYPE &&
+      (pI->get_atomic() == ATOMIC_ADD || pI->get_atomic() == ATOMIC_MIN ||
+       pI->get_atomic() == ATOMIC_MAX);
+  if (!f32_rmw || pI->get_num_operands() != 2) {
+    printf(
+        "GPGPU-Sim PTX: ERROR ** unsupported red form (only f32 "
+        "add/min/max, scalar or .v2): %s\n",
+        pI->get_source());
+    fflush(stdout);
+    abort();
+  }
+  if (thread->m_dsm_remote) {
+    printf(
+        "GPGPU-Sim PTX: ERROR ** remote DSM red is not supported: %s\n",
+        pI->get_source());
+    fflush(stdout);
+    abort();
+  }
+  const operand_info &dst = pI->dst();
+  addr_t effective_address =
+      thread->get_operand_value(dst, dst, F32_TYPE, thread, 1).u64;
+  memory_space_t space = pI->get_space();
+  normalize_scoped_shared_space(space, pI);
+  if (space == undefined_space) space = generic_space;
+  if (space == shared_space && effective_address < SHARED_GENERIC_START)
+    effective_address &= 0x00000000FFFFFFFFULL;
+  memory_space *mem = NULL;
+  decode_space(space, thread, dst, mem, effective_address);
+  (void)mem;
+  assert(space == global_space || space == shared_space);
+  thread->m_last_effective_address = effective_address;
+  thread->m_last_memory_space = space;
+  thread->m_last_dram_callback.function = red_callback;
+  thread->m_last_dram_callback.instruction = pI;
 }
 
 void rem_impl(const ptx_instruction *pI, ptx_thread_info *thread) {
