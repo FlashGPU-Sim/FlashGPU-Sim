@@ -1586,6 +1586,8 @@ ptx_instruction::ptx_instruction(
       case SAT_OPTION:
         m_saturation_mode = 1;
         break;
+      case RELU_OPTION:
+        break;
       case SATFINITE_OPTION:
         m_saturation_mode = 1;
         if (m_is_mma_instruction) m_mma_saturate = true;
