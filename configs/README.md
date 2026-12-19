@@ -12,6 +12,8 @@ starting points for simulation and architecture studies.
 
 - **Compute capability:** 9.0
 - **Resources:** 132 SMs, 80 memory channels, and 160 L2/memory subpartitions
+- **Occupancy limits:** 2048 resident threads (64 warps) and 32 resident
+  CTAs per SM, 65536 registers per SM
 - **Timing models:** TMA, ordinary `cp.async`, `mbarrier`, MMA, and WGMMA
 - **PTX transformation:** Register allocation and SASS-guided conservative
   instruction reordering
@@ -31,6 +33,8 @@ See the [B200 model notes](SM100_B200/README.md) for assumptions and limits.
 
 - **Compute capability:** 10.0
 - **Resources:** 148 SMs, 16 memory channels, and 192 L2/memory subpartitions
+- **Occupancy limits:** 2048 resident threads (64 warps) and 32 resident
+  CTAs per SM, 65536 registers per SM
 - **Timing models:** TMA, ordinary `cp.async`, `mbarrier`, MMA, and TCGen05
 - **PTX transformation:** SASS-guided conservative instruction reordering
 - **Clock domains (MHz):** `1080:1080:1155:3996`
