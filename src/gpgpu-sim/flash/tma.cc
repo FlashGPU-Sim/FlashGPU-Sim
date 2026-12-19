@@ -2,6 +2,7 @@
 #include "panic.h"
 #include "tb_cluster.h"
 #include "tensormap.h"
+#include "tma_layout.h"
 #include "tma_opaque_tensormap.h"
 #include "tma_reduction.h"
 #include "tma_store_source.h"
@@ -527,6 +528,14 @@ static bool validate_tensormap(uint64_t tensormap_addr,
     exit(1);
   }
 
+  if (const char *reason = tensormap.validate()) {
+    printf("TMA ERROR: invalid tensormap at 0x%llx: %s\n",
+           (unsigned long long)tensormap_addr, reason);
+    tensormap.print();
+    fflush(stdout);
+    exit(1);
+  }
+
   unsigned tensormap_dim = tensormap.num_dims();
   if (tensormap_dim != inst_dim) {
     printf("TMA ERROR: Dimension mismatch - instruction is %uD but tensormap "
@@ -608,10 +617,11 @@ struct tma_agu_state_t {
   // Tensor mode state (multi-dimensional tile traversal)
   uint32_t num_dims = 0;            // Number of dimensions (1-5)
   uint32_t elem_size = 0;           // Element size in bytes
-  uint32_t box_dim[5] = {0};        // Tile dimensions [d0, d1, d2, d3, d4]
+  uint32_t box_dim[5] = {0}; // Loaded tile dimensions (box / traversal)
+  uint32_t element_stride[5] = {1, 1, 1, 1, 1}; // Traversal strides
   uint32_t global_dim[5] = {0};     // Global tensor dimensions
   int32_t start_coords[5] = {0};    // Starting coordinates of this tile
-  uint64_t global_strides[5] = {0}; // Strides for each dimension
+  uint64_t global_strides[5] = {0}; // Byte step per loaded element, per dim
   uint32_t tile_coords[5] = {0};    // Current position within tile (odometer)
   uint64_t curr_row_addr = 0;       // Base physical address of current row
   uint32_t offset_in_row = 0;       // Byte offset within current row
@@ -641,17 +651,24 @@ public:
     state.num_dims = tm.num_dims();
     state.elem_size = tm.get_element_size();
 
-    // Cache box dimensions and global dimensions
+    // Cache loaded box dimensions and global dimensions.  The bounding
+    // box spans boxDim positions stepped by the traversal stride, so the
+    // tile holds ceil(boxDim / stride) elements per dimension.
     for (uint32_t d = 0; d < state.num_dims; d++) {
-      state.box_dim[d] = tm.fields.boxDim[d];
+      state.box_dim[d] = tm.loaded_box_dim(d);
+      state.element_stride[d] = tm.traversal_stride(d);
       state.global_dim[d] = tm.fields.globalDim[d];
       state.start_coords[d] = start_coords[d];
     }
 
-    // Calculate strides: stride[0] = elem_size, stride[i] = globalStrides[i-1]
-    state.global_strides[0] = state.elem_size;
+    // Byte step between consecutive loaded elements: dimension 0 is
+    // contiguous elements (strided only under an interleaved layout),
+    // higher dimensions step by traversal stride * global stride.
+    state.global_strides[0] =
+        static_cast<uint64_t>(state.elem_size) * state.element_stride[0];
     for (uint32_t d = 1; d < state.num_dims; d++) {
-      state.global_strides[d] = tm.fields.globalStrides[d - 1];
+      state.global_strides[d] =
+          tm.fields.globalStrides[d - 1] * state.element_stride[d];
     }
 
     // Initialize tile coordinates to (0,0,...,0)
@@ -663,8 +680,10 @@ public:
     // may precede the tensor base when OOB L2 traffic is enabled.
     int64_t byte_offset = 0;
     for (uint32_t d = 0; d < state.num_dims; d++) {
+      const uint64_t unscaled_stride =
+          d == 0 ? state.elem_size : tm.fields.globalStrides[d - 1];
       byte_offset += static_cast<int64_t>(start_coords[d]) *
-                     static_cast<int64_t>(state.global_strides[d]);
+                     static_cast<int64_t>(unscaled_stride);
     }
     if (byte_offset < 0) {
       state.curr_row_addr =
@@ -678,18 +697,26 @@ public:
     state.offset_in_row = 0;
     state.done = false;
 
-    // Precompute the dim0 intersection with the tensor.  Both boundaries are
-    // tile-relative so a negative start coordinate produces leading fill
-    // bytes followed by valid data.
-    const int64_t row_start = start_coords[0];
-    const int64_t row_end = row_start + state.box_dim[0];
-    const int64_t valid_start = std::max<int64_t>(row_start, 0);
-    const int64_t valid_end = std::min<int64_t>(row_end, state.global_dim[0]);
+    // Precompute the dim0 intersection with the tensor in loaded-element
+    // space: loaded index i touches coordinate start + i * stride, so the
+    // valid loaded indices form one contiguous interval.  Both boundaries
+    // are tile-relative so a negative start coordinate produces leading
+    // fill bytes followed by valid data.
+    const int64_t stride0 = state.element_stride[0];
+    const int64_t loaded = state.box_dim[0];
+    // First i with start + i*stride >= 0; first i with coord >= global.
+    auto first_index_at_least = [&](int64_t target) {
+      int64_t num = target - start_coords[0];
+      int64_t idx = num <= 0 ? num / stride0 : (num + stride0 - 1) / stride0;
+      return std::max<int64_t>(0, std::min<int64_t>(idx, loaded));
+    };
+    const int64_t valid_start = first_index_at_least(0);
+    const int64_t valid_end = first_index_at_least(state.global_dim[0]);
     if (valid_start < valid_end) {
       state.valid_row_start_bytes =
-          static_cast<uint32_t>(valid_start - row_start) * state.elem_size;
+          static_cast<uint32_t>(valid_start) * state.elem_size;
       state.valid_row_end_bytes =
-          static_cast<uint32_t>(valid_end - row_start) * state.elem_size;
+          static_cast<uint32_t>(valid_end) * state.elem_size;
     } else {
       state.valid_row_start_bytes = state.row_bytes;
       state.valid_row_end_bytes = state.row_bytes;
@@ -764,11 +791,25 @@ public:
             state.offset_in_row >= state.valid_row_end_bytes;
       }
 
-      // Calculate address: current_row_base + offset_within_row
-      out_addr = state.curr_row_addr + state.offset_in_row;
+      // Calculate address.  With a strided dimension 0 (interleaved
+      // layout) loaded elements are spaced by the traversal stride in
+      // global memory, so map the loaded-byte offset through it and cap
+      // the request at the current element.
+      uint32_t element_remaining = state.row_bytes - state.offset_in_row;
+      if (state.element_stride[0] == 1) {
+        out_addr = state.curr_row_addr + state.offset_in_row;
+      } else {
+        const uint32_t index = state.offset_in_row / state.elem_size;
+        const uint32_t within = state.offset_in_row % state.elem_size;
+        out_addr = state.curr_row_addr +
+                   static_cast<uint64_t>(index) * state.global_strides[0] +
+                   within;
+        element_remaining = state.elem_size - within;
+      }
 
       // Never mix fill and valid bytes in one request.
-      uint32_t row_remaining = state.row_bytes - state.offset_in_row;
+      uint32_t row_remaining =
+          std::min(state.row_bytes - state.offset_in_row, element_remaining);
       if (!state.row_is_oob) {
         if (state.offset_in_row < state.valid_row_start_bytes) {
           row_remaining = std::min(row_remaining, state.valid_row_start_bytes -
@@ -825,7 +866,9 @@ private:
     state.row_is_oob = false;
     for (uint32_t d = 1; d < state.num_dims; d++) {
       const int64_t coord =
-          static_cast<int64_t>(state.start_coords[d]) + state.tile_coords[d];
+          static_cast<int64_t>(state.start_coords[d]) +
+          static_cast<int64_t>(state.tile_coords[d]) *
+              state.element_stride[d];
       if (coord < 0 || coord >= state.global_dim[d]) {
         state.row_is_oob = true;
         break;
@@ -2434,48 +2477,18 @@ static void compute_tile_strides(const tensormap_descriptor_t &tensormap,
 
   tile_strides[0] = elem_size;
   for (uint32_t d = 1; d < num_dims; d++) {
-    tile_strides[d] = tile_strides[d - 1] * tensormap.fields.boxDim[d - 1];
+    tile_strides[d] = tile_strides[d - 1] * tensormap.loaded_box_dim(d - 1);
   }
 }
 
-// Apply TMA swizzle transformation to shared memory address
-//
-// Mask-based implementation matching Hopper/Blackwell hardware behavior.
-// Assumes 128B row stride for row extraction (addr >> 7).
-// Applies XOR permutation at 16B granularity (shift = 4).
+// Apply the TMA swizzle transformation to a shared-memory tile offset.
+// The permutation (including the 96-byte mode, the 128-byte atomicity
+// sub-modes and the destination base phase) lives in tma_layout.h.
 static uint64_t apply_tma_swizzle(uint64_t linear_offset,
                                   uint32_t smem_base_addr,
-                                  uint32_t swizzle_mode, uint32_t row_bytes) {
-  if (swizzle_mode == TMA_SWIZZLE_NONE)
-    return linear_offset;
-
-  uint32_t mask = 0;
-  constexpr uint32_t shift = 4; // 16B granularity
-
-  switch (swizzle_mode) {
-  case TMA_SWIZZLE_128B:
-    mask = 0x7;
-    break; // 3 bits, cycle of 8
-  case TMA_SWIZZLE_64B:
-    mask = 0x3;
-    break; // 2 bits, cycle of 4
-  case TMA_SWIZZLE_32B:
-    mask = 0x1;
-    break; // 1 bit, cycle of 2
-  case TMA_SWIZZLE_96B:
-    printf("ERROR: TMA 96B swizzle mode is not yet implemented\n");
-    abort();
-  default:
-    printf("ERROR: Unknown TMA swizzle mode %u\n", swizzle_mode);
-    abort();
-  }
-
-  // Extract row information assuming 128B stride
-  // In Hopper/Blackwell hardware, row extraction is based on 128B alignment
-  uint32_t row_bits = (uint32_t)(linear_offset >> 7);
-
-  // Apply XOR permutation: addr XOR ((row_bits & mask) << shift)
-  return linear_offset ^ ((uint64_t)(row_bits & mask) << shift);
+                                  uint32_t swizzle_mode) {
+  return flash_gpgpu_sim::tma_swizzled_offset(linear_offset, smem_base_addr,
+                                              swizzle_mode);
 }
 
 // Generate 128B-aligned memory fetch requests
@@ -2526,47 +2539,55 @@ static void traverse_tensor_dim(int dim, const int32_t current_coords[5],
   uint32_t elem_size = tensormap.get_element_size();
 
   if (dim == 0) {
-    // Base case: innermost dimension (contiguous)
-    int64_t start_x = current_coords[0];
-    uint32_t box_width = tensormap.fields.boxDim[0];
-    uint32_t global_width = tensormap.fields.globalDim[0];
+    // Base case: innermost dimension.  Loaded index i touches coordinate
+    // start + i * traversal_stride; the stride exceeds 1 only for an
+    // interleaved layout, where loaded elements are spaced in global
+    // memory and compacted in the tile.
+    const int64_t start_x = current_coords[0];
+    const uint32_t loaded_width = tensormap.loaded_box_dim(0);
+    const uint32_t stride_x = tensormap.traversal_stride(0);
+    const int64_t global_width = tensormap.fields.globalDim[0];
 
-    // Calculate valid range intersection: [start_x, start_x + box_width) ∩ [0,
-    // global_width)
-    int64_t valid_start = start_x;
-    int64_t valid_end = start_x + box_width;
-
-    // Check if completely out of bounds
-    if (valid_start >= global_width || valid_end <= 0) {
-      return; // No valid data, skip
+    if (stride_x == 1) {
+      // Contiguous row: intersect [start_x, start_x + loaded) with
+      // [0, global_width) and fetch the valid span.
+      int64_t valid_start = std::max<int64_t>(start_x, 0);
+      int64_t valid_end =
+          std::min<int64_t>(start_x + loaded_width, global_width);
+      if (valid_start >= valid_end)
+        return;
+      uint64_t phys_start_addr =
+          base_addr + static_cast<uint64_t>(valid_start) * elem_size;
+      uint64_t valid_tile_offset =
+          tile_offset +
+          static_cast<uint64_t>(valid_start - start_x) * elem_size;
+      uint32_t valid_bytes =
+          static_cast<uint32_t>(valid_end - valid_start) * elem_size;
+      gen_aligned_req(phys_start_addr, valid_tile_offset, valid_bytes,
+                      requests);
+      return;
     }
 
-    // Clamp to valid tensor boundaries
-    valid_start = std::max<int64_t>(valid_start, 0);
-    valid_end = std::min<int64_t>(valid_end, global_width);
-
-    if (valid_start >= valid_end)
-      return;
-
-    // Calculate physical start address and total bytes
-    uint64_t phys_start_addr =
-        base_addr + static_cast<uint64_t>(valid_start) * elem_size;
-    uint64_t valid_tile_offset =
-        tile_offset + static_cast<uint64_t>(valid_start - start_x) * elem_size;
-    uint32_t valid_bytes =
-        static_cast<uint32_t>(valid_end - valid_start) * elem_size;
-
-    // Generate aligned memory fetch requests
-    gen_aligned_req(phys_start_addr, valid_tile_offset, valid_bytes, requests);
+    for (uint32_t i = 0; i < loaded_width; i++) {
+      const int64_t coord = start_x + static_cast<int64_t>(i) * stride_x;
+      if (coord < 0 || coord >= global_width)
+        continue; // OOB element: tile slot keeps the fill pattern
+      requests.push_back(
+          {base_addr + static_cast<uint64_t>(coord) * elem_size,
+           tile_offset + static_cast<uint64_t>(i) * elem_size, elem_size});
+    }
 
   } else {
-    // Recursive case: traverse higher dimensions
-    uint32_t box_extent = tensormap.fields.boxDim[dim];
+    // Recursive case: traverse higher dimensions by loaded index,
+    // stepping the tensor coordinate by the traversal stride.
+    uint32_t box_extent = tensormap.loaded_box_dim(dim);
     uint32_t global_extent = tensormap.fields.globalDim[dim];
+    uint32_t traversal = tensormap.traversal_stride(dim);
     uint64_t stride = tensormap.fields.globalStrides[dim - 1];
 
     for (uint32_t i = 0; i < box_extent; i++) {
-      int64_t current_coord = static_cast<int64_t>(current_coords[dim]) + i;
+      int64_t current_coord = static_cast<int64_t>(current_coords[dim]) +
+                              static_cast<int64_t>(i) * traversal;
 
       // OOB check: skip if outside valid tensor range
       if (current_coord < 0 || current_coord >= global_extent) {
@@ -2708,6 +2729,18 @@ static void do_tma_transfer(
     memory_space *shared_mem, memory_space *global_mem, uint32_t smem_addr,
     ptx_thread_info *thread, const ptx_instruction *pI, bool is_load,
     tma_reduction_op_t reduction_op = tma_reduction_op_t::NONE) {
+  if (const char *reason = tensormap.validate()) {
+    printf("TMA ERROR: invalid tensormap: %s\n", reason);
+    tensormap.print();
+    abort();
+  }
+  if (is_load &&
+      tensormap.fields.swizzle == TMA_SWIZZLE_128B_ATOM_32B_FLIP_8B) {
+    // PTX restricts the 8-byte-flip sub-mode to the store direction.
+    printf("TMA ERROR: 128B swizzle with 32B atomicity and 8B flip is "
+           "only legal for shared -> global stores\n");
+    abort();
+  }
   // For load operations, pre-fill the entire tile in shared memory with OOB
   // fill value
   if (is_load) {
@@ -2727,10 +2760,19 @@ static void do_tma_transfer(
 
   auto memory_requests = generate_tma_requests(tensormap, coords);
   uint32_t swizzle_mode = tensormap.fields.swizzle;
-  uint32_t elem_size = tensormap.get_element_size();
-  uint32_t row_bytes = tensormap.fields.boxDim[0] * elem_size;
 
-  constexpr uint32_t SWIZZLE_GRANULARITY = 16;
+  // Swizzle pieces must not cross a permutation boundary: 16 bytes, or
+  // 8 bytes for the flip sub-mode.  Tile offsets are not necessarily
+  // boundary-aligned (interleaved/strided rows, partial OOB spans).
+  const uint32_t swizzle_granularity =
+      swizzle_mode == TMA_SWIZZLE_128B_ATOM_32B_FLIP_8B ? 8 : 16;
+  auto swizzle_piece_size = [&](uint64_t logical_offset,
+                                uint32_t remaining) {
+    uint32_t to_boundary = swizzle_granularity -
+                           static_cast<uint32_t>(logical_offset %
+                                                 swizzle_granularity);
+    return std::min(to_boundary, remaining);
+  };
   constexpr uint32_t LOCAL_BUF_SIZE = 128;
   alignas(16) unsigned char local_data_buf[LOCAL_BUF_SIZE];
 
@@ -2762,16 +2804,16 @@ static void do_tma_transfer(
           *reinterpret_cast<float *>(data_buffer));
 
       if (swizzle_mode != TMA_SWIZZLE_NONE) {
-        for (uint32_t sub_offset = 0; sub_offset < req_size;
-             sub_offset += SWIZZLE_GRANULARITY) {
-          uint32_t sub_size =
-              std::min(SWIZZLE_GRANULARITY, req_size - sub_offset);
+        for (uint32_t sub_offset = 0; sub_offset < req_size;) {
           uint64_t logical_offset = tile_offset + sub_offset;
-          uint64_t swizzled_offset = apply_tma_swizzle(
-              logical_offset, smem_addr, swizzle_mode, row_bytes);
+          uint32_t sub_size =
+              swizzle_piece_size(logical_offset, req_size - sub_offset);
+          uint64_t swizzled_offset =
+              apply_tma_swizzle(logical_offset, smem_addr, swizzle_mode);
 
           shared_mem->write(smem_addr + swizzled_offset, sub_size,
                             data_buffer + sub_offset, thread, pI);
+          sub_offset += sub_size;
         }
       } else {
         // No swizzle - write contiguously
@@ -2782,16 +2824,16 @@ static void do_tma_transfer(
     } else {
       // Store: shared -> global (reverse swizzle)
       if (swizzle_mode != TMA_SWIZZLE_NONE) {
-        for (uint32_t sub_offset = 0; sub_offset < req_size;
-             sub_offset += SWIZZLE_GRANULARITY) {
-          uint32_t sub_size =
-              std::min(SWIZZLE_GRANULARITY, req_size - sub_offset);
+        for (uint32_t sub_offset = 0; sub_offset < req_size;) {
           uint64_t logical_offset = tile_offset + sub_offset;
-          uint64_t swizzled_offset = apply_tma_swizzle(
-              logical_offset, smem_addr, swizzle_mode, row_bytes);
+          uint32_t sub_size =
+              swizzle_piece_size(logical_offset, req_size - sub_offset);
+          uint64_t swizzled_offset =
+              apply_tma_swizzle(logical_offset, smem_addr, swizzle_mode);
 
           shared_mem->read(smem_addr + swizzled_offset, sub_size,
                            data_buffer + sub_offset);
+          sub_offset += sub_size;
         }
       } else {
         // No swizzle - read contiguously
