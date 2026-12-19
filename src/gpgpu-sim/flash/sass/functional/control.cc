@@ -1,3 +1,4 @@
+#include "control_paths.h"
 #include "internal.h"
 
 #include <algorithm>
@@ -36,10 +37,10 @@ step_result execute_nanosleep(const instruction &inst, warp_state &state,
       (duration != nullptr && duration->immediate < 0))
     return unsupported(inst,
                        "expected one immediate or register sleep duration");
-  // Functional execution has no elapsed-time state. The guarded wait loop
-  // still rechecks its mbarrier predicate on subsequent SASS instructions.
-  advance(inst, state);
-  return {step_status::kAdvanced, {}};
+  // A sleeping arm must let a live sibling run (native polling loops may
+  // contain NANOSLEEP instead of YIELD). Duration remains a timing concern;
+  // this functional transition does not claim a calibrated sleep interval.
+  return yield_to_sibling(inst, state);
 }
 
 step_result execute_usetmaxreg(const instruction &inst, warp_state &state,
@@ -423,25 +424,7 @@ step_result execute_warpsync(const instruction &, warp_state &,
 // Resume an arm after its collective block using its own BSSY frames. Shared
 // outer frames stay live, preserving arrivals made by other arms meanwhile.
 bool resume_collective_return(warp_state &state) {
-  for (auto it = state.collective_returns.begin();
-       it != state.collective_returns.end(); ++it) {
-    if (it->common_stack != state.reconvergence_stack)
-      continue;
-    for (const auto &entry : it->local_frames) {
-      if (state.reconvergence[entry.first].valid)
-        return false;
-    }
-    for (auto entry = it->local_frames.rbegin();
-         entry != it->local_frames.rend(); ++entry) {
-      state.reconvergence[entry->first] = entry->second;
-      state.reconvergence_stack.push_back(entry->first);
-    }
-    state.pc = it->pc;
-    state.active_mask = it->active_mask;
-    state.collective_returns.erase(it);
-    return true;
-  }
-  return false;
+  return resume_saved_path(state, state.collective_returns);
 }
 
 step_result execute_collective_marker(const instruction &inst,
@@ -508,7 +491,8 @@ step_result execute_collective_marker(const instruction &inst,
     }
     suspended.common_stack = state.reconvergence_stack;
     state.collective_waiting.push_back(std::move(suspended));
-    if (resume_collective_return(state))
+    if (resume_saved_path(state, state.yielded_paths) ||
+        resume_collective_return(state))
       return {step_status::kAdvanced, {}};
     if (!state.reconvergence_stack.empty()) {
       auto &outer = state.reconvergence[state.reconvergence_stack.back()];
@@ -663,7 +647,8 @@ step_result execute_bsync(const instruction &inst, warp_state &state,
     return {step_status::kAdvanced, {}};
   }
   if (frame.arrived_mask != frame.participating_mask) {
-    if (resume_collective_return(state))
+    if (resume_saved_path(state, state.yielded_paths) ||
+        resume_collective_return(state))
       return {step_status::kAdvanced, {}};
     return unsupported(inst, "BSYNC is missing a divergent path");
   }
@@ -718,8 +703,12 @@ step_result execute_break(const instruction &inst, warp_state &state,
         state.pc = path.pc;
         return {step_status::kAdvanced, {}};
       }
-      if (frame.arrived_mask != frame.participating_mask)
+      if (frame.arrived_mask != frame.participating_mask) {
+        frame.escaped_paths.push_back({inst.pc + kInstructionBytes, breaking});
+        if (resume_saved_path(state, state.yielded_paths))
+          return {step_status::kAdvanced, {}};
         return unsupported(inst, "BREAK is missing an inner path");
+      }
 
       const uint64_t target_pc = frame.target_pc;
       const uint32_t participating_mask = frame.participating_mask;
@@ -1015,6 +1004,8 @@ step_result execute_exit(const instruction &inst, warp_state &state,
       state.pc = path.pc;
       return {step_status::kAdvanced, {}};
     }
+    if (resume_saved_path(state, state.yielded_paths))
+      return {step_status::kAdvanced, {}};
     if (frame.arrived_mask != frame.participating_mask)
       return unsupported(inst, "EXIT is missing a BSSY divergent path");
     if (!frame.escaped_paths.empty() && state.reconvergence_stack.size() < 2)
@@ -1070,7 +1061,7 @@ step_result execute_exit(const instruction &inst, warp_state &state,
 
 void register_control_semantics(frontend &target) {
   target.register_semantics("NOP", execute_nop);
-  target.register_semantics("YIELD", execute_nop);
+  target.register_semantics("YIELD", execute_yield);
   target.register_semantics("NANOSLEEP", execute_nanosleep);
   target.register_semantics("NANOSLEEP.SYNCS", execute_nanosleep);
   target.register_semantics("USETMAXREG.TRY_ALLOC.CTAPOOL", execute_usetmaxreg);
