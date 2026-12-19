@@ -117,6 +117,7 @@
 #include <iomanip>
 #include <iostream>
 #include <limits>
+#include <map>
 #include <regex>
 #include <set>
 #include <sstream>
@@ -8591,6 +8592,40 @@ extern "C" CUresult CUDAAPI cuMemPrefetchAsync_ptsz(CUdeviceptr devPtr,
   return CUDA_SUCCESS;
 }
 
+namespace {
+// cudaErrorNotSupported (801) and cudaErrorStreamCaptureUnsupported (900)
+// postdate the vendored headers; spell them numerically.
+const cudaError_t kErrorNotSupported = (cudaError_t)801;
+const cudaError_t kErrorStreamCaptureUnsupported = (cudaError_t)900;
+
+struct mem_pool_state {
+  unsigned long long release_threshold = ~0ULL;
+  int reuse_follow_event_dependencies = 1;
+  int reuse_allow_opportunistic = 1;
+  int reuse_allow_internal_dependencies = 1;
+  unsigned long long reserved_current = 0;
+  unsigned long long reserved_high = 0;
+  unsigned long long used_current = 0;
+  unsigned long long used_high = 0;
+};
+mem_pool_state &default_mem_pool() {
+  static mem_pool_state pool;
+  return pool;
+}
+std::map<int, mem_pool_state *> &device_mem_pools() {
+  static std::map<int, mem_pool_state *> pools;
+  return pools;
+}
+enum cudaFuncCache &device_cache_config() {
+  static enum cudaFuncCache config = cudaFuncCachePreferNone;
+  return config;
+}
+enum cudaSharedMemConfig &device_shared_mem_config() {
+  static enum cudaSharedMemConfig config = cudaSharedMemBankSizeDefault;
+  return config;
+}
+}  // namespace
+
 extern "C" {
 
 #define cuda_error_not_impl \
@@ -8602,31 +8637,87 @@ extern "C" {
   return cudaSuccess;
 
 __host__ cudaError_t CUDARTAPI cudaThreadExchangeStreamCaptureMode(enum cudaStreamCaptureMode *mode) {
-  cuda_error_not_impl;
+  if (!mode) return g_last_cudaError = cudaErrorInvalidValue;
+  static thread_local enum cudaStreamCaptureMode current =
+      cudaStreamCaptureModeGlobal;
+  enum cudaStreamCaptureMode previous = current;
+  current = *mode;
+  *mode = previous;
+  return g_last_cudaError = cudaSuccess;
 }
 
 __host__ cudaError_t CUDARTAPI cudaDeviceGetDefaultMemPool(cudaMemPool_t *memPool, int device) {
-  cuda_error_not_impl;
+  (void)device;
+  if (!memPool) return g_last_cudaError = cudaErrorInvalidValue;
+  *memPool = (cudaMemPool_t)&default_mem_pool();
+  return g_last_cudaError = cudaSuccess;
 }
 
 __host__ cudaError_t CUDARTAPI cudaMemPoolGetAttribute(cudaMemPool_t memPool, enum cudaMemPoolAttr attr, void *value ) {
-  cuda_error_not_impl;
+  if (!memPool || !value) return g_last_cudaError = cudaErrorInvalidValue;
+  mem_pool_state *pool = (mem_pool_state *)memPool;
+  switch (attr) {
+    case cudaMemPoolReuseFollowEventDependencies:
+      *(int *)value = pool->reuse_follow_event_dependencies; break;
+    case cudaMemPoolReuseAllowOpportunistic:
+      *(int *)value = pool->reuse_allow_opportunistic; break;
+    case cudaMemPoolReuseAllowInternalDependencies:
+      *(int *)value = pool->reuse_allow_internal_dependencies; break;
+    case cudaMemPoolAttrReleaseThreshold:
+      *(unsigned long long *)value = pool->release_threshold; break;
+    case cudaMemPoolAttrReservedMemCurrent:
+      *(unsigned long long *)value = pool->reserved_current; break;
+    case cudaMemPoolAttrReservedMemHigh:
+      *(unsigned long long *)value = pool->reserved_high; break;
+    case cudaMemPoolAttrUsedMemCurrent:
+      *(unsigned long long *)value = pool->used_current; break;
+    case cudaMemPoolAttrUsedMemHigh:
+      *(unsigned long long *)value = pool->used_high; break;
+    default:
+      return g_last_cudaError = cudaErrorInvalidValue;
+  }
+  return g_last_cudaError = cudaSuccess;
 }
 
 __host__ cudaError_t CUDARTAPI cudaMemPoolSetAttribute(cudaMemPool_t memPool, enum cudaMemPoolAttr attr, void *value ) {
-  cuda_error_not_impl;
+  if (!memPool || !value) return g_last_cudaError = cudaErrorInvalidValue;
+  mem_pool_state *pool = (mem_pool_state *)memPool;
+  switch (attr) {
+    case cudaMemPoolReuseFollowEventDependencies:
+      pool->reuse_follow_event_dependencies = *(int *)value; break;
+    case cudaMemPoolReuseAllowOpportunistic:
+      pool->reuse_allow_opportunistic = *(int *)value; break;
+    case cudaMemPoolReuseAllowInternalDependencies:
+      pool->reuse_allow_internal_dependencies = *(int *)value; break;
+    case cudaMemPoolAttrReleaseThreshold:
+      pool->release_threshold = *(unsigned long long *)value; break;
+    case cudaMemPoolAttrReservedMemHigh:
+      pool->reserved_high = *(unsigned long long *)value; break;
+    case cudaMemPoolAttrUsedMemHigh:
+      pool->used_high = *(unsigned long long *)value; break;
+    default:
+      return g_last_cudaError = cudaErrorInvalidValue;
+  }
+  return g_last_cudaError = cudaSuccess;
 }
 
 __host__ cudaError_t CUDARTAPI cudaMemPoolSetAccess(cudaMemPool_t memPool, const struct cudaMemAccessDesc *descList, size_t count) {
-  cuda_error_not_impl;
+  (void)descList; (void)count;
+  if (!memPool) return g_last_cudaError = cudaErrorInvalidValue;
+  return g_last_cudaError = cudaSuccess;
 }
 
 __host__ cudaError_t CUDARTAPI cudaMemPoolTrimTo(cudaMemPool_t memPool, size_t minBytesToKeep) {
-  cuda_error_not_impl;
+  (void)minBytesToKeep;
+  if (!memPool) return g_last_cudaError = cudaErrorInvalidValue;
+  return g_last_cudaError = cudaSuccess;
 }
 
 __host__ cudaError_t CUDARTAPI cudaStreamIsCapturing(cudaStream_t stream, enum cudaStreamCaptureStatus *pCaptureStatus) {
-  cuda_error_not_impl;
+  (void)stream;
+  if (!pCaptureStatus) return g_last_cudaError = cudaErrorInvalidValue;
+  *pCaptureStatus = cudaStreamCaptureStatusNone;
+  return g_last_cudaError = cudaSuccess;
 }
 
 __host__ cudaError_t CUDARTAPI cudaMallocAsync(void **devPtr, size_t size, cudaStream_t hStream) {
@@ -8634,7 +8725,10 @@ __host__ cudaError_t CUDARTAPI cudaMallocAsync(void **devPtr, size_t size, cudaS
 }
 
 __host__ cudaError_t CUDARTAPI cudaMemcpyPeerAsync(void *dst, int dstDevice, const void *src, int srcDevice, size_t count, cudaStream_t stream __dv(0)) {
-  cuda_error_not_impl;
+  if (dstDevice != srcDevice)
+    return g_last_cudaError = kErrorNotSupported;
+  return cudaMemcpyAsyncInternal(dst, src, count, cudaMemcpyDeviceToDevice,
+                                 stream);
 }
 
 __host__ cudaError_t CUDARTAPI cudaFreeAsync(void *devPtr, cudaStream_t hStream) {
@@ -8642,15 +8736,15 @@ __host__ cudaError_t CUDARTAPI cudaFreeAsync(void *devPtr, cudaStream_t hStream)
 }
 
 __host__ cudaError_t CUDARTAPI cudaIpcOpenEventHandle(cudaEvent_t *event, cudaIpcEventHandle_t handle) {
-  cuda_error_not_impl;
+  return g_last_cudaError = kErrorNotSupported;
 }
 
 __host__ cudaError_t CUDARTAPI cudaIpcGetEventHandle(cudaIpcEventHandle_t *handle, cudaEvent_t event) {
-  cuda_error_not_impl;
+  return g_last_cudaError = kErrorNotSupported;
 }
 
 __host__ cudaError_t CUDARTAPI cudaIpcCloseMemHandle(void *devPtr) {
-  cuda_error_not_impl;
+  return g_last_cudaError = kErrorNotSupported;
 }
 
 __host__ __cudart_builtin__ cudaError_t CUDARTAPI cudaGetDeviceProperties_v2(struct cudaDeviceProp *prop, int device) {
@@ -8658,62 +8752,78 @@ __host__ __cudart_builtin__ cudaError_t CUDARTAPI cudaGetDeviceProperties_v2(str
 }
 
 __host__ cudaError_t CUDARTAPI cudaGraphDebugDotPrint(cudaGraph_t graph, const char *path, unsigned int flags) {
-  cuda_error_not_impl;
+  return g_last_cudaError = kErrorNotSupported;
 }
 
 __host__ cudaError_t CUDARTAPI cudaGraphDestroy(cudaGraph_t graph) {
-  cuda_error_not_impl;
+  return g_last_cudaError = kErrorNotSupported;
 }
 
 __host__ cudaError_t CUDARTAPI cudaGraphExecDestroy(cudaGraphExec_t graphExec) {
-  cuda_error_not_impl;
+  return g_last_cudaError = kErrorNotSupported;
 }
 
 __host__ cudaError_t CUDARTAPI cudaGraphGetNodes(cudaGraph_t graph, cudaGraphNode_t *nodes, size_t *numNodes) {
-  cuda_error_not_impl;
+  return g_last_cudaError = kErrorNotSupported;
 }
 
 __host__ cudaError_t CUDARTAPI cudaGraphInstantiate(cudaGraphExec_t *pGraphExec, cudaGraph_t graph, unsigned long long flags __dv(0)) {
-  cuda_error_not_impl;
+  return g_last_cudaError = kErrorNotSupported;
 }
 
 __host__ cudaError_t CUDARTAPI cudaGraphInstantiateWithFlags(cudaGraphExec_t *pGraphExec, cudaGraph_t graph, unsigned long long flags __dv(0)) {
-  cuda_error_not_impl;
+  return g_last_cudaError = kErrorNotSupported;
 }
 
 __host__ cudaError_t CUDARTAPI cudaGraphLaunch(cudaGraphExec_t graphExec, cudaStream_t stream) {
-  cuda_error_not_impl;
+  return g_last_cudaError = kErrorNotSupported;
 }
 
 __host__ cudaError_t CUDARTAPI cudaGraphNodeGetDependencies(
     cudaGraphNode_t node, cudaGraphNode_t *pDependencies,
     size_t *pNumDependencies) {
-  cuda_error_not_impl;
+  return g_last_cudaError = kErrorNotSupported;
 }
 
 __host__ cudaError_t CUDARTAPI cudaUserObjectCreate(
     cudaUserObject_t *object_out, void *ptr, cudaHostFn_t destroy,
     unsigned int initialRefcount, unsigned int flags) {
-  cuda_error_not_impl;
+  return g_last_cudaError = kErrorNotSupported;
 }
 
 typedef void (CUDART_CB *cudaStreamCallback_t)(cudaStream_t stream, cudaError_t status, void *userData);
 
 __host__ cudaError_t CUDARTAPI cudaStreamAddCallback(cudaStream_t stream,
         cudaStreamCallback_t callback, void *userData, unsigned int flags) {
-  cuda_error_not_impl;
+  if (!callback || flags != 0)
+    return g_last_cudaError = cudaErrorInvalidValue;
+  gpgpu_context *ctx = GPGPU_Context();
+  ctx->the_gpgpusim->g_stream_manager->push(stream_operation(
+      (void *)callback, userData, true, (struct CUstream_st *)stream));
+  return g_last_cudaError = cudaSuccess;
 }
 
 __host__ cudaError_t CUDARTAPI cudaStreamBeginCapture(cudaStream_t stream, enum cudaStreamCaptureMode mode) {
-  cuda_error_not_impl;
+  (void)stream; (void)mode;
+  // Graph capture is not modeled; fail explicitly instead of aborting so
+  // callers can fall back to uncaptured execution.
+  return g_last_cudaError = kErrorStreamCaptureUnsupported;
 }
 
 __host__ cudaError_t CUDARTAPI cudaStreamEndCapture(cudaStream_t stream, cudaGraph_t *pGraph) {
-  cuda_error_not_impl;
+  (void)stream;
+  if (pGraph) *pGraph = NULL;
+  return g_last_cudaError = kErrorStreamCaptureUnsupported;
 }
 
 __host__ cudaError_t CUDARTAPI cudaStreamGetCaptureInfo_v2(cudaStream_t stream, enum cudaStreamCaptureStatus *captureStatus_out, unsigned long long *id_out __dv(0), cudaGraph_t *graph_out __dv(0), const cudaGraphNode_t **dependencies_out __dv(0), size_t *numDependencies_out __dv(0)) {
-  cuda_error_not_impl;
+  (void)stream;
+  if (captureStatus_out) *captureStatus_out = cudaStreamCaptureStatusNone;
+  if (id_out) *id_out = 0;
+  if (graph_out) *graph_out = NULL;
+  if (dependencies_out) *dependencies_out = NULL;
+  if (numDependencies_out) *numDependencies_out = 0;
+  return g_last_cudaError = cudaSuccess;
 }
 
 __host__ cudaError_t CUDARTAPI cudaGetDriverEntryPoint(
@@ -8784,7 +8894,8 @@ __host__ cudaError_t CUDARTAPI cudaGetDriverEntryPointByVersion(
 }
 
 __host__ cudaError_t CUDARTAPI cudaHostUnregister(void *ptr) {
-  cuda_error_not_impl;
+  (void)ptr;
+  return g_last_cudaError = cudaSuccess;
 }
 
 __host__ cudaError_t CUDARTAPI cudaLaunchKernelExC(
@@ -8915,7 +9026,189 @@ CUresult CUDAAPI cuLaunchKernelEx_ptsz(const cu_launch_config_compat *config,
 #endif
 
 __host__ cudaError_t CUDARTAPI cudaLaunchHostFunc(cudaStream_t stream, cudaHostFn_t fn, void *userData) {
-  cuda_error_not_impl;
+  if (!fn) return g_last_cudaError = cudaErrorInvalidValue;
+  gpgpu_context *ctx = GPGPU_Context();
+  ctx->the_gpgpusim->g_stream_manager->push(stream_operation(
+      (void *)fn, userData, false, (struct CUstream_st *)stream));
+  return g_last_cudaError = cudaSuccess;
+}
+
+__host__ cudaError_t CUDARTAPI cudaMemcpyPeer(void *dst, int dstDevice,
+                                              const void *src, int srcDevice,
+                                              size_t count) {
+  if (dstDevice != srcDevice) return g_last_cudaError = kErrorNotSupported;
+  return cudaMemcpyAsyncInternal(dst, src, count, cudaMemcpyDeviceToDevice, 0);
+}
+
+__host__ cudaError_t CUDARTAPI cudaMemPoolCreate(
+    cudaMemPool_t *memPool, const struct cudaMemPoolProps *poolProps) {
+  if (!memPool || !poolProps) return g_last_cudaError = cudaErrorInvalidValue;
+  *memPool = (cudaMemPool_t) new mem_pool_state();
+  return g_last_cudaError = cudaSuccess;
+}
+
+__host__ cudaError_t CUDARTAPI cudaMemPoolDestroy(cudaMemPool_t memPool) {
+  if (!memPool || (mem_pool_state *)memPool == &default_mem_pool())
+    return g_last_cudaError = cudaErrorInvalidValue;
+  delete (mem_pool_state *)memPool;
+  return g_last_cudaError = cudaSuccess;
+}
+
+__host__ cudaError_t CUDARTAPI cudaDeviceSetMemPool(int device,
+                                                    cudaMemPool_t memPool) {
+  if (!memPool) return g_last_cudaError = cudaErrorInvalidValue;
+  device_mem_pools()[device] = (mem_pool_state *)memPool;
+  return g_last_cudaError = cudaSuccess;
+}
+
+__host__ cudaError_t CUDARTAPI cudaDeviceGetMemPool(cudaMemPool_t *memPool,
+                                                    int device) {
+  if (!memPool) return g_last_cudaError = cudaErrorInvalidValue;
+  auto it = device_mem_pools().find(device);
+  *memPool = (cudaMemPool_t)(it == device_mem_pools().end()
+                                 ? &default_mem_pool()
+                                 : it->second);
+  return g_last_cudaError = cudaSuccess;
+}
+
+__host__ cudaError_t CUDARTAPI cudaMallocFromPoolAsync(void **devPtr,
+                                                       size_t size,
+                                                       cudaMemPool_t memPool,
+                                                       cudaStream_t stream) {
+  (void)memPool;
+  (void)stream;
+  // Pool reuse/stream ordering is not modeled; a plain allocation has the
+  // same functional contract for the caller (free with cudaFree).
+  return cudaMallocInternal(devPtr, size);
+}
+
+__host__ cudaError_t CUDARTAPI cudaStreamGetFlags(cudaStream_t hStream,
+                                                  unsigned int *flags) {
+  (void)hStream;
+  if (!flags) return g_last_cudaError = cudaErrorInvalidValue;
+  *flags = 0;  // cudaStreamDefault
+  return g_last_cudaError = cudaSuccess;
+}
+
+__host__ cudaError_t CUDARTAPI cudaStreamGetId(cudaStream_t hStream,
+                                               unsigned long long *streamId) {
+  if (!streamId) return g_last_cudaError = cudaErrorInvalidValue;
+  *streamId = hStream ? ((struct CUstream_st *)hStream)->get_uid() : 0;
+  return g_last_cudaError = cudaSuccess;
+}
+
+__host__ cudaError_t CUDARTAPI cudaStreamGetDevice(cudaStream_t hStream,
+                                                   int *device) {
+  (void)hStream;
+  if (!device) return g_last_cudaError = cudaErrorInvalidValue;
+  return cudaGetDeviceInternal(device);
+}
+
+__host__ cudaError_t CUDARTAPI cudaEventRecordWithFlags(cudaEvent_t event,
+                                                        cudaStream_t stream,
+                                                        unsigned int flags) {
+  (void)flags;
+  return cudaEventRecordInternal(event, stream);
+}
+
+__host__ cudaError_t CUDARTAPI cudaDeviceGetCacheConfig(
+    enum cudaFuncCache *pCacheConfig) {
+  if (!pCacheConfig) return g_last_cudaError = cudaErrorInvalidValue;
+  *pCacheConfig = device_cache_config();
+  return g_last_cudaError = cudaSuccess;
+}
+
+__host__ cudaError_t CUDARTAPI cudaDeviceSetCacheConfig(
+    enum cudaFuncCache cacheConfig) {
+  device_cache_config() = cacheConfig;
+  return g_last_cudaError = cudaSuccess;
+}
+
+__host__ cudaError_t CUDARTAPI cudaDeviceGetSharedMemConfig(
+    enum cudaSharedMemConfig *pConfig) {
+  if (!pConfig) return g_last_cudaError = cudaErrorInvalidValue;
+  *pConfig = device_shared_mem_config();
+  return g_last_cudaError = cudaSuccess;
+}
+
+__host__ cudaError_t CUDARTAPI cudaDeviceSetSharedMemConfig(
+    enum cudaSharedMemConfig config) {
+  device_shared_mem_config() = config;
+  return g_last_cudaError = cudaSuccess;
+}
+
+__host__ cudaError_t CUDARTAPI cudaMemcpy3DAsync(
+    const struct cudaMemcpy3DParms *p, cudaStream_t stream) {
+  if (!p) return g_last_cudaError = cudaErrorInvalidValue;
+  for (size_t z = 0; z < p->extent.depth; z++) {
+    for (size_t y = 0; y < p->extent.height; y++) {
+      const char *src = (const char *)p->srcPtr.ptr +
+                        z * p->srcPtr.pitch * p->srcPtr.ysize +
+                        y * p->srcPtr.pitch;
+      char *dst = (char *)p->dstPtr.ptr +
+                  z * p->dstPtr.pitch * p->dstPtr.ysize + y * p->dstPtr.pitch;
+      cudaError_t err = cudaMemcpyAsyncInternal(dst, src, p->extent.width,
+                                                p->kind, stream);
+      if (err != cudaSuccess) return err;
+    }
+  }
+  return g_last_cudaError = cudaSuccess;
+}
+
+__host__ cudaError_t CUDARTAPI cudaMemcpy3D(const struct cudaMemcpy3DParms *p) {
+  cudaError_t err = cudaMemcpy3DAsync(p, 0);
+  if (err != cudaSuccess) return err;
+  gpgpu_context *ctx = GPGPU_Context();
+  ctx->synchronize();
+  return g_last_cudaError = cudaSuccess;
+}
+
+__host__ cudaError_t CUDARTAPI cudaMalloc3D(struct cudaPitchedPtr *pitchedDevPtr,
+                                            struct cudaExtent extent) {
+  if (!pitchedDevPtr) return g_last_cudaError = cudaErrorInvalidValue;
+  void *ptr = NULL;
+  size_t pitch = 0;
+  cudaError_t err = cudaMallocPitchInternal(&ptr, &pitch, extent.width,
+                                            extent.height * extent.depth);
+  if (err != cudaSuccess) return err;
+  pitchedDevPtr->ptr = ptr;
+  pitchedDevPtr->pitch = pitch;
+  pitchedDevPtr->xsize = extent.width;
+  pitchedDevPtr->ysize = extent.height;
+  return g_last_cudaError = cudaSuccess;
+}
+
+__host__ cudaError_t CUDARTAPI cudaMemset2DAsync(void *devPtr, size_t pitch,
+                                                 int value, size_t width,
+                                                 size_t height,
+                                                 cudaStream_t stream) {
+  (void)stream;
+  for (size_t y = 0; y < height; y++) {
+    cudaError_t err =
+        cudaMemsetInternal((char *)devPtr + y * pitch, value, width);
+    if (err != cudaSuccess) return err;
+  }
+  return g_last_cudaError = cudaSuccess;
+}
+
+__host__ cudaError_t CUDARTAPI cudaMemset3D(struct cudaPitchedPtr pitchedDevPtr,
+                                            int value,
+                                            struct cudaExtent extent) {
+  for (size_t z = 0; z < extent.depth; z++) {
+    char *slice = (char *)pitchedDevPtr.ptr +
+                  z * pitchedDevPtr.pitch * pitchedDevPtr.ysize;
+    cudaError_t err = cudaMemset2DAsync(slice, pitchedDevPtr.pitch, value,
+                                        extent.width, extent.height, 0);
+    if (err != cudaSuccess) return err;
+  }
+  return g_last_cudaError = cudaSuccess;
+}
+
+__host__ cudaError_t CUDARTAPI cudaMemset3DAsync(
+    struct cudaPitchedPtr pitchedDevPtr, int value, struct cudaExtent extent,
+    cudaStream_t stream) {
+  (void)stream;
+  return cudaMemset3D(pitchedDevPtr, value, extent);
 }
 
 #undef cuda_error_not_impl

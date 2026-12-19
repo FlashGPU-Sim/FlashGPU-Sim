@@ -195,6 +195,18 @@ bool stream_operation::do_operation(gpgpu_sim *gpu) {
       m_event->update(gpu->gpu_tot_sim_cycle + gpu->gpu_sim_cycle, wallclock);
       m_stream->record_next_done();
     } break;
+    case stream_host_function: {
+      if (g_debug_execution >= 3) printf("host function\n");
+      if (m_host_fn_is_callback) {
+        typedef void (*callback_t)(void *, int, void *);
+        ((callback_t)m_host_fn)((void *)m_stream, 0 /* cudaSuccess */,
+                                m_host_fn_data);
+      } else {
+        typedef void (*host_fn_t)(void *);
+        ((host_fn_t)m_host_fn)(m_host_fn_data);
+      }
+      m_stream->record_next_done();
+    } break;
     case stream_wait_event:
       // only allows next op to go if event is done
       // otherwise stays in the stream queue
