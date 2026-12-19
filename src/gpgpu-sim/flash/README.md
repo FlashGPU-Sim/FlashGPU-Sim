@@ -9,6 +9,7 @@ configurations. Support and timing limits differ by instruction family.
 | TMA bulk/tensor transfers and tensor-map operations | [TMA](tma.md) |
 | CTA memory barriers | [mbarrier](mbarrier.md) |
 | Warp leader election | [elect.sync](elect.md) |
+| Cluster Launch Control work stealing | [clusterlaunchcontrol](cluster_launch_control.md) |
 | Shared-memory matrix transfers | [ldmatrix/stmatrix](ld_st_matrix.md) |
 | Warp-level `mma.sync` | [MMA](mma/README.md) |
 | Blackwell TMEM and `tcgen05` | [TCGen05](tcgen05/README.md) |

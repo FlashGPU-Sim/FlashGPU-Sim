@@ -42,6 +42,9 @@ sources = [
   "integration/tma_multicast_mask_test.cu",
   "integration/tma_store_test.cu",
 
+  # SM100-only Cluster Launch Control tests.
+  "blackwell/cluster_launch_control_test.cu",
+
   # SM100 simulator TMA integration tests.
   "tma/tma_test.cu",
 
