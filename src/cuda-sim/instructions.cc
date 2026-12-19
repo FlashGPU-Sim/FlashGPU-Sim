@@ -6288,6 +6288,116 @@ void shfl_impl(const ptx_instruction *pI, core_t *core, warp_inst_t inst) {
 
 }
 
+// redux.sync.op.type dst, src, membermask (PTX ISA redux.sync).
+// Integer forms: add/min/max on .s32/.u32, and/or/xor on .b32.
+// Floating forms: min/max on .f32 with optional .abs (reduce over
+// absolute values) and .NaN (any NaN input gives canonical NaN;
+// without it NaN inputs are ignored and the result is canonical NaN
+// only when every participating input is NaN). +0 orders above -0.
+// Only lanes in membermask that are active participate; sources are
+// snapshotted before any lane writes an aliased destination, using the
+// same snapshot storage as shfl.
+void redux_impl(const ptx_instruction *pI, core_t *core, warp_inst_t inst) {
+  const unsigned i_type = pI->get_type();
+  int tid;
+  if (core->get_gpu()->is_functional_sim())
+    tid = inst.warp_id_func() * core->get_warp_size();
+  else
+    tid = inst.warp_id() * core->get_warp_size();
+
+  if (!core->shuffle_sources_valid()) {
+    for (unsigned lane = 0; lane < core->get_warp_size(); ++lane) {
+      core->shuffle_sources()[lane] = 0;
+      if (!inst.active(lane)) continue;
+      auto *source = core->get_thread_info()[tid + lane];
+      if (!source->predicate_allows(*pI)) continue;
+      core->shuffle_sources()[lane] =
+          source->get_operand_value(pI->src1(), pI->dst(), i_type, source, 1)
+              .u32;
+    }
+    core->mark_shuffle_sources_valid();
+  }
+
+  const int lane = inst.current_lane();
+  ptx_thread_info *thread = core->get_thread_info()[tid + lane];
+  const uint32_t membermask =
+      thread->get_operand_value(pI->src2(), pI->dst(), U32_TYPE, thread, 1)
+          .u32;
+  const unsigned op = pI->get_atomic();
+  bool nan_propagate = false;
+  for (int option : pI->get_options())
+    nan_propagate |= option == REDUX_NAN_OPTION;
+
+  uint32_t result = 0;
+  if (i_type == F32_TYPE) {
+    assert(op == ATOMIC_MIN || op == ATOMIC_MAX);
+    const bool is_max = op == ATOMIC_MAX;
+    bool any_nan = false;
+    bool have_value = false;
+    float best = 0.0f;
+    for (unsigned src_lane = 0; src_lane < core->get_warp_size(); ++src_lane) {
+      if (!(membermask & (1u << src_lane)) || !inst.active(src_lane))
+        continue;
+      float v = f32_from_bits(core->shuffle_sources()[src_lane]);
+      if (pI->is_abs()) v = std::fabs(v);
+      if (std::isnan(v)) {
+        any_nan = true;
+        continue;
+      }
+      if (!have_value || (is_max ? v > best : v < best) ||
+          (v == best && v == 0.0f &&
+           std::signbit(v) != std::signbit(best) &&
+           (is_max != std::signbit(v)))) {
+        best = v;
+        have_value = true;
+      }
+    }
+    if (!have_value || (nan_propagate && any_nan))
+      result = 0x7fc00000u;  // canonical NaN
+    else
+      result = bits_from_f32(best);
+  } else {
+    bool first = true;
+    for (unsigned src_lane = 0; src_lane < core->get_warp_size(); ++src_lane) {
+      if (!(membermask & (1u << src_lane)) || !inst.active(src_lane))
+        continue;
+      const uint32_t v = core->shuffle_sources()[src_lane];
+      if (first) {
+        result = v;
+        first = false;
+        continue;
+      }
+      switch (op) {
+        case ATOMIC_ADD: result += v; break;
+        case ATOMIC_AND: result &= v; break;
+        case ATOMIC_OR: result |= v; break;
+        case ATOMIC_XOR: result ^= v; break;
+        case ATOMIC_MIN:
+          result = i_type == S32_TYPE
+                       ? static_cast<uint32_t>(std::min(
+                             static_cast<int32_t>(result),
+                             static_cast<int32_t>(v)))
+                       : std::min(result, v);
+          break;
+        case ATOMIC_MAX:
+          result = i_type == S32_TYPE
+                       ? static_cast<uint32_t>(std::max(
+                             static_cast<int32_t>(result),
+                             static_cast<int32_t>(v)))
+                       : std::max(result, v);
+          break;
+        default: assert(0 && "unsupported redux.sync operation");
+      }
+    }
+    assert(!first && "redux.sync with empty membermask");
+  }
+
+  ptx_reg_t data;
+  data.u64 = 0;
+  data.u32 = result;
+  thread->set_operand_value(pI->dst(), data, i_type, thread, pI);
+}
+
 void shf_impl(const ptx_instruction *pI, ptx_thread_info *thread) {
   ptx_reg_t a, b, c, d;
   const operand_info &dst = pI->dst();
