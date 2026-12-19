@@ -80,6 +80,18 @@ public:
   std::vector<uint16_t>
   read_matrix_packed_u16(const tcgen05_tmem_scope_t &scope, uint32_t address,
                          uint32_t rows, uint32_t columns) const;
+  // Read block scale factors in the PTX scale-factor TMEM layout:
+  // rows map onto 32 lanes per subpartition, so logical row r lives
+  // at lane (r % 32), column (base_column + r / 32), and its
+  // scale_vec scale bytes occupy bytes
+  // [scale_factor_id, scale_factor_id + scale_vec) of that word.
+  // Returns rows x scale_vec raw bytes, row-major.  The address lane
+  // field is masked off, matching the scale operand encoding where
+  // the upper bits may carry the scale-factor ID convenience value.
+  std::vector<uint8_t> read_scale_matrix(const tcgen05_tmem_scope_t &scope,
+                                         uint32_t address, uint32_t rows,
+                                         uint32_t scale_vec,
+                                         uint32_t scale_factor_id) const;
 
   void clear_cta(unsigned sm_id, unsigned cta_id);
   void reset();
