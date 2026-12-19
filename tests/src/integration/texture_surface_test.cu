@@ -53,8 +53,8 @@ __global__ void surf_ptx_kernel(cudaSurfaceObject_t surf, int *out) {
   asm volatile(
       "{\n"
       ".reg .pred %%p;\n"
-      "suld.b.2d.b32.p.trap %0|%%p, [%1, {%2, %3}];\n"
-      "selp.u32 %4, 1, 0, %%p;\n"
+      "suld.b.2d.b32.p.trap %0|%%p, [%2, {%3, %4}];\n"
+      "selp.u32 %1, 1, 0, %%p;\n"
       "}\n"
       : "=r"(v), "=r"(pred)
       : "l"(surf), "r"(0), "r"(0));
@@ -63,8 +63,8 @@ __global__ void surf_ptx_kernel(cudaSurfaceObject_t surf, int *out) {
   asm volatile(
       "{\n"
       ".reg .pred %%p;\n"
-      "suld.b.2d.b32.p.trap %0|%%p, [%1, {%2, %3}];\n"
-      "selp.u32 %4, 1, 0, %%p;\n"
+      "suld.b.2d.b32.p.trap %0|%%p, [%2, {%3, %4}];\n"
+      "selp.u32 %1, 1, 0, %%p;\n"
       "}\n"
       : "=r"(v), "=r"(pred)
       : "l"(surf), "r"(-4), "r"(0));
