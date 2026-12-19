@@ -6957,20 +6957,26 @@ bool ts_surface_addr(const ptx_instruction *pI, const ts_view &v,
                      const int32_t coords[4], int access_bytes,
                      addr_t *addr) {
   unsigned geom = pI->dimension();
+  // PTX array geometries put the layer first: a1d {layer, x},
+  // a2d {layer, x, y}, acube {layer, x, y, face}; cube is {x, y, face}.
+  int xi = (geom == GEOM_MODIFIER_A1D || geom == GEOM_MODIFIER_A2D ||
+            geom == GEOM_MODIFIER_ACUBE)
+               ? 1
+               : 0;
   int64_t x_bytes = pI->byte_coord()
-                        ? coords[0]
-                        : (int64_t)coords[0] * v.texel_bytes;
+                        ? coords[xi]
+                        : (int64_t)coords[xi] * v.texel_bytes;
   int64_t y = 0, layer = 0;
   switch (geom) {
     case GEOM_MODIFIER_1D: break;
     case GEOM_MODIFIER_2D: y = coords[1]; break;
     case GEOM_MODIFIER_3D: y = coords[1]; layer = coords[2]; break;
-    case GEOM_MODIFIER_A1D: layer = coords[1]; break;
-    case GEOM_MODIFIER_A2D:
+    case GEOM_MODIFIER_A1D: layer = coords[0]; break;
+    case GEOM_MODIFIER_A2D: layer = coords[0]; y = coords[2]; break;
     case GEOM_MODIFIER_CUBE: y = coords[1]; layer = coords[2]; break;
     case GEOM_MODIFIER_ACUBE:
-      y = coords[1];
-      layer = coords[2] + 6LL * coords[3];
+      layer = coords[3] + 6LL * coords[0];
+      y = coords[2];
       break;
     default: y = coords[1]; break;  // no geom modifier: 2D
   }
@@ -7518,19 +7524,19 @@ void tex_impl(const ptx_instruction *pI, ptx_thread_info *thread) {
   };
   switch (geom) {
     case GEOM_MODIFIER_1D: u = coord_f(0); break;
-    case GEOM_MODIFIER_A1D: u = coord_f(0); layer = coords[1].s32; break;
+    case GEOM_MODIFIER_A1D: layer = coords[0].s32; u = coord_f(1); break;
     case GEOM_MODIFIER_3D:
       u = coord_f(0); w = coord_f(1); z = coord_f(2);
       break;
-    case GEOM_MODIFIER_A2D:
-      u = coord_f(0); w = coord_f(1); layer = coords[2].s32;
+    case GEOM_MODIFIER_A2D:  // {layer, u, v}
+      layer = coords[0].s32; u = coord_f(1); w = coord_f(2);
       break;
     case GEOM_MODIFIER_CUBE:
       u = coord_f(0); w = coord_f(1); z = coord_f(2);
       break;
-    case GEOM_MODIFIER_ACUBE:
-      u = coord_f(0); w = coord_f(1); z = coord_f(2);
-      layer = coords[3].s32;
+    case GEOM_MODIFIER_ACUBE:  // {layer, dx, dy, dz}
+      layer = coords[0].s32;
+      u = coord_f(1); w = coord_f(2); z = coord_f(3);
       break;
     default:  // 2D
       u = coord_f(0); w = coord_f(1);
