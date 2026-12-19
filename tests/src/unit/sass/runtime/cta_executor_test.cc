@@ -1036,4 +1036,89 @@ TEST(SassCtaExecutorTest, CopiesUniformBulkTileFromGlobalToShared) {
   EXPECT_EQ(cta.cta_state().mbarrier_phase(0x100), 1u);
 }
 
+
+TEST(SassCtaExecutorTest, PlainBarSyncBlocksArrivingWarpUntilRelease) {
+  kernel image;
+  image.name = "plain_bar_sync";
+  image.arch = architecture::kSm120;
+  image.instruction_bytes = 16;
+  image.instructions = {
+      official_instruction(0x00, "BAR.SYNC", "0x0"),
+      official_instruction(0x10, "MOV", "R1,0x2a"),
+      official_instruction(0x20, "EXIT"),
+  };
+  frontend sass;
+  sass.add_kernel(std::move(image));
+  register_sm120_functional_semantics(sass);
+  cta_executor cta(sass, "plain_bar_sync", 2);
+
+  // First arrival blocks at the barrier itself (unlike DEFER_BLOCKING,
+  // which would advance and only block at a later ordered consumer).
+  ASSERT_EQ(cta.step().status, step_status::kAdvanced);
+  EXPECT_TRUE(cta.warp(0).waiting_at_cta_barrier);
+  EXPECT_EQ(cta.warp(0).pc, 0x10u);
+  EXPECT_FALSE(cta.warp(1).waiting_at_cta_barrier);
+
+  step_result result;
+  do {
+    result = cta.step();
+    ASSERT_NE(result.status, step_status::kUnsupported) << result.detail;
+    ASSERT_NE(result.status, step_status::kMissingPc) << result.detail;
+    ASSERT_LT(cta.instructions_executed(), 32u);
+  } while (result.status != step_status::kExited);
+  for (unsigned warp_id = 0; warp_id < 2; ++warp_id)
+    EXPECT_EQ(cta.warp(warp_id).read_register(0, 1), 42u);
+}
+
+TEST(SassCtaExecutorTest, UnknownOpcodeAndWrongArchFamilyFailClosedPrecisely) {
+  kernel image;
+  image.name = "unknown_opcode";
+  image.arch = architecture::kSm120;
+  image.instruction_bytes = 16;
+  image.instructions = {
+      official_instruction(0x00, "FUTURE.OP", "R1,R2"),
+      official_instruction(0x10, "EXIT"),
+  };
+  frontend sass;
+  sass.add_kernel(std::move(image));
+  register_sm120_functional_semantics(sass);
+  warp_state warp;
+  execution_context context;
+  const step_result unknown = sass.step("unknown_opcode", warp, context);
+  EXPECT_EQ(unknown.status, step_status::kUnsupported);
+  EXPECT_NE(unknown.detail.find("sm120"), std::string::npos) << unknown.detail;
+  EXPECT_NE(unknown.detail.find("FUTURE.OP"), std::string::npos)
+      << unknown.detail;
+  EXPECT_NE(unknown.detail.find("R1,R2"), std::string::npos) << unknown.detail;
+
+  // Even with sm90 semantics mistakenly registered, an sm120 image must
+  // not execute a Hopper warp-group matrix instruction.
+  kernel hopper;
+  hopper.name = "hopper_opcode_on_sm120";
+  hopper.arch = architecture::kSm120;
+  hopper.instruction_bytes = 16;
+  hopper.instructions = {
+      official_instruction(0x00, "WARPGROUP.ARRIVE"),
+      official_instruction(0x10, "EXIT"),
+  };
+  frontend wrong_arch;
+  wrong_arch.add_kernel(std::move(hopper));
+  register_sm90_functional_semantics(wrong_arch);
+  warp_state hopper_warp;
+  execution_context hopper_context;
+  const step_result rejected =
+      wrong_arch.step("hopper_opcode_on_sm120", hopper_warp, hopper_context);
+  EXPECT_EQ(rejected.status, step_status::kUnsupported);
+  EXPECT_NE(rejected.detail.find("sm90-only"), std::string::npos)
+      << rejected.detail;
+
+  warp_state lost;
+  lost.pc = 0x1230;
+  const step_result missing = sass.step("unknown_opcode", lost, context);
+  EXPECT_EQ(missing.status, step_status::kMissingPc);
+  EXPECT_NE(missing.detail.find("unknown_opcode"), std::string::npos)
+      << missing.detail;
+  EXPECT_NE(missing.detail.find("0x1230"), std::string::npos) << missing.detail;
+}
+
 }  // namespace

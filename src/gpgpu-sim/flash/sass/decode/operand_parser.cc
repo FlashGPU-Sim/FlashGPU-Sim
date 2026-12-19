@@ -462,12 +462,69 @@ operand parse_operand(const std::string &input) {
   return result;
 }
 
+namespace {
+
+// nvdisasm only prints architectural register indices. A spelling outside
+// the register file (R999, P99, B99, an out-of-range address term or
+// descriptor register) is not a form this frontend can execute or project;
+// mark the instruction unstructured so functional execution and timing
+// projection both fail closed on it instead of indexing state by guesswork.
+bool operand_index_in_range(const operand &value) {
+  const auto index_ok = [](operand_kind kind, uint32_t index) {
+    switch (kind) {
+    case operand_kind::kRegister:
+      return index < kVectorRegisters;
+    case operand_kind::kUniformRegister:
+      return index < kUniformRegisters;
+    case operand_kind::kPredicate:
+    case operand_kind::kUniformPredicate:
+      return index < kPredicateRegisters;
+    case operand_kind::kBarrierRegister:
+      return index < kBarrierRegisters;
+    default:
+      return true;
+    }
+  };
+  if (!index_ok(value.kind, value.index))
+    return false;
+  if (value.has_prefix && !index_ok(value.prefix_kind, value.prefix_index))
+    return false;
+  if ((value.kind == operand_kind::kDescriptorAddress ||
+       value.kind == operand_kind::kTensorMapDescriptor ||
+       value.kind == operand_kind::kGmmaDescriptor) &&
+      value.descriptor_register >= kUniformRegisters)
+    return false;
+  if (value.kind == operand_kind::kDescriptorAddress &&
+      value.address_register >= kVectorRegisters)
+    return false;
+  const auto expression_ok = [&index_ok](const address_expression &address) {
+    for (const address_term &term : address.terms) {
+      if (term.kind == address_term_kind::kRegister &&
+          !index_ok(operand_kind::kRegister, term.index))
+        return false;
+      if (term.kind == address_term_kind::kUniformRegister &&
+          !index_ok(operand_kind::kUniformRegister, term.index))
+        return false;
+    }
+    return true;
+  };
+  if (!expression_ok(value.constant_address))
+    return false;
+  for (const address_expression &address : value.address_groups)
+    if (!expression_ok(address))
+      return false;
+  return true;
+}
+
+} // namespace
+
 void parse_instruction_operands(instruction &inst) {
   inst.operands.clear();
   inst.operands_structured = true;
   for (const std::string &text : split_operand_text(inst.operand_text)) {
     inst.operands.push_back(parse_operand(text));
-    if (inst.operands.back().kind == operand_kind::kOpaque)
+    if (inst.operands.back().kind == operand_kind::kOpaque ||
+        !operand_index_in_range(inst.operands.back()))
       inst.operands_structured = false;
   }
   inst.has_guard =
@@ -481,12 +538,14 @@ void parse_instruction_operands(instruction &inst) {
     inst.guard = parse_operand(guard);
     if ((inst.guard.kind != operand_kind::kPredicate &&
          inst.guard.kind != operand_kind::kUniformPredicate) ||
-        inst.guard.wide || has_unrepresented_value_modifier(inst.guard))
+        inst.guard.wide || has_unrepresented_value_modifier(inst.guard) ||
+        !operand_index_in_range(inst.guard))
       inst.operands_structured = false;
   }
   if (inst.has_auxiliary_predicate) {
     inst.auxiliary_predicate = parse_operand(inst.predicate_text);
-    if (inst.auxiliary_predicate.kind == operand_kind::kOpaque)
+    if (inst.auxiliary_predicate.kind == operand_kind::kOpaque ||
+        !operand_index_in_range(inst.auxiliary_predicate))
       inst.operands_structured = false;
   }
 }

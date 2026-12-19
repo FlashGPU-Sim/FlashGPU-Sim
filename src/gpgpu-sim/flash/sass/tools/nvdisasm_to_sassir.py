@@ -644,7 +644,11 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("cubin", type=Path)
     parser.add_argument("kernel", nargs="+")
     parser.add_argument("-o", "--output", type=Path)
-    parser.add_argument("--arch", default="sm120")
+    # Only sm90/sm120 SASS images have frontend semantics; every other
+    # architecture (sm75-sm89, sm100/sm103, ...) fails closed here with the
+    # rejected spelling in the error instead of being decoded as if it
+    # were a supported part.
+    parser.add_argument("--arch", default="sm120", choices=("sm90", "sm120"))
     parser.add_argument(
         "--nvdisasm",
         type=Path,

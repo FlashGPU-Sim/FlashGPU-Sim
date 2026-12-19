@@ -1105,6 +1105,12 @@ void register_control_semantics(frontend &target) {
   target.register_semantics("VOTEU.ANY", execute_voteu);
   target.register_semantics("UTMACMDFLUSH", execute_nop);
   target.register_semantics("BAR.ARV", execute_cta_barrier_arrive);
+  // Plain BAR.SYNC (the pre-DEFER_BLOCKING spelling, still emitted for
+  // named-barrier forms on sm75-sm120) blocks the arriving warp until the
+  // generation releases; execute_cta_barrier already implements exactly
+  // that, unlike BAR.ARV (arrive only) and BAR.SYNC.DEFER_BLOCKING
+  // (arrive, block at the next ordered consumer).
+  target.register_semantics("BAR.SYNC", execute_cta_barrier);
   target.register_semantics("BAR.SYNC.DEFER_BLOCKING",
                             execute_cta_barrier_deferred);
   target.register_semantics("EXIT", execute_exit);

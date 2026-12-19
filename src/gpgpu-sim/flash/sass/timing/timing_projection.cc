@@ -312,6 +312,13 @@ unsigned tensor_profile_index(const std::string &opcode) {
   return 0;
 }
 
+// IMMA.16816.S8.S8 / IMMA.16832.S8.S8 fragments: A holds 2/4 packed-byte
+// registers, B holds 1/2, and the S32 accumulator C always holds 4.
+std::array<unsigned, 3> imma_source_widths(const std::string &opcode) {
+  const bool k32 = has_modifier(opcode, "16832");
+  return {{k32 ? 4u : 2u, k32 ? 2u : 1u, 4u}};
+}
+
 std::array<unsigned, 3> hmma_source_widths(const std::string &opcode) {
   const bool wide =
       has_modifier(opcode, "16816") ||
@@ -326,6 +333,8 @@ unsigned source_width(const instruction &source, size_t index) {
   const std::string base = base_opcode(source.opcode);
   if (base == "HMMA" && index >= 1 && index <= 3)
     return hmma_source_widths(source.opcode)[index - 1];
+  if (base == "IMMA" && index >= 1 && index <= 3)
+    return imma_source_widths(source.opcode)[index - 1];
   if (has_modifier(source.opcode, "64") &&
       (((base == "MOV" || base == "UMOV") && index == 1) ||
        ((base == "IADD" || base == "SEL" || base == "USEL") &&
@@ -464,6 +473,7 @@ void classify(const instruction &source, const timing_profile &profile,
       base == "UI2F" || base == "UIADD3" || base == "UIMAD" ||
       base == "UISETP" || base == "UFSETP" || base == "UFSEL" ||
       base == "ULEA" || base == "ULOP3" || base == "UPLOP3" || base == "UMOV" ||
+      base == "UFLO" ||
       base == "UPRMT" || base == "USEL" || base == "USGXT" || base == "USHF" ||
       base == "UVIMNMX";
   const bool uniform_data_movement = base == "UP2UR";
@@ -521,7 +531,8 @@ void classify(const instruction &source, const timing_profile &profile,
     // Matrix shared-memory operations enter through the MIO frontend before
     // consuming the SM-wide shared data path.
     target.set_mio_client();
-  } else if (base == "ATOMG" || source.opcode == "ATOMS.ADD") {
+  } else if (base == "ATOMG" || source.opcode == "ATOMS.ADD" ||
+             source.opcode == "ATOMS.POPC.INC.32") {
     target.op = LOAD_OP;
     target.op_pipe = MEM__OP;
     target.memory_op = memory_load;
@@ -531,8 +542,9 @@ void classify(const instruction &source, const timing_profile &profile,
     // already performed the architectural RMW, so this is a timing-only
     // atomic transaction: it must wait for the backend response without
     // invoking the PTX functional callback a second time.
-    // ATOMS.ADD uses this same coarse L2 proxy until shared-atomic timing is
-    // calibrated. Its functional RMW remains in CTA shared memory; runtime
+    // ATOMS.ADD / ATOMS.POPC.INC.32 use this same coarse L2 proxy until
+    // shared-atomic timing is calibrated. Their functional RMWs remain in
+    // CTA shared memory; runtime
     // maps only the timing request into the reserved shared generic window.
     target.cache_op = CACHE_GLOBAL;
     target.set_atomic(false);
@@ -662,9 +674,9 @@ void classify(const instruction &source, const timing_profile &profile,
                       return value.kind == operand_kind::kScoreboardRegister;
                     });
     target.set_wgmma_static_info(info);
-  } else if (base == "HMMA") {
+  } else if (base == "HMMA" || base == "IMMA") {
     target.op = TENSOR_CORE_OP;
-    target.oprnd_type = FP_OP;
+    target.oprnd_type = base == "IMMA" ? INT_OP : FP_OP;
     target.sp_op = TENSOR__OP;
     target.op_pipe = TENSOR_CORE__OP;
     const unsigned tensor_index = tensor_profile_index(source.opcode);
@@ -764,7 +776,7 @@ void classify(const instruction &source, const timing_profile &profile,
     info.src_space = load ? inst_t::tma_static_info_t::TMA_GLOBAL
                           : inst_t::tma_static_info_t::TMA_SHARED_CTA;
     target.set_tma_static_info(info);
-  } else if (base == "UTMALDG" || base == "UTMASTG") {
+  } else if (base == "UTMALDG" || base == "UTMASTG" || base == "UTMAREDG") {
     const unsigned dimension = tensor_dimension(source.opcode);
     if (dimension == 0)
       panic("unsupported SASS tensor TMA dimension for opcode " +
@@ -798,6 +810,7 @@ void classify(const instruction &source, const timing_profile &profile,
              base == "VOTEU" || base == "VIMNMX" || base == "UVIMNMX" ||
              base == "IADD" || base == "VIADD" || base == "VIADDMNMX" ||
              base == "SGXT" || base == "USGXT" || base == "SHFL" ||
+             base == "UFLO" ||
              source.opcode == "MATCH.ANY" || source.opcode == "REDUX.OR" ||
              base == "DEPBAR" || base == "CCTL" || base == "UTMACCTL" ||
              base == "USETMAXREG" || source.opcode == "WARPGROUP.ARRIVE" ||
@@ -845,15 +858,16 @@ void populate_registers(const instruction &source, timing_instruction &target) {
     if (!sources.empty())
       ++logical_register_operands;
   } else if (source.operands_structured && !source.operands.empty() &&
-             base == "HMMA") {
+             (base == "HMMA" || base == "IMMA")) {
     if (source.operands.size() != 4)
-      panic("HMMA timing projection requires four operands");
+      panic(base + " timing projection requires four operands");
     const operand &destination = source.operands.front();
     append_register(destinations, destination.kind, destination.index, true);
     append_register(destinations, destination.kind, destination.index + 2,
                     true);
     source_begin = 1;
-    const auto widths = hmma_source_widths(source.opcode);
+    const auto widths = base == "IMMA" ? imma_source_widths(source.opcode)
+                                       : hmma_source_widths(source.opcode);
     for (size_t index = source_begin; index < source.operands.size(); ++index) {
       const operand &value = source.operands[index];
       const unsigned width = widths[index - source_begin];
@@ -1027,7 +1041,8 @@ void populate_register_file_destinations(const instruction &source,
     return;
   }
 
-  const unsigned width = base == "HMMA" ? 4 : destination_width(source);
+  const unsigned width =
+      (base == "HMMA" || base == "IMMA") ? 4 : destination_width(source);
   for (size_t index = 0; index < leading_destination_count(source); ++index) {
     const operand &output = source.operands[index];
     append_register_file_destination(target, output.kind, output.index, width);

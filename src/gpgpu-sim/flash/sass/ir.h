@@ -13,6 +13,22 @@ constexpr uint8_t kNoScoreboardBarrier = 7;
 
 enum class architecture { kUnknown, kSm90, kSm120 };
 
+// Canonical spelling for diagnostics. Unsupported images (sm75-sm89,
+// sm100/sm103, future parts) keep their exact SASSIR spelling in
+// kernel::arch_name so a fail-closed report names the part it rejected
+// instead of collapsing every unknown architecture into one message.
+inline const char *architecture_name(architecture arch) {
+  switch (arch) {
+  case architecture::kSm90:
+    return "sm90";
+  case architecture::kSm120:
+    return "sm120";
+  case architecture::kUnknown:
+    return "unknown";
+  }
+  return "unknown";
+}
+
 enum class operand_kind {
   kOpaque,
   kRegister,
@@ -176,6 +192,9 @@ struct kernel {
   std::string decoder_version;
   std::string decoder_schema;
   architecture arch = architecture::kUnknown;
+  // Exact architecture spelling from the SASSIR KERNEL record (empty for
+  // programmatically built images). Preserved even when arch is kUnknown.
+  std::string arch_name;
   uint32_t instruction_bytes = 0;
   bool has_parameter_bank = false;
   uint32_t parameter_base = 0;

@@ -1217,4 +1217,91 @@ TEST(SassTimingProjectionTest,
   }
 }
 
+
+TEST(SassTimingProjectionTest, ProjectsImmaFragmentsAndTensorProfile) {
+  timing_profile profile;
+  for (unsigned index = 0; index < profile.tensor_latency.size(); ++index) {
+    profile.tensor_latency[index] = 10 + index;
+    profile.tensor_initiation[index] = 1 + index;
+  }
+  // m16n8k16 int8 is tensor profile entry 6; m16n8k32 int8 is entry 2.
+  const timing_instruction k16(
+      official_instruction(0, "IMMA.16816.S8.S8", "R40,R20.ROW,R30.COL,R36"),
+      profile);
+  EXPECT_EQ(k16.op, TENSOR_CORE_OP);
+  EXPECT_EQ(k16.oprnd_type, INT_OP);
+  EXPECT_EQ(k16.latency, 16u);
+  EXPECT_EQ(k16.initiation_interval, 7u);
+  EXPECT_EQ(
+      std::vector<int>(k16.arch_reg.dst, k16.arch_reg.dst + k16.outcount),
+      (std::vector<int>{41, 42, 43, 44}));
+  EXPECT_EQ(
+      std::vector<int>(k16.arch_reg.src, k16.arch_reg.src + k16.incount),
+      (std::vector<int>{21, 22, 31, 37, 38, 39, 40}));
+  ASSERT_EQ(k16.get_register_file_destination_count(), 4u);
+  ASSERT_EQ(k16.get_register_file_source_count(), 7u);
+
+  const timing_instruction k32(
+      official_instruction(0, "IMMA.16832.S8.S8", "R40,R20.ROW,R30.COL,RZ"),
+      profile);
+  EXPECT_EQ(k32.latency, 12u);
+  EXPECT_EQ(k32.initiation_interval, 3u);
+  EXPECT_EQ(
+      std::vector<int>(k32.arch_reg.src, k32.arch_reg.src + k32.incount),
+      (std::vector<int>{21, 22, 23, 24, 31, 32}));
+  ASSERT_EQ(k32.get_register_file_source_count(), 6u);
+}
+
+TEST(SassTimingProjectionTest, ProjectsUfloUtmaredgAtomsPopcAndPlainBarSync) {
+  const timing_instruction uflo(
+      official_instruction(0, "UFLO.U32", "UR8,UR12"));
+  EXPECT_EQ(uflo.op, ALU_OP);
+  EXPECT_EQ(uflo.outcount, 1u);
+  EXPECT_EQ(uflo.arch_reg.dst[0], 265);  // UR8.
+  EXPECT_EQ(uflo.incount, 1u);
+  EXPECT_EQ(uflo.arch_reg.src[0], 269);  // UR12.
+
+  timing_profile profile;
+  profile.tma_latency = 37;
+  profile.tma_initiation = 19;
+  const timing_instruction reduce(
+      official_instruction(0, "UTMAREDG.2D.ADD", "[UR8][UR4]"), profile);
+  EXPECT_EQ(reduce.op, TENSOR_MEMORY_ACCELERATOR_OP);
+  EXPECT_EQ(reduce.latency, 37u);
+  EXPECT_EQ(reduce.initiation_interval, 19u);
+  EXPECT_EQ(reduce.get_tma_static_info().tensor_dim, 2u);
+  EXPECT_EQ(reduce.get_tma_static_info().src_space,
+            inst_t::tma_static_info_t::TMA_SHARED_CTA);
+  EXPECT_EQ(reduce.get_tma_static_info().dst_space,
+            inst_t::tma_static_info_t::TMA_GLOBAL);
+  EXPECT_EQ(reduce.outcount, 0u);
+
+  const timing_instruction popc(
+      official_instruction(0, "ATOMS.POPC.INC.32", "RZ[R0+URZ]"));
+  EXPECT_EQ(popc.op, LOAD_OP);
+  EXPECT_EQ(popc.space.get_type(), global_space);
+  EXPECT_EQ(popc.cache_op, CACHE_GLOBAL);
+  EXPECT_EQ(popc.data_size, 4u);
+  EXPECT_TRUE(popc.isatomic());
+  EXPECT_FALSE(popc.executes_atomic_callback());
+  EXPECT_EQ(popc.outcount, 0u);  // Discarded RZ result.
+
+  const timing_instruction bar(official_instruction(0, "BAR.SYNC", "0x0,0x40"));
+  EXPECT_EQ(bar.op, BARRIER_OP);
+  EXPECT_EQ(bar.bar_type, SYNC);
+  EXPECT_EQ(bar.bar_id, 0u);
+  EXPECT_EQ(bar.bar_count, 0x40u);
+}
+
+TEST(SassTimingProjectionTest, OutOfRangeOperandIndicesFailClosed) {
+  for (const char *operands : {"R999,R2", "R1,P99", "R1,UR999", "R1[R999]"}) {
+    SCOPED_TRACE(operands);
+    const auto source = official_instruction(0, "MOV", operands);
+    EXPECT_FALSE(source.operands_structured);
+    EXPECT_DEATH(timing_instruction{source}, "FlashGPU-Sim panic:");
+  }
+  const auto guarded = official_instruction(0, "MOV", "R1,R2", "@P99");
+  EXPECT_FALSE(guarded.operands_structured);
+}
+
 }  // namespace

@@ -162,7 +162,10 @@ step_result execute_hmma_1688_f32(const instruction &inst, warp_state &state,
   const operand *c_base = get_operand(inst, 3, operand_kind::kRegister);
   if (destination == nullptr || a_base == nullptr || b_base == nullptr ||
       c_base == nullptr || destination->negated || a_base->negated ||
-      b_base->negated || c_base->negated)
+      b_base->negated || c_base->negated ||
+      destination->index > kZeroRegister - 4 ||
+      a_base->index > kZeroRegister - 2 || b_base->index > kZeroRegister - 1 ||
+      (c_base->index != kZeroRegister && c_base->index > kZeroRegister - 4))
     return unsupported(inst, "unsupported tensor-fragment operand form");
   if (state.active_mask != 0xffffffffu)
     return unsupported(inst, "HMMA.1688 requires a converged full warp");

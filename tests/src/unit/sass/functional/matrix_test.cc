@@ -771,4 +771,30 @@ TEST(SassFunctionalTest, ExecutesSignedM16N8K32IntegerFragments) {
   }
 }
 
+
+TEST(SassMatrixTest, Hmma1688FragmentBasesFailClosedOutOfRange) {
+  // Fragment bases near RZ would read/write past the register file; they
+  // must return unsupported, not abort in the register accessor.
+  for (const char *operands :
+       {"R252,R20,R30,RZ", "R40,R254,R30,RZ", "R40,R20,RZ,RZ",
+        "R40,R20,R30,R252"}) {
+    SCOPED_TRACE(operands);
+    kernel image;
+    image.name = "hmma_1688_bounds";
+    image.arch = architecture::kSm120;
+    image.instruction_bytes = 16;
+    image.instructions = {
+        official_instruction(0x00, "HMMA.1688.F32", operands),
+        official_instruction(0x10, "EXIT"),
+    };
+    frontend sass;
+    sass.add_kernel(std::move(image));
+    register_sm120_functional_semantics(sass);
+    warp_state state;
+    execution_context context;
+    const step_result result = sass.step("hmma_1688_bounds", state, context);
+    EXPECT_EQ(result.status, step_status::kUnsupported) << result.detail;
+  }
+}
+
 }  // namespace

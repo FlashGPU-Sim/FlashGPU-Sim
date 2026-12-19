@@ -178,6 +178,20 @@ or arbitrary CUDA binary runs through SASS. Backward kernels and additional
 datatypes have individual support but are not covered by the forward tables
 below. SM100 and arbitrary future SASS encodings are not validated here.
 
+Only 16-byte sm90 and sm120 SASS images execute. Other architecture
+spellings (sm75–sm89, sm100/sm103, future parts) are rejected by name at
+decode/export time and never run with sm90/sm120 semantics. Within a
+supported image, an unregistered exact opcode form, an out-of-range
+operand spelling, or a Hopper warp-group instruction in an sm120 image
+fails closed with the architecture, opcode, PC and operands in the
+diagnostic; dormant unsupported instructions fail only if selected.
+Plain `BAR.SYNC` blocks the arriving warp until its named-barrier
+generation releases. See the
+[coverage catalog](../src/gpgpu-sim/flash/sass/COVERAGE.md) for the
+exact-form contract and the remaining fail-closed list (`LEPC`/
+`CALL.ABS.NOINC` live calls, `BAR.RED.*`, cluster/tcgen05 forms,
+surface/texture forms).
+
 Thread-block clusters are not supported by the SASS frontend.
 `cudaOccupancyMaxPotentialClusterSize` returns `cudaErrorNotSupported` in
 both SASS functional and timing modes. It leaves the output unchanged;
