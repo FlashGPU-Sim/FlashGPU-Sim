@@ -248,8 +248,17 @@ unsigned ptx_thread_info::get_builtin(int builtin_id, unsigned dim_mod) {
       dim3 gdim = this->get_core()->get_kernel_info()->get_grid_dim();
       switch (index) {
         case 0:
+          return 0;
         case 1:
+          return (unsigned)(this->get_core()
+                                ->get_kernel_info()
+                                ->get_coop_barrier_addr() >>
+                            32);
         case 2:
+          return (unsigned)(this->get_core()
+                                ->get_kernel_info()
+                                ->get_coop_barrier_addr() &
+                            0xffffffffull);
         case 3:
         case 4:
         case 5:
