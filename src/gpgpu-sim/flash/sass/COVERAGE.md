@@ -659,3 +659,44 @@ The tensor-core path closes these exact nvdisasm forms: `LDC`, `LDCU`, `S2R`,
 forms fail closed. With the same nonuniform, exactly representable FP16 inputs,
 the physical RTX 5090 and SASS frontend agree with the CPU GEMM on all 128
 outputs.
+
+## Cluster Launch Control
+
+`UGETNEXTWORKID.SELFCAST` and `UGETNEXTWORKID.BROADCAST` (the SASS forms
+of PTX `clusterlaunchcontrol.try_cancel` and its
+`.multicast::cluster::all` variant) execute in the SM120 functional
+semantics set; SM90 fails closed, matching ptxas rejecting CLC below
+sm_100. The handler claims the next not-yet-issued CTA cluster through
+the launch cursor installed by the runtime/timing adapter, writes the
+16-byte response in the layout the ptxas `query_cancel` lowering reads
+(`x`, `(z<<16)|(y&0xffff)`, canceled bit, zero), and completes 16
+mbarrier transaction bytes. Timing projection is an mbarrier
+complete-tx of 16 bytes with both address operands as sources.
+
+.BROADCAST replicates the same 16-byte response and 16-byte
+mbarrier completion to every other CTA in the issuing cluster at the
+same shared offsets, through a `cluster_broadcast_state` shared by
+the cluster's CTAs. The timing adapter registers each CTA as it is
+allocated on an SM (peers may live in other per-SM runtime
+instances; a process-wide registry keyed by launch and cluster
+origin holds the shared state), so co-resident peers are written
+immediately and a peer allocated later receives queued copies at
+registration. The functional adapter issues a whole cluster before
+executing its members sequentially in rank order, so broadcasts
+from an earlier rank queue for later peers and apply when they
+start; a broadcast to an already-departed peer (only reachable in
+the sequential adapter, or from a non-conforming program) fails
+closed before any claim is made, as does a broadcast with no
+installed peer set. A peer completion that arrives before the peer
+executes its mbarrier initialization is retained and folded into
+that mbarrier's early-completion count at initialization, so the
+matching `arrive.expect_tx` still matches it. For a non-cluster
+launch the cluster is the issuing CTA alone and .BROADCAST is local
+delivery. The recorded CLC effect carries the broadcast flag, the
+peer delivery count, and the expected peer count.
+
+Model limits: delivery is functional at issue, with mbarrier-class
+timing projection and no separate CLC claim latency or broadcast
+interconnect timing for peer writes. Only not-yet-issued clusters
+can be canceled; a partially issued cluster declines (the request
+reports not-canceled) rather than canceling started CTAs.

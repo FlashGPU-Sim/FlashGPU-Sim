@@ -225,20 +225,54 @@ bool deferred_cta_barriers_released(warp_state &warp,
 bool cta_execution_state::initialize_mbarrier(uint64_t address,
                                               uint32_t expected_arrivals,
                                               bool initial_parity) {
+  std::lock_guard<std::recursive_mutex> lock(mbarrier_mutex_);
   if (expected_arrivals == 0 || expected_arrivals >= (uint32_t{1} << 20))
     return false;
-  return mbarriers_
-      .emplace(address, mbarrier_state{expected_arrivals, expected_arrivals, 0,
-                                       static_cast<uint64_t>(initial_parity)})
-      .second;
+  mbarrier_state state{expected_arrivals, expected_arrivals, 0,
+                       static_cast<uint64_t>(initial_parity), 0};
+  // Fold in transaction bytes a cluster peer completed before this CTA
+  // executed its initialization; they match the arrive.expect_tx the
+  // program issues for them exactly like an early completion after
+  // initialization does.
+  const auto retained = retained_early_mbarrier_bytes_.find(address);
+  if (retained != retained_early_mbarrier_bytes_.end())
+    state.early_completed_bytes = retained->second;
+  if (!mbarriers_.emplace(address, state).second)
+    return false;
+  if (retained != retained_early_mbarrier_bytes_.end())
+    retained_early_mbarrier_bytes_.erase(retained);
+  return true;
+}
+
+bool cta_execution_state::complete_mbarrier_transaction_early(
+    uint64_t address, uint64_t transaction_bytes) {
+  std::lock_guard<std::recursive_mutex> lock(mbarrier_mutex_);
+  if (transaction_bytes == 0)
+    return false;
+  if (mbarrier_initialized(address))
+    return complete_mbarrier_transaction(address, transaction_bytes, true);
+  uint64_t &retained = retained_early_mbarrier_bytes_[address];
+  if (UINT64_MAX - retained < transaction_bytes)
+    return false;
+  retained += transaction_bytes;
+  return true;
+}
+
+uint64_t cta_execution_state::mbarrier_retained_early_bytes(
+    uint64_t address) const {
+  std::lock_guard<std::recursive_mutex> lock(mbarrier_mutex_);
+  const auto found = retained_early_mbarrier_bytes_.find(address);
+  return found == retained_early_mbarrier_bytes_.end() ? 0 : found->second;
 }
 
 bool cta_execution_state::mbarrier_initialized(uint64_t address) const {
+  std::lock_guard<std::recursive_mutex> lock(mbarrier_mutex_);
   return mbarriers_.find(address) != mbarriers_.end();
 }
 
 bool cta_execution_state::arrive_mbarrier(uint64_t address, uint32_t arrivals,
                                           uint64_t transaction_bytes) {
+  std::lock_guard<std::recursive_mutex> lock(mbarrier_mutex_);
   const auto found = mbarriers_.find(address);
   if (found == mbarriers_.end() || arrivals == 0 ||
       arrivals > found->second.pending_arrivals ||
@@ -261,6 +295,7 @@ bool cta_execution_state::arrive_mbarrier(uint64_t address, uint32_t arrivals,
 
 bool cta_execution_state::complete_mbarrier_transaction(
     uint64_t address, uint64_t transaction_bytes, bool allow_early_completion) {
+  std::lock_guard<std::recursive_mutex> lock(mbarrier_mutex_);
   const auto found = mbarriers_.find(address);
   if (found == mbarriers_.end() || transaction_bytes == 0 ||
       (!allow_early_completion &&
@@ -283,6 +318,7 @@ bool cta_execution_state::complete_mbarrier_transaction(
 }
 
 bool cta_execution_state::invalidate_mbarrier(uint64_t address) {
+  std::lock_guard<std::recursive_mutex> lock(mbarrier_mutex_);
   const auto found = mbarriers_.find(address);
   if (found == mbarriers_.end() ||
       found->second.pending_transaction_bytes != 0 ||
@@ -295,6 +331,7 @@ bool cta_execution_state::invalidate_mbarrier(uint64_t address) {
 
 uint32_t
 cta_execution_state::mbarrier_pending_arrivals(uint64_t address) const {
+  std::lock_guard<std::recursive_mutex> lock(mbarrier_mutex_);
   const auto found = mbarriers_.find(address);
   if (found == mbarriers_.end())
     panic("uninitialized SASS mbarrier address");
@@ -303,6 +340,7 @@ cta_execution_state::mbarrier_pending_arrivals(uint64_t address) const {
 
 uint64_t cta_execution_state::mbarrier_pending_transaction_bytes(
     uint64_t address) const {
+  std::lock_guard<std::recursive_mutex> lock(mbarrier_mutex_);
   const auto found = mbarriers_.find(address);
   if (found == mbarriers_.end())
     panic("uninitialized SASS mbarrier address");
@@ -310,6 +348,7 @@ uint64_t cta_execution_state::mbarrier_pending_transaction_bytes(
 }
 
 uint64_t cta_execution_state::mbarrier_phase(uint64_t address) const {
+  std::lock_guard<std::recursive_mutex> lock(mbarrier_mutex_);
   const auto found = mbarriers_.find(address);
   if (found == mbarriers_.end())
     panic("uninitialized SASS mbarrier address");
@@ -336,6 +375,128 @@ cta_execution_state::find_tensor_map_2d(uint64_t descriptor_address) const {
   return found == tensor_maps_2d_.end() ? nullptr : &found->second;
 }
 
+
+cluster_broadcast_state::cluster_broadcast_state(uint32_t cluster_size)
+    : cluster_size_(cluster_size), peers_(cluster_size) {
+  if (cluster_size == 0)
+    panic("cluster broadcast state requires a nonzero cluster size");
+}
+
+bool cluster_broadcast_state::complete() const {
+  std::lock_guard<std::mutex> lock(mutex_);
+  for (const peer_slot &slot : peers_) {
+    if (slot.state != peer_state::kDeparted)
+      return false;
+  }
+  return true;
+}
+
+bool cluster_broadcast_state::apply_delivery(
+    peer_slot &slot, const pending_delivery &delivery) {
+  if (slot.memory == nullptr || slot.cta == nullptr)
+    return false;
+  if (!slot.memory->write(memory_space::kShared, delivery.response_address,
+                          delivery.response.data(),
+                          sizeof(delivery.response)))
+    return false;
+  return slot.cta->complete_mbarrier_transaction_early(
+      delivery.mbarrier_address, sizeof(delivery.response));
+}
+
+bool cluster_broadcast_state::register_peer(uint32_t rank,
+                                            functional_memory *memory,
+                                            cta_execution_state *cta) {
+  if (memory == nullptr || cta == nullptr)
+    return false;
+  std::lock_guard<std::mutex> lock(mutex_);
+  if (rank >= cluster_size_)
+    return false;
+  peer_slot &slot = peers_[rank];
+  if (slot.state != peer_state::kAbsent)
+    return false;
+  slot.state = peer_state::kResident;
+  slot.memory = memory;
+  slot.cta = cta;
+  // Broadcasts issued before this CTA became resident (sequential
+  // functional execution, or a peer allocated after the issuer) are
+  // applied in issue order before the CTA executes any instruction,
+  // so its first mbarrier wait / response read observes them.
+  for (const pending_delivery &delivery : slot.pending) {
+    if (!apply_delivery(slot, delivery))
+      return false;
+  }
+  slot.pending.clear();
+  slot.pending.shrink_to_fit();
+  return true;
+}
+
+bool cluster_broadcast_state::unregister_peer(uint32_t rank,
+                                              functional_memory *memory,
+                                              cta_execution_state *cta) {
+  std::lock_guard<std::mutex> lock(mutex_);
+  if (rank >= cluster_size_)
+    return false;
+  peer_slot &slot = peers_[rank];
+  if (slot.state != peer_state::kResident || slot.memory != memory ||
+      slot.cta != cta)
+    return false;
+  slot.state = peer_state::kDeparted;
+  slot.memory = nullptr;
+  slot.cta = nullptr;
+  slot.pending.clear();
+  return true;
+}
+
+bool cluster_broadcast_state::can_broadcast(uint32_t issuer_rank,
+                                            functional_memory *memory,
+                                            cta_execution_state *cta) const {
+  std::lock_guard<std::mutex> lock(mutex_);
+  if (issuer_rank >= cluster_size_)
+    return false;
+  const peer_slot &issuer = peers_[issuer_rank];
+  if (issuer.state != peer_state::kResident || issuer.memory != memory ||
+      issuer.cta != cta)
+    return false;
+  for (uint32_t rank = 0; rank < cluster_size_; ++rank) {
+    if (rank != issuer_rank && peers_[rank].state == peer_state::kDeparted)
+      return false;
+  }
+  return true;
+}
+
+bool cluster_broadcast_state::broadcast(
+    uint32_t issuer_rank, uint64_t response_address,
+    uint64_t mbarrier_address, const std::array<uint32_t, 4> &response,
+    uint32_t *delivered) {
+  if (delivered == nullptr)
+    return false;
+  *delivered = 0;
+  std::lock_guard<std::mutex> lock(mutex_);
+  if (issuer_rank >= cluster_size_ ||
+      peers_[issuer_rank].state != peer_state::kResident)
+    return false;
+  // Validate the whole peer set before writing anywhere so a departed
+  // peer cannot leave a half-delivered broadcast behind.
+  for (uint32_t rank = 0; rank < cluster_size_; ++rank) {
+    if (rank != issuer_rank && peers_[rank].state == peer_state::kDeparted)
+      return false;
+  }
+  const pending_delivery delivery{response_address, mbarrier_address, response};
+  for (uint32_t rank = 0; rank < cluster_size_; ++rank) {
+    if (rank == issuer_rank)
+      continue;
+    peer_slot &slot = peers_[rank];
+    if (slot.state == peer_state::kResident) {
+      if (!apply_delivery(slot, delivery))
+        return false;
+    } else {
+      slot.pending.push_back(delivery);
+    }
+    ++*delivered;
+  }
+  return true;
+}
+
 void execution_context::clear_instruction_effects() {
   for (auto &lane_accesses : memory_accesses)
     lane_accesses.clear();
@@ -343,6 +504,7 @@ void execution_context::clear_instruction_effects() {
   mbarrier_effects.fill({});
   imported_mbarriers.clear();
   named_barrier_effect = {};
+  clc_effect = {};
 }
 
 bool execution_context::decode_local_memory_offset(unsigned lane,
