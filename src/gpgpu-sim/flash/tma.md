@@ -129,3 +129,43 @@ allows multiple host simulation threads to retire the same kernel.
 Cluster multicast is a functional fan-out plus a fixed latency knob, not a
 bandwidth or contention model. See `docs/cluster_noc/README.md`.
 
+
+## Im2col modes and createpolicy
+
+`cp.async.bulk.tensor` im2col-family modes are supported functionally and
+in the timing AGU, which enumerates the same per-pixel segments as the
+functional transfer (`tma_im2col.h`):
+
+- `.im2col` loads (3D/4D/5D), including `.multicast::cluster` (the
+  `im2colInfo` operand precedes `ctaMask`) and a trailing cache-policy
+  operand from `.L2::cache_hint`.
+- `.im2col::w` and `.im2col::w::128` loads with `wHalo`/`wOffset`.
+  Halo rows are the linear W successors of the preceding main group, so
+  they duplicate the next group's head or fall in the padding region.
+- `.im2col_no_offs` and `.im2col_no_offs::w` stores. The general store
+  skips out-of-bounds pixels; the `::w` store stops at the first one.
+- Prefetch forms parse and remain a functional no-op, like tile prefetch.
+
+Descriptors are built with `cuTensorMapEncodeIm2col` /
+`cuTensorMapEncodeIm2colWide` (also reachable through
+`cudaGetDriverEntryPoint`). The internal descriptor repurposes the box
+fields for channels-per-pixel, pixels-per-column, and the packed
+pixel-box corners; see `tensormap.h`. Traversal follows the PTX
+bounding-box rules: W fastest, then H, then D, wrapping each spatial
+dimension to its lower bound and carrying into the next, finally into
+the batch dimension. Out-of-bounds pixels (including partial channel
+ranges) take the descriptor OOB fill on loads.
+
+Known limits, all rejected with an explicit error rather than silently
+mis-copied: interleaved im2col layouts, tensor reduction combined with
+an im2col mode, load modes used as stores (and vice versa), and ranks
+below 3. Element strides step the traversal and wrap at the window
+bound; the stride-1 case is exact, while stride overshoot at a window
+edge is modeled as wrap-to-lower-bound.
+
+`createpolicy` is implemented for `.fractional`, `.range`,
+`.range.fabric`, and `.cvt`. The policy value is an opaque eviction
+hint; the simulator encodes the form and priorities in the high bits
+and a deterministic payload below (`.cvt` passes its access property
+through unchanged). It is not claimed bit-compatible with hardware
+policy encodings, and no cache eviction behavior is modeled from it.

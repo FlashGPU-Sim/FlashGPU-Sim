@@ -121,6 +121,42 @@ typedef union __attribute__((aligned(128))) tensormap_descriptor_t {
     return fields.globalAddress + static_cast<uint64_t>(byte_offset);
   }
   uint32_t num_dims() const { return fields.tensorRank + 1u; }
+
+  // Im2col descriptor layout (cuTensorMapEncodeIm2col[Wide] output).  The
+  // simulator-internal descriptor reuses the boxDim slots, mirroring how
+  // the hardware descriptor repurposes its box fields for im2col:
+  //   boxDim[0] = channelsPerPixel
+  //   boxDim[1] = pixelsPerColumn
+  //   boxDim[2] = packed {lower,upper} W pixel-box corners (int16 each)
+  //   boxDim[3] = packed {lower,upper} H pixel-box corners
+  //   boxDim[4] = packed {lower,upper} D pixel-box corners
+  // Corner offsets follow the driver API: the lower corner is an offset
+  // from the first element of the dimension and the upper corner is an
+  // offset from the last element, so the traversal window of a spatial
+  // dimension d is [lower, globalDim[d]-1+upper] before the instruction's
+  // im2col offset shifts it.  Only the corners for the spatial dimensions
+  // present in the tensor rank (W for 3D, H/W for 4D, D/H/W for 5D) are
+  // meaningful; the rest are zero.
+  static uint32_t pack_im2col_corners(int32_t lower, int32_t upper) {
+    return (static_cast<uint32_t>(static_cast<uint16_t>(lower)) << 16) |
+           static_cast<uint32_t>(static_cast<uint16_t>(upper));
+  }
+  static int32_t im2col_corner_lower(uint32_t packed) {
+    return static_cast<int16_t>(packed >> 16);
+  }
+  static int32_t im2col_corner_upper(uint32_t packed) {
+    return static_cast<int16_t>(packed & 0xffffu);
+  }
+  uint32_t im2col_channels_per_pixel() const { return fields.boxDim[0]; }
+  uint32_t im2col_pixels_per_column() const { return fields.boxDim[1]; }
+  // Packed corners for spatial dimension index 1=W, 2=H, 3=D (the tensor
+  // dimension index of that spatial axis; dimension 0 is C).
+  uint32_t im2col_packed_corners(unsigned spatial_dim) const {
+    return fields.boxDim[spatial_dim + 1];
+  }
+  uint32_t get_im2col_size_bytes(uint32_t pixels) const {
+    return pixels * im2col_channels_per_pixel() * get_element_size();
+  }
   bool is_valid() const {
     return fields.tensorRank <= 4 && fields.globalAddress != 0;
   }
