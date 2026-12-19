@@ -5470,34 +5470,37 @@ int read_byte(int mode, int control, int d_sel_index, signed long long value) {
 
   if (!prmt_mode_present(mode)) {
     if (control & 0x8) {
-      returnval = 0xff;
+      // Sign-extend mode: replicate the sign bit of the selected byte.
+      const int byte = (value >> (8 * (control & 0x7))) & 0xff;
+      returnval = (byte & 0x80) ? 0xff : 0x00;
     } else {
       returnval = (value >> (8 * control)) & 0xff;
     }
   } else {
+    int byte_index = 0;
     switch (mode) {
       case PRMT_F4E_MODE:
-        returnval = prmt_f4e_mode[control][d_sel_index];
+        byte_index = prmt_f4e_mode[control][d_sel_index];
         break;
       case PRMT_B4E_MODE:
-        returnval = prmt_b4e_mode[control][d_sel_index];
+        byte_index = prmt_b4e_mode[control][d_sel_index];
         break;
       case PRMT_RC8_MODE:
-        returnval = prmt_rc8_mode[control][d_sel_index];
+        byte_index = prmt_rc8_mode[control][d_sel_index];
         break;
       case PRMT_ECL_MODE:
-        returnval = prmt_ecl_mode[control][d_sel_index];
+        byte_index = prmt_ecl_mode[control][d_sel_index];
         break;
       case PRMT_ECR_MODE:
-        returnval = prmt_ecr_mode[control][d_sel_index];
+        byte_index = prmt_ecr_mode[control][d_sel_index];
         break;
       case PRMT_RC16_MODE:
-        returnval = prmt_rc16_mode[control][d_sel_index];
+        byte_index = prmt_rc16_mode[control][d_sel_index];
         break;
-        // Change the default from printing "ERROR" to just asserting
       default:
         assert(false);
     }
+    returnval = (value >> (8 * byte_index)) & 0xff;
   }
   return (returnval << 8 * d_sel_index);
 }
@@ -5516,7 +5519,10 @@ void prmt_impl(const ptx_instruction *pI, ptx_thread_info *thread) {
   src2_data = thread->get_operand_value(src2, dst, i_type, thread, 1);
   src3_data = thread->get_operand_value(src3, dst, i_type, thread, 1);
 
-  tmpdata.s64 = src1_data.s32 | (src2_data.s64 << 32);
+  // Zero-extend both sources: sign-extending a negative src1 would
+  // OR 0xffffffff into the high word and corrupt every src2 byte.
+  tmpdata.u64 = static_cast<uint64_t>(src1_data.u32) |
+                (static_cast<uint64_t>(src2_data.u32) << 32);
   int ctl[4];
 
   if (!prmt_mode_present(mode)) {
