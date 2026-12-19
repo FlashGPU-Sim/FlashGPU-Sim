@@ -292,6 +292,7 @@ class ptx_recognizer;
 %token	X1_OPTION;
 %token	X2_OPTION;
 %token	X4_OPTION;
+%token	X8_OPTION;
 %token	X16_OPTION;
 %token	X32_OPTION;
 %token	TCGEN05_CTA_GROUP_1_OPTION;
@@ -323,6 +324,32 @@ class ptx_recognizer;
 %token	TCGEN05_AFTER_THREAD_SYNC_OPTION;
 %token	TCGEN05_WAIT_LD_OPTION;
 %token	TCGEN05_WAIT_ST_OPTION;
+%token	TCGEN05_WS_OPTION;
+%token	TCGEN05_KIND_TI16_OPTION;
+%token	TCGEN05_COLLECTOR_OPTION;
+%token	RS_OPTION;
+%token	RELU_OPTION;
+%token	SCALED_N2_UE8M0_OPTION;
+%token	TMA_TILE_GATHER4_OPTION;
+%token	TMA_TILE_SCATTER4_OPTION;
+%token	TMA_IM2COL_OPTION;
+%token	TMA_IM2COL_W_OPTION;
+%token	TMA_IM2COL_W128_OPTION;
+%token	TMA_IM2COL_NO_OFFS_OPTION;
+%token	TMA_IM2COL_NO_OFFS_W_OPTION;
+%token	BF16X2_TYPE;
+%token	E4M3X2_TYPE;
+%token	E5M2X2_TYPE;
+%token	E2M1X2_TYPE;
+%token	E2M3X2_TYPE;
+%token	E3M2X2_TYPE;
+%token	E4M3X4_TYPE;
+%token	E5M2X4_TYPE;
+%token	E2M1X4_TYPE;
+%token	E2M3X4_TYPE;
+%token	E3M2X4_TYPE;
+%token	UE8M0X2_TYPE;
+%token	ACQ_REL_OPTION;
 %type <int_value> function_decl_header
 %type <ptr_value> function_decl
 
@@ -552,6 +579,18 @@ scalar_type: S8_TYPE { recognizer->add_scalar_type_spec( S8_TYPE ); }
 	| BF16_TYPE  { recognizer->add_scalar_type_spec( BF16_TYPE ); }
 	| TF32_TYPE  { recognizer->add_scalar_type_spec( TF32_TYPE ); }
 	| E4M3_TYPE  { recognizer->add_scalar_type_spec( E4M3_TYPE ); }
+	| BF16X2_TYPE { recognizer->add_scalar_type_spec( BF16X2_TYPE ); }
+	| E4M3X2_TYPE { recognizer->add_scalar_type_spec( E4M3X2_TYPE ); }
+	| E5M2X2_TYPE { recognizer->add_scalar_type_spec( E5M2X2_TYPE ); }
+	| E2M1X2_TYPE { recognizer->add_scalar_type_spec( E2M1X2_TYPE ); }
+	| E2M3X2_TYPE { recognizer->add_scalar_type_spec( E2M3X2_TYPE ); }
+	| E3M2X2_TYPE { recognizer->add_scalar_type_spec( E3M2X2_TYPE ); }
+	| E4M3X4_TYPE { recognizer->add_scalar_type_spec( E4M3X4_TYPE ); }
+	| E5M2X4_TYPE { recognizer->add_scalar_type_spec( E5M2X4_TYPE ); }
+	| E2M1X4_TYPE { recognizer->add_scalar_type_spec( E2M1X4_TYPE ); }
+	| E2M3X4_TYPE { recognizer->add_scalar_type_spec( E2M3X4_TYPE ); }
+	| E3M2X4_TYPE { recognizer->add_scalar_type_spec( E3M2X4_TYPE ); }
+	| UE8M0X2_TYPE { recognizer->add_scalar_type_spec( UE8M0X2_TYPE ); }
 	| E5M2_TYPE  { recognizer->add_scalar_type_spec( E5M2_TYPE ); }
 	| F32_TYPE   { recognizer->add_scalar_type_spec( F32_TYPE ); }
 	| F32X2_TYPE { recognizer->add_scalar_type_spec( F32X2_TYPE ); }
@@ -744,6 +783,7 @@ option: type_spec
 	| X1_OPTION { recognizer->add_option(X1_OPTION); }
 	| X2_OPTION { recognizer->add_option(X2_OPTION); }
 	| X4_OPTION { recognizer->add_option(X4_OPTION); }
+	| X8_OPTION { recognizer->add_option(X8_OPTION); }
 	| X16_OPTION { recognizer->add_option(X16_OPTION); }
 	| X32_OPTION { recognizer->add_option(X32_OPTION); }
 	| TCGEN05_CTA_GROUP_1_OPTION { recognizer->add_option(TCGEN05_CTA_GROUP_1_OPTION); }
@@ -773,6 +813,20 @@ option: type_spec
 	| TCGEN05_UNPACK_16B_OPTION { recognizer->add_option(TCGEN05_UNPACK_16B_OPTION); }
 	| TCGEN05_BEFORE_THREAD_SYNC_OPTION { recognizer->add_option(TCGEN05_BEFORE_THREAD_SYNC_OPTION); }
 	| TCGEN05_AFTER_THREAD_SYNC_OPTION { recognizer->add_option(TCGEN05_AFTER_THREAD_SYNC_OPTION); }
+	| TCGEN05_WS_OPTION { recognizer->add_option(TCGEN05_WS_OPTION); }
+	| TCGEN05_KIND_TI16_OPTION { recognizer->add_option(TCGEN05_KIND_TI16_OPTION); }
+	| TCGEN05_COLLECTOR_OPTION { /* encoded option added by lexer */ }
+	| RS_OPTION { recognizer->add_option(RS_OPTION); }
+	| RELU_OPTION { recognizer->add_option(RELU_OPTION); }
+	| SCALED_N2_UE8M0_OPTION { recognizer->add_option(SCALED_N2_UE8M0_OPTION); }
+	| TMA_TILE_GATHER4_OPTION { recognizer->add_option(TMA_TILE_GATHER4_OPTION); }
+	| TMA_TILE_SCATTER4_OPTION { recognizer->add_option(TMA_TILE_SCATTER4_OPTION); }
+	| TMA_IM2COL_OPTION { recognizer->add_option(TMA_IM2COL_OPTION); }
+	| TMA_IM2COL_W_OPTION { recognizer->add_option(TMA_IM2COL_W_OPTION); }
+	| TMA_IM2COL_W128_OPTION { recognizer->add_option(TMA_IM2COL_W128_OPTION); }
+	| TMA_IM2COL_NO_OFFS_OPTION { recognizer->add_option(TMA_IM2COL_NO_OFFS_OPTION); }
+	| TMA_IM2COL_NO_OFFS_W_OPTION { recognizer->add_option(TMA_IM2COL_NO_OFFS_W_OPTION); }
+	| ACQ_REL_OPTION { recognizer->add_option(ACQ_REL_OPTION); }
 	;
 
 atomic_operation_spec: ATOMIC_AND { recognizer->add_option(ATOMIC_AND); }

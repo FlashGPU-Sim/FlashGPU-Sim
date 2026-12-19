@@ -44,6 +44,7 @@ sources = [
   "integration/tensor_coordinate_literal_test.cu",
   "integration/tma_multicast_mask_test.cu",
   "integration/tma_store_test.cu",
+  "integration/sm100_coverage_ws_cvt_tma_test.cu",
 
   # SM90 correctness groups.
   "barrier/named_barrier_test.cu",
