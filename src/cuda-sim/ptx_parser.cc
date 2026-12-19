@@ -922,6 +922,12 @@ void ptx_recognizer::end_vector_operand() {
         default: break;
       }
     }
+    // tile::gather4/scatter4 are 2D but carry {col, row0, row1, row2, row3}.
+    for (int option : g_options) {
+      if (option == TMA_TILE_GATHER4_OPTION ||
+          option == TMA_TILE_SCATTER4_OPTION)
+        expected = 5;
+    }
     parse_assert(expected != 0 && components.size() == expected,
                  "tensor coordinate count does not match instruction rank.");
     for (const operand_info &component : components) {

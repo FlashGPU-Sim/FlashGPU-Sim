@@ -3430,6 +3430,282 @@ void ptx_saturate(ptx_reg_t &data, int saturation_mode, int type) {
   }
 }
 
+// ---------------------------------------------------------------------------
+// Packed narrow-float cvt (Blackwell): f16x2/bf16x2, e4m3/e5m2/e2m1/e2m3/
+// e3m2 in x2 and x4 packings, ue8m0x2 block scales, .scaled::n2::ue8m0
+// up-conversion, and .rs stochastic rounding with an rbits operand.
+//
+// Lane order follows PTX: the first source operand (a) occupies the most
+// significant lane, then b, e, f.  rbits slicing follows the PTX ISA
+// figures: f16x2 uses 13 bits per lane (a from rbits[28:16], b from
+// rbits[12:0]); bf16x2 uses 16 bits per lane (a upper, b lower); the
+// x4 fp8/fp6 forms share one 16-bit half between a/b (upper) and e/f
+// (lower); e2m1x4 uses one byte per lane (a=rbits[31:24], b=[23:16],
+// e=[15:8], f=[7:0]).  Stochastic rounding adds the random bits to the
+// discarded significand field: the result rounds away from zero iff
+// frac + rbits / 2^rbits_width >= 1, where frac is the exact position of
+// the input between its two neighbouring destination values.
+// ---------------------------------------------------------------------------
+namespace {
+
+struct narrow_fmt_t {
+  int exp_bits;
+  int mant_bits;
+  int bias;
+  bool has_inf;
+  int nan_code;   // magnitude code for NaN, or -1 if the format has none
+  bool unsigned_only;
+};
+
+bool narrow_fmt_for_lane(unsigned packed_type, narrow_fmt_t *fmt,
+                         int *lanes, int *lane_bits) {
+  switch (packed_type) {
+    case F16X2_TYPE: *fmt = {5, 10, 15, true, 0x7e00, false}; *lanes = 2; *lane_bits = 16; return true;
+    case BF16X2_TYPE: *fmt = {8, 7, 127, true, 0x7fc0, false}; *lanes = 2; *lane_bits = 16; return true;
+    case E4M3X2_TYPE: case E4M3X4_TYPE:
+      *fmt = {4, 3, 7, false, 0x7f, false}; *lane_bits = 8;
+      *lanes = packed_type == E4M3X2_TYPE ? 2 : 4; return true;
+    case E5M2X2_TYPE: case E5M2X4_TYPE:
+      *fmt = {5, 2, 15, true, 0x7e, false}; *lane_bits = 8;
+      *lanes = packed_type == E5M2X2_TYPE ? 2 : 4; return true;
+    case E2M1X2_TYPE: case E2M1X4_TYPE:
+      *fmt = {2, 1, 1, false, -1, false}; *lane_bits = 4;
+      *lanes = packed_type == E2M1X2_TYPE ? 2 : 4; return true;
+    case E2M3X2_TYPE: case E2M3X4_TYPE:
+      *fmt = {2, 3, 1, false, -1, false}; *lane_bits = 6;
+      *lanes = packed_type == E2M3X2_TYPE ? 2 : 4; return true;
+    case E3M2X2_TYPE: case E3M2X4_TYPE:
+      *fmt = {3, 2, 3, false, -1, false}; *lane_bits = 6;
+      *lanes = packed_type == E3M2X2_TYPE ? 2 : 4; return true;
+    case UE8M0X2_TYPE:
+      *fmt = {8, 0, 127, false, 0xff, true}; *lanes = 2; *lane_bits = 8;
+      return true;
+    default: return false;
+  }
+}
+
+uint32_t narrow_max_code(const narrow_fmt_t &fmt) {
+  uint32_t all = (1u << (fmt.exp_bits + fmt.mant_bits)) - 1;
+  if (fmt.has_inf) return all - (1u << fmt.mant_bits);  // largest finite
+  if (fmt.nan_code >= 0) return static_cast<uint32_t>(fmt.nan_code) - 1;
+  return all;
+}
+
+// Magnitude decode (code without sign bit).
+double narrow_decode_mag(const narrow_fmt_t &fmt, uint32_t code) {
+  if (fmt.unsigned_only) {
+    if (code == 0xff) return NAN;
+    return std::ldexp(1.0, static_cast<int>(code) - fmt.bias);
+  }
+  uint32_t exp_field = code >> fmt.mant_bits;
+  uint32_t mant = code & ((1u << fmt.mant_bits) - 1);
+  uint32_t exp_max = (1u << fmt.exp_bits) - 1;
+  if (exp_field == exp_max) {
+    if (fmt.has_inf) return mant == 0 ? INFINITY : NAN;
+    if (fmt.nan_code >= 0 && code == static_cast<uint32_t>(fmt.nan_code))
+      return NAN;
+  }
+  if (exp_field == 0)
+    return std::ldexp(static_cast<double>(mant) / (1u << fmt.mant_bits),
+                      1 - fmt.bias);
+  return std::ldexp(1.0 + static_cast<double>(mant) / (1u << fmt.mant_bits),
+                    static_cast<int>(exp_field) - fmt.bias);
+}
+
+double narrow_decode(const narrow_fmt_t &fmt, uint32_t code, int lane_bits) {
+  if (fmt.unsigned_only) return narrow_decode_mag(fmt, code);
+  uint32_t sign_bit = 1u << (lane_bits - 1);
+  double mag = narrow_decode_mag(fmt, code & (sign_bit - 1));
+  return (code & sign_bit) ? -mag : mag;
+}
+
+uint32_t narrow_encode(const narrow_fmt_t &fmt, int lane_bits, double value,
+                       unsigned rounding_mode, uint32_t rbits,
+                       int rbits_width, bool relu, bool satfinite) {
+  const uint32_t sign_bit = fmt.unsigned_only ? 0 : (1u << (lane_bits - 1));
+  const uint32_t max_code = narrow_max_code(fmt);
+  if (std::isnan(value)) {
+    // .satfinite: fp4/fp6 destinations yield +MAX_NORM, the rest NaN.
+    if (fmt.nan_code < 0) return max_code;
+    return static_cast<uint32_t>(fmt.nan_code);
+  }
+  if (relu && value < 0) return 0;
+  if (fmt.unsigned_only && value < 0) value = 0;
+  uint32_t sign = (value < 0 || (value == 0 && std::signbit(value)))
+                      ? sign_bit : 0;
+  double a = std::fabs(value);
+  if (a == 0) return sign;
+  double max_norm = narrow_decode_mag(fmt, max_code);
+  if (a > max_norm) {
+    if (satfinite || fmt.nan_code < 0) return sign | max_code;
+    if (fmt.has_inf) {
+      bool to_inf = rounding_mode == RN_OPTION ||
+                    rounding_mode == RS_OPTION ||
+                    (rounding_mode == RP_OPTION && !sign) ||
+                    (rounding_mode == RM_OPTION && sign);
+      if (!to_inf) return sign | max_code;
+      return sign | ((1u << (fmt.exp_bits + fmt.mant_bits)) - 1 -
+                     ((1u << fmt.mant_bits) - 1));
+    }
+    return sign | static_cast<uint32_t>(fmt.nan_code);  // e4m3 overflow
+  }
+  // Largest magnitude code whose value does not exceed a (codes are
+  // monotonic in value for sign-magnitude formats).
+  uint32_t lo = 0, hi = max_code;
+  while (lo < hi) {
+    uint32_t mid = lo + (hi - lo + 1) / 2;
+    if (narrow_decode_mag(fmt, mid) <= a) lo = mid; else hi = mid - 1;
+  }
+  double lo_val = narrow_decode_mag(fmt, lo);
+  if (lo_val == a || lo == max_code) return sign | lo;
+  double hi_val = narrow_decode_mag(fmt, lo + 1);
+  double frac = (a - lo_val) / (hi_val - lo_val);
+  bool round_up = false;
+  switch (rounding_mode) {
+    case RZ_OPTION: round_up = false; break;
+    case RP_OPTION: round_up = !sign; break;
+    case RM_OPTION: round_up = sign != 0; break;
+    case RS_OPTION:
+      round_up = frac + static_cast<double>(rbits) /
+                            static_cast<double>(1u << rbits_width) >= 1.0;
+      break;
+    case RN_OPTION:
+    default:
+      round_up = frac > 0.5 || (frac == 0.5 && (lo & 1u));
+      break;
+  }
+  return sign | (lo + (round_up ? 1 : 0));
+}
+
+bool is_packed_narrow_type(unsigned type) {
+  narrow_fmt_t fmt; int lanes, lane_bits;
+  return narrow_fmt_for_lane(type, &fmt, &lanes, &lane_bits);
+}
+
+uint32_t lane_rbits(unsigned to_type, int lane_index, int lanes,
+                    uint32_t rbits, int *width) {
+  // lane_index 0 is the first source operand (most significant lane).
+  if (to_type == F16X2_TYPE) {
+    *width = 13;
+    return lane_index == 0 ? ((rbits >> 16) & 0x1fff) : (rbits & 0x1fff);
+  }
+  if (to_type == BF16X2_TYPE) {
+    *width = 16;
+    return lane_index == 0 ? (rbits >> 16) : (rbits & 0xffff);
+  }
+  if (to_type == E2M1X4_TYPE) {
+    *width = 8;
+    return (rbits >> (24 - 8 * lane_index)) & 0xff;
+  }
+  // x4 fp8/fp6: a/b share the upper half, e/f share the lower half.
+  *width = 16;
+  (void)lanes;
+  return lane_index < 2 ? (rbits >> 16) : (rbits & 0xffff);
+}
+
+bool cvt_packed_narrow_impl(const ptx_instruction *pI,
+                            ptx_thread_info *thread) {
+  const unsigned to_type = pI->get_type();
+  const unsigned from_type = pI->get_type2();
+  if (!is_packed_narrow_type(to_type) && !is_packed_narrow_type(from_type))
+    return false;
+
+  bool relu = false, satfinite = false, scaled = false;
+  for (int op : pI->get_options()) {
+    relu |= op == RELU_OPTION;
+    satfinite |= op == SATFINITE_OPTION;
+    scaled |= op == SCALED_N2_UE8M0_OPTION;
+  }
+  const unsigned rounding = pI->rounding_mode();
+  const operand_info &dst = pI->dst();
+  const std::vector<operand_info> &ops = pI->get_operands();
+  ptx_reg_t result;
+  result.u64 = 0;
+
+  narrow_fmt_t to_fmt, from_fmt;
+  int to_lanes = 0, to_lane_bits = 0, from_lanes = 0, from_lane_bits = 0;
+  const bool to_packed =
+      narrow_fmt_for_lane(to_type, &to_fmt, &to_lanes, &to_lane_bits);
+  const bool from_packed =
+      narrow_fmt_for_lane(from_type, &from_fmt, &from_lanes, &from_lane_bits);
+
+  if (to_packed && from_type == F32_TYPE) {
+    // Sources: two scalar f32 operands, or one {a, b, e, f} vector for x4.
+    double src[4] = {0, 0, 0, 0};
+    uint32_t rbits = 0;
+    if (ops.size() >= 2 && ops[1].is_vector()) {
+      assert(static_cast<int>(ops[1].get_vect_nelem()) == to_lanes &&
+             "packed cvt vector source lane count mismatch");
+      for (int i = 0; i < to_lanes; ++i) {
+        const symbol *sym = ops[1].vec_symbol(i);
+        src[i] = sym ? thread->get_reg(sym).f32 : 0.0f;
+      }
+      if (rounding == RS_OPTION) {
+        assert(ops.size() >= 3 && "cvt.rs requires an rbits operand");
+        rbits = thread->get_operand_value(ops[2], dst, U32_TYPE, thread, 1).u32;
+      }
+    } else {
+      assert(to_lanes == 2 && ops.size() >= 3 &&
+             "packed x2 cvt requires two f32 sources");
+      src[0] = thread->get_operand_value(ops[1], dst, F32_TYPE, thread, 1).f32;
+      src[1] = thread->get_operand_value(ops[2], dst, F32_TYPE, thread, 1).f32;
+      if (rounding == RS_OPTION) {
+        assert(ops.size() >= 4 && "cvt.rs requires an rbits operand");
+        rbits = thread->get_operand_value(ops[3], dst, U32_TYPE, thread, 1).u32;
+      }
+    }
+    // fp6 lanes sit in 8-bit slots with the top two bits zero.
+    const int slot_bits = to_lane_bits == 6 ? 8 : to_lane_bits;
+    uint32_t packed = 0;
+    for (int i = 0; i < to_lanes; ++i) {
+      int width = 0;
+      uint32_t rb = lane_rbits(to_type, i, to_lanes, rbits, &width);
+      uint32_t code = narrow_encode(to_fmt, to_lane_bits, src[i], rounding,
+                                    rb, width, relu, satfinite);
+      packed |= code << (slot_bits * (to_lanes - 1 - i));
+    }
+    result.u32 = packed;
+    thread->set_operand_value(dst, result, to_type, thread, pI);
+    return true;
+  }
+
+  if (to_packed && from_packed) {
+    // x2 <-> f16x2/bf16x2/ue8m0x2 lane-wise conversion.  The optional
+    // .scaled::n2::ue8m0 scale-factor operand holds two ue8m0 scales,
+    // upper byte for the upper lane.
+    assert(to_lanes == 2 && from_lanes == 2 &&
+           "only x2 packed-to-packed cvt is supported");
+    uint32_t src = thread->get_operand_value(ops[1], dst, U32_TYPE, thread, 1).u32;
+    uint32_t scale = 0x7f7f;
+    if (scaled && ops.size() >= 3)
+      scale = thread->get_operand_value(ops[2], dst, U32_TYPE, thread, 1).u32;
+    const int from_slot = from_lane_bits == 6 ? 8 : from_lane_bits;
+    const int to_slot = to_lane_bits == 6 ? 8 : to_lane_bits;
+    uint32_t packed = 0;
+    for (int i = 0; i < 2; ++i) {
+      uint32_t code = (src >> (from_slot * (1 - i))) &
+                      ((1u << from_lane_bits) - 1);
+      double value = narrow_decode(from_fmt, code, from_lane_bits);
+      if (scaled && to_type == BF16X2_TYPE) {
+        uint32_t s = (scale >> (8 * (1 - i))) & 0xff;
+        value *= s == 0xff ? NAN : std::ldexp(1.0, static_cast<int>(s) - 127);
+      }
+      uint32_t out = narrow_encode(to_fmt, to_lane_bits, value, rounding, 0,
+                                   0, relu, satfinite);
+      packed |= out << (to_slot * (1 - i));
+    }
+    result.u32 = packed;
+    thread->set_operand_value(dst, result, to_type, thread, pI);
+    return true;
+  }
+
+  printf("GPGPU-Sim PTX: ERROR ** unsupported packed cvt conversion: %s\n",
+         pI->to_string().c_str());
+  abort();
+}
+
+}  // namespace
+
 void cvt_impl(const ptx_instruction *pI, ptx_thread_info *thread) {
   const operand_info &dst = pI->dst();
   const operand_info &src1 = pI->src1();
@@ -3437,6 +3713,8 @@ void cvt_impl(const ptx_instruction *pI, ptx_thread_info *thread) {
   unsigned from_type = pI->get_type2();
   unsigned rounding_mode = pI->rounding_mode();
   unsigned saturation_mode = pI->saturation_mode();
+
+  if (cvt_packed_narrow_impl(pI, thread)) return;
 
 
   int to_sign, from_sign;
@@ -3723,6 +4001,46 @@ void exit_impl(const ptx_instruction *pI, ptx_thread_info *thread) {
   thread->set_done();
   thread->exitCore();
   thread->registerExit();
+}
+
+void getctarank_impl(const ptx_instruction *pI, ptx_thread_info *thread) {
+  // getctarank{.shared::cluster}.u32 d, a;
+  // Rank, within its cluster, of the CTA that owns shared address a.
+  const operand_info &dst = pI->dst();
+  const operand_info &src = pI->src1();
+  ptx_reg_t a = thread->get_operand_value(src, dst, U64_TYPE, thread, 1);
+  addr_t addr = a.u64;
+  auto *core = dynamic_cast<shader_core_ctx *>(thread->get_core());
+  unsigned rank = core ? core->get_cta_cluster_rank(thread->get_hw_ctaid()) : 0;
+
+  unsigned owner = 0;
+  addr_t offset = 0;
+  bool remote = false;
+  if (flash_gpgpu_sim::decode_shared_generic(addr, &owner, &offset)) {
+    remote = owner != thread->get_hw_sid();
+  } else if (addr >= SHARED_MEM_SIZE_MAX) {
+    // mapa.shared::cluster.u32 compact owner/offset encoding.
+    owner = static_cast<unsigned>(addr / SHARED_MEM_SIZE_MAX) - 1;
+    remote = owner != thread->get_hw_sid();
+  }
+  if (remote) {
+    flash_gpgpu_sim::tb_cluster_target_t target;
+    if (!core || !flash_gpgpu_sim::resolve_tb_cluster_owner_sm(
+                     core, thread->get_hw_ctaid(), owner, &target)) {
+      flash_gpgpu_sim::abort_tb_cluster_dead_owner(
+          owner, thread->get_hw_sid(), thread->get_hw_ctaid(), addr);
+      if (flash_gpgpu_sim::cluster_fatal_latched()) {
+        ptx_reg_t zero;
+        zero.u64 = 0;
+        thread->set_operand_value(dst, zero, U32_TYPE, thread, pI);
+        return;
+      }
+    }
+    rank = target.core->get_cta_cluster_rank(target.cta_slot);
+  }
+  ptx_reg_t result;
+  result.u64 = rank;
+  thread->set_operand_value(dst, result, U32_TYPE, thread, pI);
 }
 
 void mad_def(const ptx_instruction *pI, ptx_thread_info *thread,

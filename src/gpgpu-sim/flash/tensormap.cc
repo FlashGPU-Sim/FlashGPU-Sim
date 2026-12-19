@@ -6,6 +6,7 @@
 #include "../../cuda-sim/ptx_ir.h"
 #include "../gpu-sim.h"
 #include "../shader.h"
+#include "tb_cluster.h"
 
 class ptx_recognizer;
 typedef void *yyscan_t;
@@ -191,6 +192,7 @@ void handle_tensormap_inst(const ptx_instruction *pI, ptx_thread_info *thread) {
   bool is_replace = false;
   bool is_cp_fenceproxy = false;
   bool is_tile = false;
+  int replace_space = CTA_OPTION;
 
   // Field type for replace operations
   bool is_global_address = false;
@@ -214,7 +216,15 @@ void handle_tensormap_inst(const ptx_instruction *pI, ptx_thread_info *thread) {
       is_cp_fenceproxy = true;
       break;
     case TILE_OPTION:
+    case TMA_IM2COL_OPTION:
+      // tensormap.replace.tile.* and tensormap.replace.im2col.* share
+      // the field set modelled here.
       is_tile = true;
+      break;
+    case GLOBAL_OPTION:
+    case CLUSTER_OPTION:
+    case CTA_OPTION:
+      replace_space = op;
       break;
     case GLOBAL_ADDRESS_OPTION:
       is_global_address = true;
@@ -254,18 +264,45 @@ void handle_tensormap_inst(const ptx_instruction *pI, ptx_thread_info *thread) {
     }
   }
 
+  // A bare .global destination lexes as a space spec, not GLOBAL_OPTION
+  // (that option only appears in the .shared::cta.global TMA forms).
+  if (replace_space == CTA_OPTION && pI->get_space() == global_space)
+    replace_space = GLOBAL_OPTION;
+
   memory_space *shared_mem = thread->m_shared_mem;
 
   if (is_replace && is_tile) {
     // tensormap.replace.tile.<field> [dst], value
     // or tensormap.replace.tile.<field> [dst], dim_idx, value
 
-    // Get destination address (tensormap address in shared memory)
-    uint32_t tensormap_addr = get_operand_u32(thread, pI->dst());
+    // Destination space: .shared::cta (default), .shared::cluster
+    // (mapa-encoded peer address), or .global.
+    memory_space *dst_mem = shared_mem;
+    uint64_t tensormap_addr = 0;
+    if (replace_space == GLOBAL_OPTION) {
+      dst_mem = thread->get_global_memory();
+      tensormap_addr = get_operand_u64(thread, pI->dst());
+    } else {
+      uint32_t addr = get_operand_u32(thread, pI->dst());
+      tensormap_addr = addr;
+      if (replace_space == CLUSTER_OPTION && addr >= SHARED_MEM_SIZE_MAX) {
+        unsigned owner = addr / SHARED_MEM_SIZE_MAX - 1;
+        auto *core = dynamic_cast<shader_core_ctx *>(thread->get_core());
+        flash_gpgpu_sim::tb_cluster_target_t target;
+        if (!core || !flash_gpgpu_sim::resolve_tb_cluster_owner_sm(
+                         core, thread->get_hw_ctaid(), owner, &target)) {
+          flash_gpgpu_sim::abort_tb_cluster_dead_owner(
+              owner, thread->get_hw_sid(), thread->get_hw_ctaid(), addr);
+          abort();
+        }
+        dst_mem = target.smem;
+        tensormap_addr = addr % SHARED_MEM_SIZE_MAX;
+      }
+    }
 
     // Read existing descriptor, modify field, write back
-    tensormap_descriptor_t desc =
-        tensormap_descriptor_t::read_from_shared(shared_mem, tensormap_addr);
+    tensormap_descriptor_t desc;
+    dst_mem->read(tensormap_addr, TENSORMAP_DESCRIPTOR_SIZE, desc.raw_bytes);
 
     if (is_global_address) {
       // tensormap.replace.tile.global_address [dst], value
@@ -273,14 +310,14 @@ void handle_tensormap_inst(const ptx_instruction *pI, ptx_thread_info *thread) {
       desc.fields.globalAddress = value;
       GPPRINTF_INST_EXEC(
           TMA, "tensormap.replace.tile.global_address [0x%x] = 0x%llx\n",
-          tensormap_addr, (unsigned long long)value);
+          (unsigned)tensormap_addr, (unsigned long long)value);
 
     } else if (is_rank) {
       // tensormap.replace.tile.rank [dst], value
       uint32_t value = get_operand_u32(thread, pI->src1());
       desc.fields.tensorRank = value;
       GPPRINTF_INST_EXEC(TMA, "tensormap.replace.tile.rank [0x%x] = %u\n",
-                         tensormap_addr, value);
+                         (unsigned)tensormap_addr, value);
 
     } else if (is_box_dim) {
       // tensormap.replace.tile.box_dim [dst], dim_idx, value
@@ -290,7 +327,7 @@ void handle_tensormap_inst(const ptx_instruction *pI, ptx_thread_info *thread) {
         desc.fields.boxDim[dim_idx] = value;
       GPPRINTF_INST_EXEC(
           TMA, "tensormap.replace.tile.box_dim [0x%x], dim=%u, value=%u\n",
-          tensormap_addr, dim_idx, value);
+          (unsigned)tensormap_addr, dim_idx, value);
 
     } else if (is_global_dim) {
       // tensormap.replace.tile.global_dim [dst], dim_idx, value
@@ -300,7 +337,7 @@ void handle_tensormap_inst(const ptx_instruction *pI, ptx_thread_info *thread) {
         desc.fields.globalDim[dim_idx] = value;
       GPPRINTF_INST_EXEC(
           TMA, "tensormap.replace.tile.global_dim [0x%x], dim=%u, value=%u\n",
-          tensormap_addr, dim_idx, value);
+          (unsigned)tensormap_addr, dim_idx, value);
 
     } else if (is_global_stride) {
       // tensormap.replace.tile.global_stride [dst], dim_idx, value
@@ -311,7 +348,7 @@ void handle_tensormap_inst(const ptx_instruction *pI, ptx_thread_info *thread) {
       GPPRINTF_INST_EXEC(
           TMA,
           "tensormap.replace.tile.global_stride [0x%x], dim=%u, value=%llu\n",
-          tensormap_addr, dim_idx, (unsigned long long)value);
+          (unsigned)tensormap_addr, dim_idx, (unsigned long long)value);
 
     } else if (is_element_stride) {
       // tensormap.replace.tile.element_stride [dst], dim_idx, value
@@ -322,14 +359,14 @@ void handle_tensormap_inst(const ptx_instruction *pI, ptx_thread_info *thread) {
       GPPRINTF_INST_EXEC(
           TMA,
           "tensormap.replace.tile.element_stride [0x%x], dim=%u, value=%u\n",
-          tensormap_addr, dim_idx, value);
+          (unsigned)tensormap_addr, dim_idx, value);
 
     } else if (is_elemtype) {
       // tensormap.replace.tile.elemtype [dst], value
       uint32_t value = get_operand_u32(thread, pI->src1());
       desc.fields.tensorDataType = value;
       GPPRINTF_INST_EXEC(TMA, "tensormap.replace.tile.elemtype [0x%x] = %u\n",
-                         tensormap_addr, value);
+                         (unsigned)tensormap_addr, value);
 
     } else if (is_interleave_layout) {
       // tensormap.replace.tile.interleave_layout [dst], value
@@ -337,7 +374,7 @@ void handle_tensormap_inst(const ptx_instruction *pI, ptx_thread_info *thread) {
       desc.fields.interleave = value;
       GPPRINTF_INST_EXEC(
           TMA, "tensormap.replace.tile.interleave_layout [0x%x] = %u\n",
-          tensormap_addr, value);
+          (unsigned)tensormap_addr, value);
       assert(value == 0 &&
              "Only TMA_INTERLEAVE_NONE (0) is currently supported");
 
@@ -347,7 +384,7 @@ void handle_tensormap_inst(const ptx_instruction *pI, ptx_thread_info *thread) {
       desc.fields.swizzle = value;
       GPPRINTF_INST_EXEC(TMA,
                          "tensormap.replace.tile.swizzle_mode [0x%x] = %u\n",
-                         tensormap_addr, value);
+                         (unsigned)tensormap_addr, value);
 
     } else if (is_swizzle_atomicity) {
       // tensormap.replace.tile.swizzle_atomicity [dst], value
@@ -356,14 +393,14 @@ void handle_tensormap_inst(const ptx_instruction *pI, ptx_thread_info *thread) {
              "Only 16B swizzle atomicity (0x0) is currently supported");
       GPPRINTF_INST_EXEC(
           TMA, "tensormap.replace.tile.swizzle_atomicity [0x%x] = %u (16B)\n",
-          tensormap_addr, value);
+          (unsigned)tensormap_addr, value);
 
     } else if (is_fill_mode) {
       // tensormap.replace.tile.fill_mode [dst], value
       uint32_t value = get_operand_u32(thread, pI->src1());
       desc.fields.oobFill = value;
       GPPRINTF_INST_EXEC(TMA, "tensormap.replace.tile.fill_mode [0x%x] = %u\n",
-                         tensormap_addr, value);
+                         (unsigned)tensormap_addr, value);
 
     } else {
       printf("GPGPU-Sim ERROR: unrecognized tensormap.replace.tile field\n");
@@ -371,8 +408,9 @@ void handle_tensormap_inst(const ptx_instruction *pI, ptx_thread_info *thread) {
       abort();
     }
 
-    // Write modified descriptor back to shared memory
-    desc.write_to_shared(shared_mem, tensormap_addr, thread, pI);
+    // Write modified descriptor back to its destination space.
+    dst_mem->write(tensormap_addr, TENSORMAP_DESCRIPTOR_SIZE, desc.raw_bytes,
+                   thread, pI);
 
   } else if (is_cp_fenceproxy) {
     // tensormap.cp_fenceproxy.global.shared::cta... [dst_global], [src_shared],

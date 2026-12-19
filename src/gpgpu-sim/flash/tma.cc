@@ -1,6 +1,7 @@
 #include "tma.h"
 #include "panic.h"
 #include "tb_cluster.h"
+#include "tcgen05.h"
 #include "tensormap.h"
 #include "tma_opaque_tensormap.h"
 #include "tma_reduction.h"
@@ -622,6 +623,11 @@ struct tma_agu_state_t {
   uint32_t valid_row_start_bytes = 0; // First valid dim0 byte in the tile row
   uint32_t valid_row_end_bytes = 0;   // One-past-last valid dim0 byte
 
+  // tile::gather4/scatter4: four rows selected by explicit coordinates.
+  bool gather_scatter4 = false;
+  int32_t gather_rows[4] = {0, 0, 0, 0};
+  uint64_t gather_base_addr = 0; // globalAddress + col * elem_size
+
   // Linear mode state (simple 1D address range)
   uint64_t linear_addr = 0;      // Current address
   uint32_t linear_remaining = 0; // Remaining bytes
@@ -630,7 +636,8 @@ struct tma_agu_state_t {
 class tma_agu_unit_t {
 public:
   void init_tensor(tma_agu_state_t &state, const tensormap_descriptor_t &tm,
-                   const int32_t start_coords[5]) {
+                   const int32_t start_coords[5],
+                   bool gather_scatter4 = false) {
 
     if (!tm.is_valid()) {
       assert(false && "TMA AGU ERROR: Invalid tensormap in init_tensor");
@@ -677,6 +684,32 @@ public:
     state.row_bytes = state.box_dim[0] * state.elem_size;
     state.offset_in_row = 0;
     state.done = false;
+
+    if (gather_scatter4) {
+      // coords = {col, row0..row3}; the descriptor box is one row.
+      state.gather_scatter4 = true;
+      state.num_dims = 2;
+      state.box_dim[1] = 4;
+      for (int i = 0; i < 4; ++i)
+        state.gather_rows[i] = start_coords[1 + i];
+      state.global_dim[1] = tm.fields.globalDim[1];
+      state.global_strides[1] = tm.fields.globalStrides[0];
+      const int64_t col_offset =
+          static_cast<int64_t>(start_coords[0]) * state.elem_size;
+      state.gather_base_addr =
+          col_offset < 0
+              ? tm.fields.globalAddress - static_cast<uint64_t>(-col_offset)
+              : tm.fields.globalAddress + static_cast<uint64_t>(col_offset);
+      const int64_t row_offset = static_cast<int64_t>(state.gather_rows[0]) *
+                                 static_cast<int64_t>(state.global_strides[1]);
+      state.curr_row_addr =
+          row_offset < 0
+              ? state.gather_base_addr - static_cast<uint64_t>(-row_offset)
+              : state.gather_base_addr + static_cast<uint64_t>(row_offset);
+      state.row_is_oob =
+          state.gather_rows[0] < 0 ||
+          static_cast<uint32_t>(state.gather_rows[0]) >= state.global_dim[1];
+    }
 
     // Precompute the dim0 intersection with the tensor.  Both boundaries are
     // tile-relative so a negative start coordinate produces leading fill
@@ -799,6 +832,24 @@ private:
   // Updates row_is_oob cache after advancing.
   void advance_to_next_row(tma_agu_state_t &state) {
     state.offset_in_row = 0;
+
+    if (state.gather_scatter4) {
+      state.tile_coords[1]++;
+      if (state.tile_coords[1] >= 4) {
+        state.done = true;
+        return;
+      }
+      const int32_t row = state.gather_rows[state.tile_coords[1]];
+      const int64_t row_offset = static_cast<int64_t>(row) *
+                                 static_cast<int64_t>(state.global_strides[1]);
+      state.curr_row_addr =
+          row_offset < 0
+              ? state.gather_base_addr - static_cast<uint64_t>(-row_offset)
+              : state.gather_base_addr + static_cast<uint64_t>(row_offset);
+      state.row_is_oob =
+          row < 0 || static_cast<uint32_t>(row) >= state.global_dim[1];
+      return;
+    }
 
     // Increment coordinates starting from dimension 1 (dimension 0 is row)
     bool carried_all = true;
@@ -1056,6 +1107,7 @@ private:
         lhs.mbar_addr != rhs.mbar_addr ||
         lhs.has_cta_mask != rhs.has_cta_mask || lhs.cta_mask != rhs.cta_mask ||
         lhs.mapped_cluster_copy != rhs.mapped_cluster_copy ||
+        lhs.tile_gather_scatter4 != rhs.tile_gather_scatter4 ||
         lhs.has_tensormap_descriptor != rhs.has_tensormap_descriptor)
       return false;
 
@@ -1498,7 +1550,8 @@ public:
             fflush(stdout);
             exit(1);
           }
-          m_agu.init_tensor(tx.agu_state, tensormap, tma_dyn_info.coords);
+          m_agu.init_tensor(tx.agu_state, tensormap, tma_dyn_info.coords,
+                            tma_dyn_info.tile_gather_scatter4);
 
         } else {
           // For linear mode, AGU generates global memory addresses
@@ -2707,7 +2760,8 @@ static void do_tma_transfer(
     const tensormap_descriptor_t &tensormap, const int32_t coords[5],
     memory_space *shared_mem, memory_space *global_mem, uint32_t smem_addr,
     ptx_thread_info *thread, const ptx_instruction *pI, bool is_load,
-    tma_reduction_op_t reduction_op = tma_reduction_op_t::NONE) {
+    tma_reduction_op_t reduction_op = tma_reduction_op_t::NONE,
+    uint64_t tile_offset_base = 0) {
   // For load operations, pre-fill the entire tile in shared memory with OOB
   // fill value
   if (is_load) {
@@ -2766,9 +2820,11 @@ static void do_tma_transfer(
              sub_offset += SWIZZLE_GRANULARITY) {
           uint32_t sub_size =
               std::min(SWIZZLE_GRANULARITY, req_size - sub_offset);
-          uint64_t logical_offset = tile_offset + sub_offset;
-          uint64_t swizzled_offset = apply_tma_swizzle(
-              logical_offset, smem_addr, swizzle_mode, row_bytes);
+          uint64_t logical_offset = tile_offset_base + tile_offset + sub_offset;
+          uint64_t swizzled_offset =
+              apply_tma_swizzle(logical_offset, smem_addr, swizzle_mode,
+                                row_bytes) -
+              tile_offset_base;
 
           shared_mem->write(smem_addr + swizzled_offset, sub_size,
                             data_buffer + sub_offset, thread, pI);
@@ -2786,9 +2842,11 @@ static void do_tma_transfer(
              sub_offset += SWIZZLE_GRANULARITY) {
           uint32_t sub_size =
               std::min(SWIZZLE_GRANULARITY, req_size - sub_offset);
-          uint64_t logical_offset = tile_offset + sub_offset;
-          uint64_t swizzled_offset = apply_tma_swizzle(
-              logical_offset, smem_addr, swizzle_mode, row_bytes);
+          uint64_t logical_offset = tile_offset_base + tile_offset + sub_offset;
+          uint64_t swizzled_offset =
+              apply_tma_swizzle(logical_offset, smem_addr, swizzle_mode,
+                                row_bytes) -
+              tile_offset_base;
 
           shared_mem->read(smem_addr + swizzled_offset, sub_size,
                            data_buffer + sub_offset);
@@ -2864,26 +2922,6 @@ static void copy_mem(memory_space *src_mem, uint64_t src_addr,
   src_mem->read(src_addr, size_in_bytes, buf);
   dst_mem->write(dst_addr, size_in_bytes, buf, thread, pI);
   delete[] buf;
-}
-
-static void reduce_add_f32_mem(memory_space *src_mem, uint64_t src_addr,
-                               memory_space *dst_mem, uint64_t dst_addr,
-                               uint32_t size_in_bytes, ptx_thread_info *thread,
-                               const ptx_instruction *pI) {
-  if (size_in_bytes % sizeof(float) != 0) {
-    printf("TMA ERROR: f32 reduce size must be a multiple of 4, got %u\n",
-           size_in_bytes);
-    abort();
-  }
-
-  std::vector<float> src(size_in_bytes / sizeof(float));
-  std::vector<float> dst(size_in_bytes / sizeof(float));
-  src_mem->read(src_addr, size_in_bytes, src.data());
-  dst_mem->read(dst_addr, size_in_bytes, dst.data());
-  for (size_t i = 0; i < dst.size(); ++i) {
-    dst[i] += src[i];
-  }
-  dst_mem->write(dst_addr, size_in_bytes, dst.data(), thread, pI);
 }
 
 // Iterate CTAs in the same cluster_group as the issuer.
@@ -3063,6 +3101,162 @@ static tma_shared_target_t resolve_tma_shared_target(ptx_thread_info *thread,
           target.core->get_cta_cluster_rank(target.cta_slot), remote};
 }
 
+// .tile::gather4 (load) / .tile::scatter4 (store): four rows of a 2D
+// tensor, coords = {col, row0, row1, row2, row3}, boxDim[1] == 1.  The
+// shared-memory image is the four rows stacked in order.
+static uint32_t
+do_tma_gather_scatter4(const tensormap_descriptor_t &tensormap,
+                       const int32_t coords[5], memory_space *shared_mem,
+                       memory_space *global_mem, uint32_t smem_addr,
+                       ptx_thread_info *thread, const ptx_instruction *pI,
+                       bool is_load, tma_reduction_op_t reduction_op) {
+  if (tensormap.num_dims() != 2 || tensormap.fields.boxDim[1] != 1) {
+    printf("TMA ERROR: tile::%s requires a 2D tensormap with boxDim[1]==1\n",
+           is_load ? "gather4" : "scatter4");
+    pI->print_insn();
+    abort();
+  }
+  const uint32_t row_bytes = tensormap.get_tile_size_bytes();
+  for (int i = 0; i < 4; ++i) {
+    int32_t row_coords[5] = {coords[0], coords[1 + i], 0, 0, 0};
+    do_tma_transfer(tensormap, row_coords, shared_mem, global_mem,
+                    smem_addr + i * row_bytes, thread, pI, is_load,
+                    reduction_op, static_cast<uint64_t>(i) * row_bytes);
+  }
+  return 4 * row_bytes;
+}
+
+// cp.reduce.async.bulk.<op>.<type>: element-wise reduction of the shared
+// source into global memory.  inc/dec use the PTX threshold semantics.
+static void reduce_bulk_mem(memory_space *src_mem, uint64_t src_addr,
+                            memory_space *dst_mem, uint64_t dst_addr,
+                            uint32_t size_in_bytes, int atomic_op,
+                            unsigned scalar_type, ptx_thread_info *thread,
+                            const ptx_instruction *pI) {
+  std::vector<uint8_t> src(size_in_bytes), dst(size_in_bytes);
+  src_mem->read(src_addr, size_in_bytes, src.data());
+  dst_mem->read(dst_addr, size_in_bytes, dst.data());
+  auto apply = [&](auto *d, const auto *s, size_t count) {
+    using T = std::remove_pointer_t<decltype(d)>;
+    for (size_t i = 0; i < count; ++i) {
+      switch (atomic_op) {
+      case ATOMIC_ADD:
+        d[i] = static_cast<T>(d[i] + s[i]);
+        break;
+      case ATOMIC_MIN:
+        d[i] = std::is_floating_point<T>::value && std::isnan(d[i])
+                   ? s[i]
+                   : (s[i] < d[i] ? s[i] : d[i]);
+        break;
+      case ATOMIC_MAX:
+        d[i] = std::is_floating_point<T>::value && std::isnan(d[i])
+                   ? s[i]
+                   : (s[i] > d[i] ? s[i] : d[i]);
+        break;
+      case ATOMIC_AND:
+        if constexpr (std::is_integral<T>::value)
+          d[i] = static_cast<T>(d[i] & s[i]);
+        break;
+      case ATOMIC_OR:
+        if constexpr (std::is_integral<T>::value)
+          d[i] = static_cast<T>(d[i] | s[i]);
+        break;
+      case ATOMIC_XOR:
+        if constexpr (std::is_integral<T>::value)
+          d[i] = static_cast<T>(d[i] ^ s[i]);
+        break;
+      case ATOMIC_INC:
+        d[i] = d[i] >= s[i] ? T(0) : static_cast<T>(d[i] + 1);
+        break;
+      case ATOMIC_DEC:
+        d[i] = (d[i] == 0 || d[i] > s[i]) ? s[i] : static_cast<T>(d[i] - 1);
+        break;
+      default:
+        printf("TMA ERROR: unsupported cp.reduce.async.bulk op %d\n",
+               atomic_op);
+        abort();
+      }
+    }
+  };
+  switch (scalar_type) {
+  case U32_TYPE:
+  case B32_TYPE:
+    apply(reinterpret_cast<uint32_t *>(dst.data()),
+          reinterpret_cast<const uint32_t *>(src.data()), size_in_bytes / 4);
+    break;
+  case S32_TYPE:
+    apply(reinterpret_cast<int32_t *>(dst.data()),
+          reinterpret_cast<const int32_t *>(src.data()), size_in_bytes / 4);
+    break;
+  case U64_TYPE:
+  case B64_TYPE:
+    apply(reinterpret_cast<uint64_t *>(dst.data()),
+          reinterpret_cast<const uint64_t *>(src.data()), size_in_bytes / 8);
+    break;
+  case S64_TYPE:
+    apply(reinterpret_cast<int64_t *>(dst.data()),
+          reinterpret_cast<const int64_t *>(src.data()), size_in_bytes / 8);
+    break;
+  case F32_TYPE:
+    apply(reinterpret_cast<float *>(dst.data()),
+          reinterpret_cast<const float *>(src.data()), size_in_bytes / 4);
+    break;
+  case F64_TYPE:
+    apply(reinterpret_cast<double *>(dst.data()),
+          reinterpret_cast<const double *>(src.data()), size_in_bytes / 8);
+    break;
+  case F16X2_TYPE:
+  case BF16X2_TYPE: {
+    // Packed halves: reduce each lane as f32 and repack.  Only add /
+    // min / max are defined for the packed float forms.
+    if (atomic_op != ATOMIC_ADD && atomic_op != ATOMIC_MIN &&
+        atomic_op != ATOMIC_MAX) {
+      printf("TMA ERROR: packed-float cp.reduce.async.bulk supports "
+             "add/min/max only\n");
+      abort();
+    }
+    auto unpack = [&](uint16_t h) {
+      if (scalar_type == BF16X2_TYPE) {
+        uint32_t bits = static_cast<uint32_t>(h) << 16;
+        float f;
+        memcpy(&f, &bits, 4);
+        return f;
+      }
+      return flash_gpgpu_sim::tcgen05_f16_to_f32(h);
+    };
+    auto pack = [&](float f) {
+      if (scalar_type == BF16X2_TYPE) {
+        uint32_t bits;
+        memcpy(&bits, &f, 4);
+        // Round to nearest even on the discarded half.
+        uint32_t lsb = (bits >> 16) & 1;
+        bits += 0x7fff + lsb;
+        return static_cast<uint16_t>(bits >> 16);
+      }
+      return flash_gpgpu_sim::tcgen05_f32_to_f16(f);
+    };
+    uint16_t *d = reinterpret_cast<uint16_t *>(dst.data());
+    const uint16_t *s = reinterpret_cast<const uint16_t *>(src.data());
+    for (size_t i = 0; i < size_in_bytes / 2; ++i) {
+      float dv = unpack(d[i]), sv = unpack(s[i]);
+      float r = atomic_op == ATOMIC_ADD
+                    ? dv + sv
+                    : (atomic_op == ATOMIC_MIN
+                           ? (std::isnan(dv) ? sv : std::min(dv, sv))
+                           : (std::isnan(dv) ? sv : std::max(dv, sv)));
+      d[i] = pack(r);
+    }
+    break;
+  }
+  default:
+    printf("TMA ERROR: unsupported cp.reduce.async.bulk type %u\n",
+           scalar_type);
+    pI->print_insn();
+    abort();
+  }
+  dst_mem->write(dst_addr, size_in_bytes, dst.data(), thread, pI);
+}
+
 // Handle TMA linear copy instruction (non-tensor).
 static void handle_tma_copy(ptx_instruction *pI, ptx_thread_info *thread) {
   using namespace flash_gpgpu_sim;
@@ -3088,6 +3282,13 @@ static void handle_tma_copy(ptx_instruction *pI, ptx_thread_info *thread) {
       completion_option = op;
       break;
     case ATOMIC_ADD:
+    case ATOMIC_MIN:
+    case ATOMIC_MAX:
+    case ATOMIC_INC:
+    case ATOMIC_DEC:
+    case ATOMIC_AND:
+    case ATOMIC_OR:
+    case ATOMIC_XOR:
       reduce_add = true;
       break;
     case L2_CACHE_HINT_OPTION:
@@ -3318,13 +3519,13 @@ static void handle_tma_copy(ptx_instruction *pI, ptx_thread_info *thread) {
 
     if (reduce_add) {
       const auto scalar_types = pI->get_scalar_type();
-      if (scalar_types.empty() || scalar_types.front() != F32_TYPE) {
-        printf("TMA ERROR: only cp.reduce.async.bulk.add.f32 is supported\n");
+      if (scalar_types.empty()) {
+        printf("TMA ERROR: cp.reduce.async.bulk requires a scalar type\n");
         pI->print_insn();
         abort();
       }
-      reduce_add_f32_mem(shared_mem, src_addr, global_mem, dst_addr,
-                         size_in_bytes, thread, pI);
+      reduce_bulk_mem(shared_mem, src_addr, global_mem, dst_addr, size_in_bytes,
+                      pI->get_atomic(), scalar_types.front(), thread, pI);
     } else {
       copy_mem(shared_mem, src_addr, global_mem, dst_addr, size_in_bytes,
                thread, pI);
@@ -3397,6 +3598,8 @@ static void handle_tma_tensor(ptx_instruction *pI, ptx_thread_info *thread) {
   int dim_option = 0;
   int completion_option = 0;
   bool multicast_cluster = false;
+  int load_mode_option = TILE_OPTION;
+  unsigned cta_group = 1;
   std::vector<int> space_options;
   for (auto op : options) {
     switch (op) {
@@ -3421,6 +3624,22 @@ static void handle_tma_tensor(ptx_instruction *pI, ptx_thread_info *thread) {
       break;
     case TENSOR_OPTION:
     case TILE_OPTION:
+      break;
+    case TMA_TILE_GATHER4_OPTION:
+    case TMA_TILE_SCATTER4_OPTION:
+    case TMA_IM2COL_OPTION:
+    case TMA_IM2COL_W_OPTION:
+    case TMA_IM2COL_W128_OPTION:
+    case TMA_IM2COL_NO_OFFS_OPTION:
+    case TMA_IM2COL_NO_OFFS_W_OPTION:
+      load_mode_option = op;
+      break;
+    case TCGEN05_CTA_GROUP_1_OPTION:
+      cta_group = 1;
+      break;
+    case TCGEN05_CTA_GROUP_2_OPTION:
+      cta_group = 2;
+      break;
     case L2_CACHE_HINT_OPTION:
     case ATOMIC_ADD:
     case ATOMIC_MIN:
@@ -3449,6 +3668,27 @@ static void handle_tma_tensor(ptx_instruction *pI, ptx_thread_info *thread) {
   auto dst_option = space_options[0];
   auto src_option = space_options[1];
   const tma_reduction_op_t reduction_op = decode_tma_reduction_op(pI);
+  if (load_mode_option == TMA_IM2COL_OPTION ||
+      load_mode_option == TMA_IM2COL_W_OPTION ||
+      load_mode_option == TMA_IM2COL_W128_OPTION ||
+      load_mode_option == TMA_IM2COL_NO_OFFS_OPTION ||
+      load_mode_option == TMA_IM2COL_NO_OFFS_W_OPTION) {
+    // The im2col descriptor fields (corners / pixels-per-column /
+    // channels-per-pixel) are not part of this simulator's tensormap
+    // model, so the transform cannot be computed correctly yet.
+    printf("TMA ERROR: im2col load modes are parsed but not implemented\n");
+    pI->print_insn();
+    abort();
+  }
+  const bool gather4 = load_mode_option == TMA_TILE_GATHER4_OPTION;
+  const bool scatter4 = load_mode_option == TMA_TILE_SCATTER4_OPTION;
+  if ((gather4 && dst_option == GLOBAL_OPTION) ||
+      (scatter4 && dst_option != GLOBAL_OPTION)) {
+    printf("TMA ERROR: tile::gather4 is a load mode and tile::scatter4 "
+           "is a store mode\n");
+    pI->print_insn();
+    abort();
+  }
 
   memory_space *shared_mem = thread->m_shared_mem;
   memory_space *global_mem = thread->get_global_memory();
@@ -3487,6 +3727,8 @@ static void handle_tma_tensor(ptx_instruction *pI, ptx_thread_info *thread) {
     setup_tensor_tma(global_mem, tensormap_addr, inst_dim,
                      pI->get_operands()[2], thread, tensormap, coords,
                      size_in_bytes);
+    if (gather4)
+      size_in_bytes *= 4;
 
     bool is_cluster = (dst_option == CLUSTER_OPTION);
     if (multicast_cluster && !is_cluster) {
@@ -3499,8 +3741,10 @@ static void handle_tma_tensor(ptx_instruction *pI, ptx_thread_info *thread) {
 
     const auto destination =
         resolve_tma_shared_target(thread, dst_addr, is_cluster);
-    const auto barrier =
-        resolve_tma_shared_target(thread, mbar_addr, is_cluster);
+    // .cta_group::2: the mbarrier may live in the peer CTA of the pair
+    // even when the data destination is shared::cta.
+    const auto barrier = resolve_tma_shared_target(
+        thread, mbar_addr, is_cluster || cta_group == 2);
     // Preserve the owner in unicast transaction identity: different target
     // CTAs may use the same offset and notify the same completion barrier.
     const uint32_t transaction_dst_addr =
@@ -3537,6 +3781,7 @@ static void handle_tma_tensor(ptx_instruction *pI, ptx_thread_info *thread) {
     };
     for (unsigned i = 0; i < 5; ++i)
       tma_dyn_info.coords[i] = coords[i];
+    tma_dyn_info.tile_gather_scatter4 = gather4 || scatter4;
     cache_tensormap_descriptor(tma_dyn_info, tensormap);
     pI->set_tma_dyn_info(thread->get_laneid(), tma_dyn_info);
 
@@ -3547,9 +3792,16 @@ static void handle_tma_tensor(ptx_instruction *pI, ptx_thread_info *thread) {
         multicast_cluster && rank_in_cta_mask(issuer_rank, cta_mask);
 
     if (!multicast_cluster || multicast_to_issuer) {
-      do_tma_transfer(tensormap, coords,
-                      multicast_cluster ? shared_mem : destination.memory,
-                      global_mem, dst_addr, thread, pI, true);
+      if (gather4) {
+        do_tma_gather_scatter4(
+            tensormap, coords,
+            multicast_cluster ? shared_mem : destination.memory, global_mem,
+            dst_addr, thread, pI, true, tma_reduction_op_t::NONE);
+      } else {
+        do_tma_transfer(tensormap, coords,
+                        multicast_cluster ? shared_mem : destination.memory,
+                        global_mem, dst_addr, thread, pI, true);
+      }
     }
 
     if (multicast_to_issuer && core) {
@@ -3562,8 +3814,14 @@ static void handle_tma_tensor(ptx_instruction *pI, ptx_thread_info *thread) {
             memory_space *peer_smem = peer_core->get_cta_smem(peer_slot);
             if (!peer_smem)
               return;
-            do_tma_transfer(tensormap, coords, peer_smem, global_mem, dst_addr,
-                            thread, pI, true);
+            if (gather4) {
+              do_tma_gather_scatter4(tensormap, coords, peer_smem, global_mem,
+                                     dst_addr, thread, pI, true,
+                                     tma_reduction_op_t::NONE);
+            } else {
+              do_tma_transfer(tensormap, coords, peer_smem, global_mem,
+                              dst_addr, thread, pI, true);
+            }
           },
           /*include_issuer=*/false, /*use_mask=*/true, cta_mask);
     }
@@ -3583,6 +3841,8 @@ static void handle_tma_tensor(ptx_instruction *pI, ptx_thread_info *thread) {
     setup_tensor_tma(global_mem, tensormap_addr, inst_dim,
                      pI->get_operands()[1], thread, tensormap, coords,
                      size_in_bytes);
+    if (scatter4)
+      size_in_bytes *= 4;
     if (reduction_op != tma_reduction_op_t::NONE &&
         !tma_tensor_reduction_supported(reduction_op,
                                         tensormap.fields.tensorDataType)) {
@@ -3614,11 +3874,17 @@ static void handle_tma_tensor(ptx_instruction *pI, ptx_thread_info *thread) {
     };
     for (unsigned i = 0; i < 5; ++i)
       tma_dyn_info.coords[i] = coords[i];
+    tma_dyn_info.tile_gather_scatter4 = gather4 || scatter4;
     cache_tensormap_descriptor(tma_dyn_info, tensormap);
     pI->set_tma_dyn_info(thread->get_laneid(), tma_dyn_info);
 
-    do_tma_transfer(tensormap, coords, shared_mem, global_mem, src_addr, thread,
-                    pI, false, reduction_op);
+    if (scatter4) {
+      do_tma_gather_scatter4(tensormap, coords, shared_mem, global_mem,
+                             src_addr, thread, pI, false, reduction_op);
+    } else {
+      do_tma_transfer(tensormap, coords, shared_mem, global_mem, src_addr,
+                      thread, pI, false, reduction_op);
+    }
 
     uint64_t base_dst_addr = tensormap.calculate_src_addr(coords);
     GPPRINTF_THREAD_CORE(TMA, thread,
