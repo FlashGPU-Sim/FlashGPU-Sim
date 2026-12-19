@@ -106,11 +106,6 @@ static tcgen05_peer_t tcgen05_resolve_peer(ptx_thread_info *thread,
   return peer;
 }
 
-static void tcgen05_assert_cta_group1(const ptx_instruction *pI) {
-  assert(tcgen05_cta_group(pI) == 1 &&
-         "TCGen05 cta_group::2 is parsed but not implemented");
-}
-
 bool tcgen05_has_option(const ptx_instruction *pI, int option) {
   std::list<int> options = pI->get_options();
   for (std::list<int>::const_iterator i = options.begin(); i != options.end();
@@ -121,14 +116,30 @@ bool tcgen05_has_option(const ptx_instruction *pI, int option) {
   return false;
 }
 
-// Collector-buffer state for tcgen05.mma / tcgen05.mma.ws.  The PTX
-// collector qualifier lets a sequence of MMAs reuse the A matrix
-// (activation-stationary form) or the B matrix (.ws weight-stationary
-// form) from one of four collector buffers instead of re-reading shared
-// memory: ::fill loads the buffer, ::use/::lastuse read the matrix from
-// the buffer (the descriptor operand is then not dereferenced), and
-// ::discard invalidates it.  Entries are keyed by TMEM scope and cleared
-// on alloc/dealloc so a stale fill cannot leak across allocation epochs.
+// Collector-buffer state for tcgen05.mma / tcgen05.mma.ws.  PTX
+// syntax: non-.ws uses the unnumbered .collector::a::{fill,use,
+// lastuse,discard} (the numbered .collector::b0..b3 forms are .ws
+// only; unnumbered .collector::b:: is sm_107-family and fails
+// closed here).  ::fill loads the buffer from memory, ::use /
+// ::lastuse read the matrix from the buffer without dereferencing
+// the descriptor operand, ::discard (also the default) invalidates
+// it.  Entries carry kind/shape/type metadata and a fill whose
+// metadata does not match the use fails closed instead of being
+// reinterpreted.  Collector A entries are per-CTA-half packed A
+// tiles; collector B (.ws) entries are the logical B after the
+// fill's zero-column-mask shift/mask have been applied, and a use
+// must present the same shift/mask.  Entries are keyed by TMEM
+// scope and cleared on alloc/dealloc.
+struct tcgen05_collector_entry_t {
+  flash_gpgpu_sim::tcgen05_mma_kind_t kind;
+  uint32_t rows;
+  uint32_t cols;
+  uint8_t a_type;
+  uint8_t b_type;
+  uint32_t column_shift;
+  std::vector<uint8_t> mask;
+  std::vector<uint32_t> elems;
+};
 struct tcgen05_collector_key_t {
   unsigned sm_id;
   unsigned cta_id;
@@ -140,7 +151,7 @@ struct tcgen05_collector_key_t {
            std::tie(o.sm_id, o.cta_id, o.cta_group, o.is_b, o.buffer);
   }
 };
-static std::map<tcgen05_collector_key_t, std::vector<uint16_t>>
+static std::map<tcgen05_collector_key_t, tcgen05_collector_entry_t>
     g_tcgen05_collectors;
 static std::mutex g_tcgen05_collector_mutex;
 
@@ -164,21 +175,40 @@ enum tcgen05_collector_op_t {
   TCGEN05_COLLECTOR_DISCARD = 3,
 };
 
-// Returns true and fills is_b/buffer/op when a .collector::xN::op
-// qualifier is present (encoded by the lexer as 10000 + 16*is_b +
-// 4*buffer + op).
-static bool tcgen05_collector_qualifier(const ptx_instruction *pI, bool *is_b,
-                                        unsigned *buffer, unsigned *op) {
+struct tcgen05_collector_qual_t {
+  bool present = false;
+  bool is_b = false;
+  bool numbered = false; // .collector::bN (only legal with .ws)
+  unsigned buffer = 0;
+  unsigned op = TCGEN05_COLLECTOR_DISCARD;
+};
+
+// Lexer encoding: 10000 + 16*is_b + 4*buffer + op for the numbered
+// .ws B buffers and the unnumbered A form (buffer 0); 10032 + op for
+// the unnumbered .collector::b:: form.
+static tcgen05_collector_qual_t
+tcgen05_collector_qualifier(const ptx_instruction *pI) {
+  tcgen05_collector_qual_t result;
   for (int option : pI->get_options()) {
-    if (option >= 10000 && option < 10032) {
+    if (option < 10000 || option >= 10036)
+      continue;
+    if (result.present)
+      tcgen05_fail("tcgen05.mma has duplicate .collector qualifiers");
+    result.present = true;
+    if (option >= 10032) {
+      result.is_b = true;
+      result.numbered = false;
+      result.buffer = 0;
+      result.op = static_cast<unsigned>(option - 10032);
+    } else {
       int code = option - 10000;
-      *is_b = code >= 16;
-      *buffer = (code % 16) / 4;
-      *op = code % 4;
-      return true;
+      result.is_b = code >= 16;
+      result.numbered = result.is_b;
+      result.buffer = (code % 16) / 4;
+      result.op = code % 4;
     }
   }
-  return false;
+  return result;
 }
 
 static bool tcgen05_is_warp_leader(const ptx_thread_info *thread) {
@@ -363,13 +393,6 @@ static std::vector<T> tcgen05_read_shared_linearized(
   return values;
 }
 
-static std::vector<uint16_t> tcgen05_read_shared_f16_linearized(
-    const flash_gpgpu_sim::tcgen05_shared_descriptor_t &desc, uint32_t nelem,
-    ptx_thread_info *thread) {
-  return tcgen05_read_shared_linearized<uint16_t>(desc, nelem,
-                                                  thread->m_shared_mem, thread);
-}
-
 static std::vector<uint32_t> tcgen05_read_shared_words_linearized(
     const flash_gpgpu_sim::tcgen05_shared_descriptor_t &desc, uint32_t rows,
     uint32_t words_per_row, ptx_thread_info *thread) {
@@ -434,35 +457,39 @@ tcgen05_read_disable_output_lane(const operand_info &op,
 }
 
 
-static void tcgen05_check_disable_output_lane_zero(const operand_info &op,
-                                                   ptx_thread_info *thread) {
-  assert(op.is_vector());
-  assert(op.get_vect_nelem() == 4 &&
-         "Only TCGen05 cta_group::1 disable-output-lane vectors are supported");
-  std::vector<uint32_t> lanes = tcgen05_read_vector_words(op, thread);
-  for (unsigned i = 0; i < lanes.size(); ++i) {
-    assert(lanes[i] == 0 &&
-           "TCGen05 MMA disable-output-lane masks are not implemented");
-  }
-}
-
+// Exactly one .kind qualifier; .kind::ti16 is sm_107-family only.
 static flash_gpgpu_sim::tcgen05_mma_kind_t
 tcgen05_mma_kind(const ptx_instruction *pI) {
-  if (tcgen05_has_option(pI, TCGEN05_KIND_F16_OPTION))
-    return flash_gpgpu_sim::TCGEN05_MMA_KIND_F16;
-  if (tcgen05_has_option(pI, TCGEN05_KIND_F8F6F4_OPTION))
-    return flash_gpgpu_sim::TCGEN05_MMA_KIND_F8F6F4;
-  if (tcgen05_has_option(pI, TCGEN05_KIND_I8_OPTION))
-    return flash_gpgpu_sim::TCGEN05_MMA_KIND_I8;
-  if (tcgen05_has_option(pI, TCGEN05_KIND_MXF8F6F4_OPTION))
-    return flash_gpgpu_sim::TCGEN05_MMA_KIND_MXF8F6F4;
-  if (tcgen05_has_option(pI, TCGEN05_KIND_MXF4NVF4_OPTION))
-    return flash_gpgpu_sim::TCGEN05_MMA_KIND_MXF4NVF4;
-  if (tcgen05_has_option(pI, TCGEN05_KIND_MXF4_OPTION))
-    return flash_gpgpu_sim::TCGEN05_MMA_KIND_MXF4;
-  assert(false &&
-         "TCGen05 MMA kind is missing or unsupported (tf32/sparse/.ws)");
-  return flash_gpgpu_sim::TCGEN05_MMA_KIND_F16;
+  if (tcgen05_has_option(pI, TCGEN05_KIND_TI16_OPTION))
+    tcgen05_fail("tcgen05.mma kind::ti16 is sm_107-family only and is "
+                 "not supported on sm_100");
+  struct kind_option_t {
+    int option;
+    flash_gpgpu_sim::tcgen05_mma_kind_t kind;
+  };
+  const kind_option_t kinds[] = {
+      {TCGEN05_KIND_F16_OPTION, flash_gpgpu_sim::TCGEN05_MMA_KIND_F16},
+      {TCGEN05_KIND_TF32_OPTION, flash_gpgpu_sim::TCGEN05_MMA_KIND_TF32},
+      {TCGEN05_KIND_F8F6F4_OPTION, flash_gpgpu_sim::TCGEN05_MMA_KIND_F8F6F4},
+      {TCGEN05_KIND_I8_OPTION, flash_gpgpu_sim::TCGEN05_MMA_KIND_I8},
+      {TCGEN05_KIND_MXF8F6F4_OPTION,
+       flash_gpgpu_sim::TCGEN05_MMA_KIND_MXF8F6F4},
+      {TCGEN05_KIND_MXF4_OPTION, flash_gpgpu_sim::TCGEN05_MMA_KIND_MXF4},
+      {TCGEN05_KIND_MXF4NVF4_OPTION,
+       flash_gpgpu_sim::TCGEN05_MMA_KIND_MXF4NVF4},
+  };
+  unsigned found = 0;
+  flash_gpgpu_sim::tcgen05_mma_kind_t result =
+      flash_gpgpu_sim::TCGEN05_MMA_KIND_F16;
+  for (const kind_option_t &entry : kinds) {
+    if (tcgen05_has_option(pI, entry.option)) {
+      ++found;
+      result = entry.kind;
+    }
+  }
+  if (found != 1)
+    tcgen05_fail("tcgen05.mma requires exactly one .kind qualifier");
+  return result;
 }
 
 static bool tcgen05_is_block_scaled(flash_gpgpu_sim::tcgen05_mma_kind_t kind) {
@@ -477,19 +504,40 @@ static bool tcgen05_is_block_scaled(flash_gpgpu_sim::tcgen05_mma_kind_t kind) {
 // decode validates the combination against kind and scale type.
 static uint32_t tcgen05_scale_vec(const ptx_instruction *pI,
                                   flash_gpgpu_sim::tcgen05_mma_kind_t kind) {
-  if (tcgen05_has_option(pI, TCGEN05_SCALE_VEC_1X_OPTION))
-    return 1;
-  if (tcgen05_has_option(pI, TCGEN05_SCALE_VEC_2X_OPTION))
-    return 2;
-  if (tcgen05_has_option(pI, TCGEN05_SCALE_VEC_4X_OPTION))
-    return 4;
-  if (tcgen05_has_option(pI, TCGEN05_BLOCK16_OPTION))
-    return 4;
-  if (tcgen05_has_option(pI, TCGEN05_BLOCK32_OPTION))
-    return kind == flash_gpgpu_sim::TCGEN05_MMA_KIND_MXF8F6F4 ? 1 : 2;
-  assert(false && "TCGen05 block-scaled MMA requires .scale_vec/.block16/"
-                  ".block32 qualifier");
-  return 0;
+  unsigned found = 0;
+  uint32_t result = 0;
+  if (tcgen05_has_option(pI, TCGEN05_SCALE_VEC_1X_OPTION)) {
+    ++found;
+    result = 1;
+  }
+  if (tcgen05_has_option(pI, TCGEN05_SCALE_VEC_2X_OPTION)) {
+    ++found;
+    result = 2;
+  }
+  if (tcgen05_has_option(pI, TCGEN05_SCALE_VEC_4X_OPTION)) {
+    ++found;
+    result = 4;
+  }
+  if (tcgen05_has_option(pI, TCGEN05_BLOCK16_OPTION)) {
+    ++found;
+    result = 4;
+  }
+  if (tcgen05_has_option(pI, TCGEN05_BLOCK32_OPTION)) {
+    ++found;
+    result = kind == flash_gpgpu_sim::TCGEN05_MMA_KIND_MXF8F6F4 ? 1 : 2;
+  }
+  if (found != 1)
+    tcgen05_fail("tcgen05 block-scaled MMA requires exactly one "
+                 ".scale_vec/.block16/.block32 qualifier");
+  return result;
+}
+
+static bool tcgen05_has_scale_qualifier(const ptx_instruction *pI) {
+  return tcgen05_has_option(pI, TCGEN05_SCALE_VEC_1X_OPTION) ||
+         tcgen05_has_option(pI, TCGEN05_SCALE_VEC_2X_OPTION) ||
+         tcgen05_has_option(pI, TCGEN05_SCALE_VEC_4X_OPTION) ||
+         tcgen05_has_option(pI, TCGEN05_BLOCK16_OPTION) ||
+         tcgen05_has_option(pI, TCGEN05_BLOCK32_OPTION);
 }
 
 // Gather one K-major narrow operand from shared memory into logical
@@ -501,7 +549,7 @@ static uint32_t tcgen05_scale_vec(const ptx_instruction *pI,
 static std::vector<uint32_t> tcgen05_read_shared_narrow_k_major(
     const flash_gpgpu_sim::tcgen05_shared_descriptor_t &desc,
     flash_gpgpu_sim::tcgen05_mma_kind_t kind, uint8_t format, uint32_t rows,
-    uint32_t k, ptx_thread_info *thread) {
+    uint32_t k, memory_space *smem) {
   const bool mxf4 = kind == flash_gpgpu_sim::TCGEN05_MMA_KIND_MXF4 ||
                     kind == flash_gpgpu_sim::TCGEN05_MMA_KIND_MXF4NVF4;
   const uint32_t bits =
@@ -545,7 +593,7 @@ static std::vector<uint32_t> tcgen05_read_shared_narrow_k_major(
           flash_gpgpu_sim::tcgen05_shared_k_major_chunk_address(
               desc, row, chunk_byte, row_bytes);
       uint8_t byte = 0;
-      thread->m_shared_mem->read(chunk_addr + (byte_offset % 16), 1, &byte);
+      smem->read(chunk_addr + (byte_offset % 16), 1, &byte);
       uint32_t element = byte >> bit_offset;
       if (bits == 6 && bit_offset > 2) {
         uint8_t next = 0;
@@ -554,7 +602,7 @@ static std::vector<uint32_t> tcgen05_read_shared_narrow_k_major(
         const uint32_t next_addr =
             flash_gpgpu_sim::tcgen05_shared_k_major_chunk_address(
                 desc, row, next_chunk, row_bytes);
-        thread->m_shared_mem->read(next_addr + (next_offset % 16), 1, &next);
+        smem->read(next_addr + (next_offset % 16), 1, &next);
         element |= static_cast<uint32_t>(next) << (8 - bit_offset);
       }
       values[row * k + kk] = element & ((1u << bits) - 1);
@@ -621,341 +669,150 @@ void handle_tcgen05_relinq_inst(const ptx_instruction *pI,
   manager.relinquish_alloc_permit(tcgen05_tmem_scope(pI, thread));
 }
 
-// Union dispatch for the stacked tcgen05 changes: dense f16/tf32
-// (including .sp and cta_group::2) execute through the sparse/cta2
-// path; dense narrow/block-scaled kinds and dense f16 .ws/collector
-// execute through the narrow/.ws path.  Combinations neither path
-// implements yet (.ashift, .ws.sp, sparse or cta_group::2 narrow
-// kinds, collector outside dense f16) fail closed here instead of
-// being misread with the wrong operand layout.
-static void handle_tcgen05_mma_narrow_ws_f16(const ptx_instruction *pI,
-                                             ptx_thread_info *thread) {
-  tcgen05_assert_cta_group1(pI);
-  assert(pI->get_num_operands() >= 5);
-  const flash_gpgpu_sim::tcgen05_mma_kind_t kind = tcgen05_mma_kind(pI);
+// Unified tcgen05.mma execution: dense/sparse, cta_group::1/::2,
+// kinds f16/tf32/f8f6f4/i8 plus dense cta_group::1 block-scaled
+// kinds, .ws/.ws.sp with collector B and zero-column-mask, and
+// .ashift.  Illegal combinations fail closed with named messages.
+// Sparse/cta_group::2 block-scaled forms and MN-major (transposed)
+// narrow operands remain unimplemented and fail closed.
+void handle_tcgen05_mma_inst(const ptx_instruction *pI,
+                             ptx_thread_info *thread) {
+  using namespace flash_gpgpu_sim;
+  if (!tcgen05_is_warp_leader(thread))
+    return;
+  const tcgen05_mma_kind_t kind = tcgen05_mma_kind(pI);
   const bool block_scaled = tcgen05_is_block_scaled(kind);
-  if (block_scaled) {
-    assert(tcgen05_has_option(pI, TCGEN05_BLOCK_SCALE_OPTION) &&
-           "TCGen05 mx kinds require the .block_scale qualifier");
-  } else {
-    assert(!tcgen05_has_option(pI, TCGEN05_BLOCK_SCALE_OPTION) &&
-           "TCGen05 .block_scale requires an mx kind");
-  }
   const bool is_ws = tcgen05_has_option(pI, TCGEN05_WS_OPTION);
-  if (is_ws && kind != flash_gpgpu_sim::TCGEN05_MMA_KIND_F16) {
-    // Union of the narrow-kinds and .ws branches: .ws execution is
-    // f16-only at this point in the stack; fail closed rather than
-    // computing f16 semantics for another kind.
-    fprintf(stderr,
-            "GPGPU-Sim: tcgen05.mma.ws with non-f16 kind is not "
-            "implemented yet: %s\n",
-            pI->to_string().c_str());
-    abort();
-  }
-  bool collector_is_b = is_ws;
-  unsigned collector_buffer = 0;
-  unsigned collector_op = TCGEN05_COLLECTOR_DISCARD;
-  const bool has_collector = tcgen05_collector_qualifier(
-      pI, &collector_is_b, &collector_buffer, &collector_op);
-  if (has_collector && collector_is_b != is_ws) {
-    fprintf(stderr,
-            "GPGPU-Sim: tcgen05.mma%s collector must target matrix %s: "
-            "%s\n",
-            is_ws ? ".ws" : "", is_ws ? "B" : "A", pI->to_string().c_str());
-    abort();
-  }
-  if (has_collector && kind != flash_gpgpu_sim::TCGEN05_MMA_KIND_F16) {
-    fprintf(stderr,
-            "GPGPU-Sim: tcgen05.mma collector with non-f16 kind is not "
-            "implemented yet: %s\n",
-            pI->to_string().c_str());
-    abort();
-  }
-
-  const operand_info &d_tmem = pI->operand_lookup(0);
-  const operand_info &a_desc_op = pI->operand_lookup(1);
-  unsigned enable_input_d_operand = 4;
-  if (block_scaled) {
-    // [d], a, b, idesc, [scale-A], [scale-B], enable-input-d
-    assert(pI->get_num_operands() >= 7);
-    enable_input_d_operand = 6;
-  } else if (pI->operand_lookup(4).is_vector()) {
-    assert(pI->get_num_operands() >= 6);
-    tcgen05_check_disable_output_lane_zero(pI->operand_lookup(4), thread);
-    enable_input_d_operand = 5;
-  }
-  const operand_info &enable_input_d_op =
-      pI->operand_lookup(enable_input_d_operand);
-  if (pI->get_num_operands() > enable_input_d_operand + 1) {
-    uint64_t zcm =
-        tcgen05_read_u64_operand(pI, thread, enable_input_d_operand + 1).u64;
-    if (zcm != 0) {
-      fprintf(stderr,
-              "GPGPU-Sim: tcgen05.mma zero-column-mask descriptor is "
-              "not implemented: %s\n",
-              pI->to_string().c_str());
-      abort();
-    }
-  }
-
-  uint32_t d_address = tcgen05_eval_address(d_tmem, thread);
-  uint32_t a_tmem_address =
-      a_desc_op.is_memory_operand()
-          ? static_cast<uint32_t>(tcgen05_eval_address(a_desc_op, thread))
-          : 0;
-  flash_gpgpu_sim::tcgen05_tmem_scope_t scope = tcgen05_tmem_scope(pI, thread);
-  flash_gpgpu_sim::tcgen05_tmem_manager_t &manager =
-      thread->get_gpu()->get_tcgen05_tmem_manager();
-  if (GPTRACE_CORE(TCGEN05, thread->get_hw_sid())) {
-    GPPRINTF_GPU_CORE(thread->get_gpu(), thread->get_hw_sid(), TCGEN05,
-                      "mma line=%u tid=%u lane=%u scope=(%u,%u,%u) "
-                      "d=%u a_mem=%u kind=%u\n",
-                      pI->source_line(), thread->get_tid().x,
-                      thread->get_laneid(), scope.sm_id, scope.cta_id,
-                      scope.cta_group, d_address,
-                      a_desc_op.is_memory_operand() ? 1 : 0,
-                      static_cast<unsigned>(kind));
-  }
-  const uint32_t idesc = tcgen05_read_operand(pI, thread, 3).u32;
-  uint32_t scale_vec = 0;
-  flash_gpgpu_sim::tcgen05_mma_descriptor_t mma_desc;
-  if (kind == flash_gpgpu_sim::TCGEN05_MMA_KIND_F16) {
-    mma_desc = flash_gpgpu_sim::tcgen05_decode_f16_mma_descriptor(
-        idesc, tcgen05_cta_group(pI));
-  } else if (block_scaled) {
-    scale_vec = tcgen05_scale_vec(pI, kind);
-    mma_desc = flash_gpgpu_sim::tcgen05_decode_block_scaled_mma_descriptor(
-        idesc, tcgen05_cta_group(pI), kind, scale_vec);
-  } else {
-    mma_desc = flash_gpgpu_sim::tcgen05_decode_narrow_mma_descriptor(
-        idesc, tcgen05_cta_group(pI), kind);
-  }
-  assert((!mma_desc.transpose_a && !mma_desc.transpose_b) ||
-         kind == flash_gpgpu_sim::TCGEN05_MMA_KIND_F16);
-  uint64_t a_desc_value = 0;
-  if (!a_desc_op.is_memory_operand()) {
-    a_desc_value = tcgen05_read_u64_operand(pI, thread, 1).u64;
-  }
-  uint64_t b_desc_value = tcgen05_read_u64_operand(pI, thread, 2).u64;
-  if (GPTRACE_CORE(TCGEN05, thread->get_hw_sid())) {
-    GPPRINTF_GPU_CORE(
-        thread->get_gpu(), thread->get_hw_sid(), TCGEN05,
-        "mma_desc line=%u a=0x%016llx a_tmem=%u "
-        "b=0x%016llx idesc=0x%08x\n",
-        pI->source_line(), static_cast<unsigned long long>(a_desc_value),
-        a_tmem_address, static_cast<unsigned long long>(b_desc_value), idesc);
-  }
-  flash_gpgpu_sim::tcgen05_shared_descriptor_t b_desc =
-      flash_gpgpu_sim::tcgen05_decode_shared_descriptor(b_desc_value);
-  bool enable_input_d = tcgen05_read_enable_input_d(enable_input_d_op, thread);
-
-  std::vector<uint16_t> collector_a_values;
-  std::vector<uint16_t> collector_b_values;
-  if (kind == flash_gpgpu_sim::TCGEN05_MMA_KIND_F16) {
-  // Resolve one multiplicand through its collector buffer when the
-  // qualifier targets it.  ::use/::lastuse must not dereference the
-  // descriptor: the matrix comes from the earlier ::fill.
-  auto resolve_collector = [&](bool target_is_b, uint32_t expected,
-                               const std::vector<uint16_t> &from_memory,
-                               bool have_from_memory) {
-    tcgen05_collector_key_t key{scope.sm_id, scope.cta_id, scope.cta_group,
-                                target_is_b, collector_buffer};
-    std::lock_guard<std::mutex> lock(g_tcgen05_collector_mutex);
-    if (collector_op == TCGEN05_COLLECTOR_FILL) {
-      assert(have_from_memory);
-      g_tcgen05_collectors[key] = from_memory;
-      return from_memory;
-    }
-    if (collector_op == TCGEN05_COLLECTOR_USE ||
-        collector_op == TCGEN05_COLLECTOR_LASTUSE) {
-      auto it = g_tcgen05_collectors.find(key);
-      if (it == g_tcgen05_collectors.end() || it->second.size() != expected) {
-        fprintf(stderr,
-                "GPGPU-Sim: tcgen05.mma%s collector::%c%u::%s without a "
-                "valid prior fill of matching shape\n",
-                is_ws ? ".ws" : "", target_is_b ? 'b' : 'a', collector_buffer,
-                collector_op == TCGEN05_COLLECTOR_USE ? "use" : "lastuse");
-        abort();
-      }
-      std::vector<uint16_t> values = it->second;
-      if (collector_op == TCGEN05_COLLECTOR_LASTUSE)
-        g_tcgen05_collectors.erase(it);
-      return values;
-    }
-    g_tcgen05_collectors.erase(key); // ::discard (also the default)
-    assert(have_from_memory);
-    return from_memory;
-  };
-  const bool collector_on_a = !is_ws;
-  const bool collector_use_a =
-      collector_on_a && (collector_op == TCGEN05_COLLECTOR_USE ||
-                         collector_op == TCGEN05_COLLECTOR_LASTUSE);
-  const bool collector_use_b =
-      is_ws && (collector_op == TCGEN05_COLLECTOR_USE ||
-                collector_op == TCGEN05_COLLECTOR_LASTUSE);
-
-  if (!collector_use_a) {
-    if (a_desc_op.is_memory_operand()) {
-      collector_a_values = manager.read_matrix_packed_u16(scope, a_tmem_address,
-                                                mma_desc.m, mma_desc.k);
-    } else {
-      flash_gpgpu_sim::tcgen05_shared_descriptor_t a_desc =
-          flash_gpgpu_sim::tcgen05_decode_shared_descriptor(a_desc_value);
-      collector_a_values = tcgen05_read_shared_f16_linearized(
-          a_desc, mma_desc.m * mma_desc.k, thread);
-    }
-  }
-  if (collector_on_a)
-    collector_a_values = resolve_collector(
-        false, mma_desc.m * mma_desc.k, collector_a_values,
-                                 !collector_use_a);
-  if (!collector_use_b)
-    collector_b_values = tcgen05_read_shared_f16_linearized(
-        b_desc, mma_desc.k * mma_desc.n, thread);
-  if (is_ws)
-    collector_b_values = resolve_collector(
-        true, mma_desc.k * mma_desc.n, collector_b_values,
-                                 !collector_use_b);
-
-  }
-  std::vector<uint32_t> input_d;
-  if (enable_input_d) {
-    input_d =
-        manager.read_matrix_words(scope, d_address, mma_desc.m, mma_desc.n);
-  }
-
-  std::vector<uint32_t> output;
-  if (kind == flash_gpgpu_sim::TCGEN05_MMA_KIND_F16) {
-    output = flash_gpgpu_sim::tcgen05_mma_f16_compute_words(
-        mma_desc, collector_a_values, collector_b_values, input_d,
-        enable_input_d);
-  } else {
-    assert(!a_desc_op.is_memory_operand() &&
-           "TCGen05 narrow MMA with A in TMEM is not implemented");
-    assert(!mma_desc.transpose_a && !mma_desc.transpose_b &&
-           "TCGen05 narrow MMA transpose (MN-major) is not implemented; "
-           "operands must be K-major");
-    flash_gpgpu_sim::tcgen05_shared_descriptor_t a_desc =
-        flash_gpgpu_sim::tcgen05_decode_shared_descriptor(a_desc_value);
-    std::vector<uint32_t> a_values = tcgen05_read_shared_narrow_k_major(
-        a_desc, kind, mma_desc.a_type, mma_desc.m, mma_desc.k, thread);
-    std::vector<uint32_t> b_values = tcgen05_read_shared_narrow_k_major(
-        b_desc, kind, mma_desc.b_type, mma_desc.n, mma_desc.k, thread);
-    // B was gathered as n rows of k; compute expects k x n logical.
-    std::vector<uint32_t> b_logical(mma_desc.k * mma_desc.n, 0);
-    for (uint32_t col = 0; col < mma_desc.n; ++col)
-      for (uint32_t kk = 0; kk < mma_desc.k; ++kk)
-        b_logical[kk * mma_desc.n + col] = b_values[col * mma_desc.k + kk];
-
-    if (kind == flash_gpgpu_sim::TCGEN05_MMA_KIND_F8F6F4) {
-      output = flash_gpgpu_sim::tcgen05_mma_f8f6f4_compute_words(
-          mma_desc, a_values, b_logical, input_d, enable_input_d);
-    } else if (kind == flash_gpgpu_sim::TCGEN05_MMA_KIND_I8) {
-      output = flash_gpgpu_sim::tcgen05_mma_i8_compute_words(
-          mma_desc, a_values, b_logical, input_d, enable_input_d);
-    } else {
-      const uint32_t scale_a_address =
-          tcgen05_eval_address(pI->operand_lookup(4), thread);
-      const uint32_t scale_b_address =
-          tcgen05_eval_address(pI->operand_lookup(5), thread);
-      std::vector<uint8_t> scale_a = manager.read_scale_matrix(
-          scope, scale_a_address, mma_desc.m, scale_vec,
-          mma_desc.a_scale_factor_id);
-      std::vector<uint8_t> scale_b_rows = manager.read_scale_matrix(
-          scope, scale_b_address, mma_desc.n, scale_vec,
-          mma_desc.b_scale_factor_id);
-      // Compute expects scale_b as scale_vec x n.
-      std::vector<uint8_t> scale_b(scale_vec * mma_desc.n, 0);
-      for (uint32_t col = 0; col < mma_desc.n; ++col)
-        for (uint32_t chunk = 0; chunk < scale_vec; ++chunk)
-          scale_b[chunk * mma_desc.n + col] =
-              scale_b_rows[col * scale_vec + chunk];
-      output = flash_gpgpu_sim::tcgen05_mma_block_scaled_compute_words(
-          mma_desc, scale_vec, a_values, b_logical, scale_a, scale_b,
-          input_d, enable_input_d);
-    }
-  }
-  manager.write_matrix_words(scope, d_address, output, mma_desc.m, mma_desc.n);
-}
-
-static void handle_tcgen05_mma_f16_tf32(const ptx_instruction *pI,
-                                        ptx_thread_info *thread) {
-
-  // Kinds executed here: f16 and tf32, dense and sparse, cta_group
-  // ::1 and ::2. Everything else fails closed with a named message
-  // instead of asserting (or, in release builds, silently executing
-  // as dense f16).
-  tcgen05_mma_kind_t kind;
-  if (tcgen05_has_option(pI, TCGEN05_KIND_F16_OPTION)) {
-    kind = TCGEN05_MMA_KIND_F16;
-  } else if (tcgen05_has_option(pI, TCGEN05_KIND_TF32_OPTION)) {
-    kind = TCGEN05_MMA_KIND_TF32;
-  } else if (tcgen05_has_option(pI, TCGEN05_KIND_TI16_OPTION)) {
-    tcgen05_fail("tcgen05.mma kind::ti16 is sm_107-family only and is "
-                 "not supported on sm_100");
-  } else {
-    tcgen05_fail("tcgen05.mma kind::f8f6f4/i8/mxf8f6f4/mxf4/mxf4nvf4 "
-                 "is not executed by this change (see the standalone "
-                 "narrow/block-scaled tcgen05 change)");
-  }
-  if (tcgen05_has_option(pI, TCGEN05_WS_OPTION))
-    tcgen05_fail("tcgen05.mma.ws is not executed by this change (see "
-                 "the standalone .ws/collector tcgen05 change)");
-  if (tcgen05_has_option(pI, TCGEN05_COLLECTOR_OPTION))
-    tcgen05_fail("tcgen05.mma collector buffers are not executed by "
-                 "this change (see the standalone .ws/collector "
-                 "tcgen05 change)");
-  if (tcgen05_has_option(pI, TCGEN05_ASHIFT_OPTION))
-    tcgen05_fail("tcgen05.mma .ashift is not implemented");
-  if (tcgen05_has_option(pI, TCGEN05_BLOCK_SCALE_OPTION) ||
-      tcgen05_has_option(pI, TCGEN05_SCALE_VEC_1X_OPTION) ||
-      tcgen05_has_option(pI, TCGEN05_SCALE_VEC_2X_OPTION) ||
-      tcgen05_has_option(pI, TCGEN05_SCALE_VEC_4X_OPTION))
-    tcgen05_fail("tcgen05.mma block scaling is not executed by this "
-                 "change (see the standalone narrow/block-scaled "
-                 "tcgen05 change)");
-
-  const unsigned cta_group = tcgen05_cta_group(pI);
   const bool sparse = tcgen05_has_option(pI, TCGEN05_SP_OPTION);
+  const bool ashift = tcgen05_has_option(pI, TCGEN05_ASHIFT_OPTION);
+  const unsigned cta_group = tcgen05_cta_group(pI);
+  const tcgen05_collector_qual_t collector = tcgen05_collector_qualifier(pI);
+
+  if (block_scaled != tcgen05_has_option(pI, TCGEN05_BLOCK_SCALE_OPTION))
+    tcgen05_fail("tcgen05.mma .block_scale qualifier must match an mx kind");
+  if (!block_scaled && tcgen05_has_scale_qualifier(pI))
+    tcgen05_fail("tcgen05.mma .scale_vec/.block16/.block32 requires a "
+                 "block-scaled kind");
+  if (is_ws && block_scaled)
+    tcgen05_fail("tcgen05.mma.ws has no block-scaled form");
+  if (is_ws && cta_group != 1)
+    tcgen05_fail("tcgen05.mma.ws requires cta_group::1");
+  if (ashift && is_ws)
+    tcgen05_fail("tcgen05.mma .ashift is only legal on the convolution "
+                 "mma/mma.sp forms, not .ws");
+  if (ashift && block_scaled)
+    tcgen05_fail("tcgen05.mma .ashift has no block-scaled form");
+  if (block_scaled && (sparse || cta_group != 1))
+    tcgen05_fail("tcgen05.mma sparse/cta_group::2 block-scaled kinds are "
+                 "not implemented");
+  if (collector.present && block_scaled)
+    tcgen05_fail("tcgen05.mma collector with block-scaled kinds is not "
+                 "implemented");
+  if (is_ws) {
+    if (collector.present && !(collector.is_b && collector.numbered))
+      tcgen05_fail("tcgen05.mma.ws collector must be "
+                   ".collector::b0..b3::{fill,use,lastuse,discard}");
+  } else if (collector.present && collector.is_b) {
+    tcgen05_fail(collector.numbered
+                     ? "tcgen05.mma numbered .collector::b0..b3 is only "
+                       "legal with .ws"
+                     : "tcgen05.mma .collector::b:: is sm_107-family only "
+                       "and is not supported on sm_100");
+  }
+  const unsigned collector_op =
+      collector.present ? collector.op : TCGEN05_COLLECTOR_DISCARD;
+  const unsigned collector_buffer = collector.present ? collector.buffer : 0;
+  if (ashift && (collector_op == TCGEN05_COLLECTOR_USE ||
+                 collector_op == TCGEN05_COLLECTOR_FILL))
+    tcgen05_fail("tcgen05.mma .ashift is illegal with "
+                 ".collector::a::use/.collector::a::fill");
+  const bool collector_use =
+      collector_op == TCGEN05_COLLECTOR_USE ||
+      collector_op == TCGEN05_COLLECTOR_LASTUSE;
+
+  // Operand layout by form.  The operand after enable-input-d is the
+  // zero-column-mask descriptor for .ws, and scale-input-d for
+  // non-.ws f16/tf32; anything else there is illegal.
   const unsigned idesc_operand = sparse ? 4 : 3;
   if (pI->get_num_operands() < idesc_operand + 2)
     tcgen05_fail("tcgen05.mma has too few operands");
-
-  const operand_info &d_tmem = pI->operand_lookup(0);
   const operand_info &a_operand = pI->operand_lookup(1);
   const bool a_in_tmem = a_operand.is_memory_operand();
-  uint32_t next_operand = idesc_operand + 1;
+  if (ashift && !a_in_tmem)
+    tcgen05_fail("tcgen05.mma .ashift requires A in Tensor Memory");
+  unsigned next_operand = idesc_operand + 1;
   std::vector<uint32_t> disable_lane_mask;
-  if (next_operand < pI->get_num_operands() &&
-      pI->operand_lookup(next_operand).is_vector()) {
+  unsigned scale_a_operand = 0, scale_b_operand = 0;
+  if (block_scaled) {
+    if (pI->get_num_operands() < next_operand + 3)
+      tcgen05_fail("tcgen05.mma block-scaled form requires [scale-A], "
+                   "[scale-B] and enable-input-d operands");
+    scale_a_operand = next_operand++;
+    scale_b_operand = next_operand++;
+  } else if (!is_ws && next_operand < pI->get_num_operands() &&
+             pI->operand_lookup(next_operand).is_vector()) {
     disable_lane_mask = tcgen05_read_disable_output_lane(
         pI->operand_lookup(next_operand), thread, cta_group);
     ++next_operand;
   }
-  if (next_operand >= pI->get_num_operands())
+  if (next_operand >= pI->get_num_operands() ||
+      pI->operand_lookup(next_operand).is_vector())
     tcgen05_fail("tcgen05.mma is missing the enable-input-d operand");
   const operand_info &enable_input_d_op = pI->operand_lookup(next_operand++);
   uint32_t scale_input_d = 0;
-  if (next_operand < pI->get_num_operands())
-    scale_input_d = tcgen05_read_operand(pI, thread, next_operand++).u32;
+  uint64_t zcm_desc = 0;
+  bool has_zcm = false;
+  if (next_operand < pI->get_num_operands()) {
+    if (is_ws) {
+      zcm_desc = tcgen05_read_u64_operand(pI, thread, next_operand++).u64;
+      has_zcm = true;
+    } else if (kind == TCGEN05_MMA_KIND_F16 ||
+               kind == TCGEN05_MMA_KIND_TF32) {
+      scale_input_d = tcgen05_read_operand(pI, thread, next_operand++).u32;
+    } else {
+      tcgen05_fail("tcgen05.mma has an unexpected operand after "
+                   "enable-input-d (scale-input-d is f16/tf32 only, "
+                   "zero-column-mask is .ws only)");
+    }
+  }
   if (next_operand != pI->get_num_operands())
     tcgen05_fail("tcgen05.mma has unexpected extra operands");
 
   const uint32_t idesc = tcgen05_read_operand(pI, thread, idesc_operand).u32;
-  tcgen05_mma_descriptor_t desc =
-      tcgen05_decode_mma_descriptor(idesc, kind, cta_group, sparse);
+  uint32_t scale_vec = 0;
+  tcgen05_mma_descriptor_t desc;
+  if (block_scaled) {
+    scale_vec = tcgen05_scale_vec(pI, kind);
+    desc = tcgen05_decode_block_scaled_mma_descriptor(idesc, cta_group, kind,
+                                                      scale_vec);
+  } else if (kind == TCGEN05_MMA_KIND_F16 || kind == TCGEN05_MMA_KIND_TF32) {
+    desc = tcgen05_decode_mma_descriptor(idesc, kind, cta_group, sparse,
+                                         is_ws);
+  } else {
+    desc = tcgen05_decode_narrow_mma_descriptor(idesc, cta_group, kind,
+                                                sparse, is_ws);
+  }
+  if (ashift && desc.m != 128 && desc.m != 256)
+    tcgen05_fail("tcgen05.mma .ashift requires M=128 or M=256");
+  if ((desc.transpose_a || desc.transpose_b) &&
+      kind != TCGEN05_MMA_KIND_F16 && kind != TCGEN05_MMA_KIND_TF32)
+    tcgen05_fail("tcgen05.mma MN-major (transposed) narrow/block-scaled "
+                 "operands are not implemented; operands must be K-major");
+  if (a_in_tmem && desc.transpose_a)
+    tcgen05_fail("tcgen05.mma transpose-A with A in Tensor Memory is "
+                 "not implemented");
+
   const tcgen05_layout_t layout = tcgen05_mma_layout(desc);
   const uint32_t rows_per_cta = tcgen05_rows_per_cta(desc);
   const uint32_t k_packed = sparse ? desc.k / 2 : desc.k;
-
-  const uint32_t d_address = tcgen05_eval_address(d_tmem, thread);
+  const uint32_t d_address =
+      static_cast<uint32_t>(tcgen05_eval_address(pI->operand_lookup(0), thread));
   const tcgen05_tmem_address_t d_decoded =
       tcgen05_decode_tmem_address(d_address);
   const uint32_t lane_alignment = d_decoded.lane;
   if (tcgen05_layout_half_datapath(layout)) {
     if (lane_alignment != 0 && lane_alignment != 16)
-      tcgen05_fail("tcgen05.mma half-datapath layout (M=64 cta_group::1 "
-                   "or M=128 cta_group::2 sparse) requires a d-tmem "
+      tcgen05_fail("tcgen05.mma half-datapath layout requires a d-tmem "
                    "lane alignment of 0 or 16");
   } else if (lane_alignment != 0) {
     tcgen05_fail("tcgen05.mma d-tmem lane alignment must be 0 for this "
@@ -967,9 +824,6 @@ static void handle_tcgen05_mma_f16_tf32(const ptx_instruction *pI,
         static_cast<uint32_t>(tcgen05_eval_address(a_operand, thread));
     if (tcgen05_decode_tmem_address(a_tmem_address).lane != lane_alignment)
       tcgen05_fail("tcgen05.mma a-tmem lane alignment must match d-tmem");
-    if (desc.transpose_a)
-      tcgen05_fail("tcgen05.mma transpose-A with A in Tensor Memory is "
-                   "not implemented");
   }
   uint32_t sp_meta_address = 0;
   if (sparse) {
@@ -980,6 +834,14 @@ static void handle_tcgen05_mma_f16_tf32(const ptx_instruction *pI,
                    "match d-tmem");
   }
 
+  tcgen05_zero_column_mask_t zcm;
+  zcm.mask.assign(desc.n, 0);
+  if (has_zcm)
+    zcm = tcgen05_decode_zero_column_mask(zcm_desc, desc.m, desc.n);
+  if (is_ws && collector_use && zcm.column_shift > desc.max_b_reuse_shift)
+    tcgen05_fail("tcgen05.mma.ws collector B reuse column shift exceeds "
+                 "the idesc maximum B-reuse shift");
+
   inst_t::tcgen05_dyn_info_t perf_info;
   perf_info.mma_work = 2ULL * desc.m * desc.n * desc.k;
   const_cast<ptx_instruction *>(pI)->set_tcgen05_dyn_info(thread->get_laneid(),
@@ -988,11 +850,6 @@ static void handle_tcgen05_mma_f16_tf32(const ptx_instruction *pI,
   tcgen05_tmem_manager_t &manager =
       thread->get_gpu()->get_tcgen05_tmem_manager();
   const tcgen05_tmem_scope_t local_scope = tcgen05_tmem_scope(pI, thread);
-
-  // CTA-pair halves, indexed by pair position (0 = even rank,
-  // 1 = odd rank). For cta_group::2 each CTA holds half the A rows
-  // (and sparsity metadata / D rows) in its own TMEM/SMEM and half
-  // the B columns in its own SMEM, at the same descriptor offsets.
   struct cta_half_t {
     tcgen05_tmem_scope_t scope;
     memory_space *smem;
@@ -1017,211 +874,371 @@ static void handle_tcgen05_mma_f16_tf32(const ptx_instruction *pI,
   const uint64_t a_desc_value =
       a_in_tmem ? 0 : tcgen05_read_u64_operand(pI, thread, 1).u64;
   const uint64_t b_desc_value = tcgen05_read_u64_operand(pI, thread, 2).u64;
-  const tcgen05_shared_descriptor_t b_desc =
-      tcgen05_decode_shared_descriptor(b_desc_value);
   const bool enable_input_d =
       tcgen05_read_enable_input_d(enable_input_d_op, thread);
-  const uint32_t n_per_cta = desc.n / cta_group;
 
-  // Gather the full logical A (m x k, sparse-expanded) and B (k x n).
-  // Element type is uint16_t for kind::f16, uint32_t for kind::tf32;
-  // the two instantiations share the gather logic.
-  auto gather_and_compute = [&](auto element_tag) {
-    using element_t = decltype(element_tag);
-    std::vector<element_t> a_full(static_cast<size_t>(desc.m) * desc.k, 0);
-    std::vector<element_t> b_full(static_cast<size_t>(desc.k) * desc.n, 0);
-    std::vector<uint32_t> input_d;
-    if (enable_input_d)
-      input_d.assign(static_cast<size_t>(desc.m) * desc.n, 0);
+  // .ws segments: layout E (M=64) stacks N halves, layout G (M=32)
+  // stacks N quarters; each segment has its own A tile when A is in
+  // TMEM and its own sparsity metadata, while A in shared memory is
+  // shared by all segments.
+  const uint32_t segments =
+      is_ws ? (desc.m == 128 ? 1 : (desc.m == 64 ? 2 : 4)) : 1;
+  const uint32_t seg_n = desc.n / segments;
+  const uint32_t a_tiles = is_ws ? segments : cta_group;
+  const uint32_t a_tile_rows = is_ws ? desc.m : rows_per_cta;
 
-    for (uint32_t cta = 0; cta < cta_group; ++cta) {
-      const cta_half_t &half = halves[cta];
-      // --- A half (rows_per_cta x k_packed, logical order) ---
-      std::vector<element_t> a_packed(
-          static_cast<size_t>(rows_per_cta) * k_packed, 0);
+  auto collector_resolve = [&](const tcgen05_tmem_scope_t &scope, bool is_b,
+                               uint32_t rows, uint32_t cols,
+                               const std::vector<uint32_t> &from_memory,
+                               bool have_from_memory) {
+    tcgen05_collector_key_t key{scope.sm_id, scope.cta_id, scope.cta_group,
+                                is_b, collector_buffer};
+    std::lock_guard<std::mutex> lock(g_tcgen05_collector_mutex);
+    if (collector_op == TCGEN05_COLLECTOR_FILL) {
+      if (!have_from_memory)
+        tcgen05_fail("tcgen05.mma collector::fill without a memory operand");
+      tcgen05_collector_entry_t entry{kind, rows, cols, desc.a_type,
+                                      desc.b_type, zcm.column_shift, zcm.mask,
+                                      from_memory};
+      g_tcgen05_collectors[key] = entry;
+      return from_memory;
+    }
+    if (collector_use) {
+      auto it = g_tcgen05_collectors.find(key);
+      if (it == g_tcgen05_collectors.end() || it->second.kind != kind ||
+          it->second.rows != rows || it->second.cols != cols ||
+          it->second.a_type != desc.a_type ||
+          it->second.b_type != desc.b_type ||
+          it->second.elems.size() != static_cast<size_t>(rows) * cols)
+        tcgen05_fail("tcgen05.mma collector use/lastuse without a valid "
+                     "prior fill of matching kind/shape");
+      if (is_b && (it->second.column_shift != zcm.column_shift ||
+                   it->second.mask != zcm.mask))
+        tcgen05_fail("tcgen05.mma.ws collector B use/lastuse "
+                     "zero-column-mask does not match the fill");
+      std::vector<uint32_t> values = it->second.elems;
+      if (collector_op == TCGEN05_COLLECTOR_LASTUSE)
+        g_tcgen05_collectors.erase(it);
+      return values;
+    }
+    g_tcgen05_collectors.erase(key); // discard (also the default)
+    if (!have_from_memory)
+      tcgen05_fail("tcgen05.mma collector::discard without a memory operand");
+    return from_memory;
+  };
+
+  // ---- Gather A tiles (packed, sparse-expanded below) ----
+  std::vector<std::vector<uint32_t>> a_dense_tiles;
+  for (uint32_t tile = 0; tile < a_tiles; ++tile) {
+    const cta_half_t &half = halves[is_ws ? 0 : tile];
+    std::vector<uint32_t> a_packed;
+    const bool use_collector_a = !is_ws && !block_scaled && collector_use;
+    if (use_collector_a) {
+      a_packed = collector_resolve(half.scope, false, a_tile_rows, k_packed,
+                                   a_packed, false);
+    } else {
       if (a_in_tmem) {
+        // TMEM packing: f16 two per word, tf32 one per word, narrow
+        // byte containers four per word (f6/f4 included).
+        const uint32_t elems_per_word =
+            kind == TCGEN05_MMA_KIND_F16 ? 2
+            : kind == TCGEN05_MMA_KIND_TF32 ? 1 : 4;
+        const uint32_t words_per_row =
+            (k_packed + elems_per_word - 1) / elems_per_word;
         const tcgen05_tmem_address_t a_decoded =
             tcgen05_decode_tmem_address(a_tmem_address);
-        const uint32_t words_per_row =
-            kind == TCGEN05_MMA_KIND_F16 ? k_packed / 2 : k_packed;
         std::vector<uint32_t> addresses;
-        for (uint32_t row = 0; row < rows_per_cta; ++row)
+        for (uint32_t row = 0; row < a_tile_rows; ++row) {
+          uint32_t lane;
+          if (is_ws)
+            lane = tile * (128 / segments) + row;
+          else
+            lane = tcgen05_a_tmem_lane(layout, lane_alignment, row);
           for (uint32_t word = 0; word < words_per_row; ++word)
             addresses.push_back(tcgen05_encode_tmem_address(
-                tcgen05_a_tmem_lane(layout, lane_alignment, row),
-                a_decoded.column + word));
+                lane, a_decoded.column + word));
+        }
         std::vector<uint32_t> words = manager.read_cells(half.scope, addresses);
-        for (uint32_t row = 0; row < rows_per_cta; ++row) {
+        a_packed.assign(static_cast<size_t>(a_tile_rows) * k_packed, 0);
+        const uint32_t elem_bits = 32 / elems_per_word;
+        const uint32_t elem_mask =
+            elem_bits == 32 ? 0xffffffffu : ((1u << elem_bits) - 1);
+        for (uint32_t row = 0; row < a_tile_rows; ++row)
           for (uint32_t j = 0; j < k_packed; ++j) {
-            if (kind == TCGEN05_MMA_KIND_F16) {
-              uint32_t word = words[row * words_per_row + j / 2];
-              a_packed[row * k_packed + j] = static_cast<element_t>(
-                  (j & 1) ? (word >> 16) : (word & 0xffff));
-            } else {
-              a_packed[row * k_packed + j] =
-                  static_cast<element_t>(words[row * words_per_row + j]);
-            }
+            uint32_t word =
+                words[row * words_per_row + j / elems_per_word];
+            a_packed[row * k_packed + j] =
+                (word >> ((j % elems_per_word) * elem_bits)) & elem_mask;
           }
+      } else if (kind == TCGEN05_MMA_KIND_F16) {
+        tcgen05_shared_descriptor_t a_desc =
+            tcgen05_decode_shared_descriptor(a_desc_value);
+        std::vector<uint16_t> storage = tcgen05_read_shared_linearized<uint16_t>(
+            a_desc, a_tile_rows * k_packed, half.smem, thread);
+        a_packed.assign(storage.begin(), storage.end());
+        if (desc.transpose_a) {
+          std::vector<uint32_t> logical(a_packed.size(), 0);
+          for (uint32_t row = 0; row < a_tile_rows; ++row)
+            for (uint32_t j = 0; j < k_packed; ++j)
+              logical[row * k_packed + j] =
+                  a_packed[j * a_tile_rows + row];
+          a_packed = logical;
+        }
+      } else if (kind == TCGEN05_MMA_KIND_TF32) {
+        tcgen05_shared_descriptor_t a_desc =
+            tcgen05_decode_shared_descriptor(a_desc_value);
+        a_packed = tcgen05_read_shared_linearized<uint32_t>(
+            a_desc, a_tile_rows * k_packed, half.smem, thread);
+        if (desc.transpose_a) {
+          std::vector<uint32_t> logical(a_packed.size(), 0);
+          for (uint32_t row = 0; row < a_tile_rows; ++row)
+            for (uint32_t j = 0; j < k_packed; ++j)
+              logical[row * k_packed + j] =
+                  a_packed[j * a_tile_rows + row];
+          a_packed = logical;
         }
       } else {
         tcgen05_shared_descriptor_t a_desc =
             tcgen05_decode_shared_descriptor(a_desc_value);
-        std::vector<element_t> storage =
-            tcgen05_read_shared_linearized<element_t>(
-                a_desc, rows_per_cta * k_packed, half.smem, thread);
-        for (uint32_t row = 0; row < rows_per_cta; ++row)
-          for (uint32_t j = 0; j < k_packed; ++j)
-            a_packed[row * k_packed + j] = desc.transpose_a
-                                               ? storage[j * rows_per_cta + row]
-                                               : storage[row * k_packed + j];
+        a_packed = tcgen05_read_shared_narrow_k_major(
+            a_desc, kind, desc.a_type, a_tile_rows, k_packed, half.smem);
       }
-      // --- sparsity metadata + expansion ---
-      std::vector<element_t> a_dense;
-      if (sparse) {
-        const tcgen05_tmem_address_t meta_decoded =
-            tcgen05_decode_tmem_address(sp_meta_address);
-        std::vector<uint32_t> addresses;
-        std::vector<tcgen05_sparse_meta_cell_t> cells;
-        for (uint32_t row = 0; row < rows_per_cta; ++row)
-          for (uint32_t chunk = 0; chunk < 8; ++chunk) {
-            tcgen05_sparse_meta_cell_t cell = tcgen05_sparse_meta_cell(
-                layout, lane_alignment, desc.sparsity_selector, row, chunk);
-            cells.push_back(cell);
-            addresses.push_back(tcgen05_encode_tmem_address(
-                cell.lane, meta_decoded.column + cell.column));
+      if (!is_ws && !block_scaled)
+        a_packed = collector_resolve(half.scope, false, a_tile_rows, k_packed,
+                                     a_packed, true);
+    }
+    if (ashift)
+      tcgen05_ashift_a_rows(&a_packed, a_tile_rows, k_packed);
+
+    std::vector<uint32_t> a_dense;
+    if (sparse) {
+      const uint32_t chunks =
+          kind == TCGEN05_MMA_KIND_TF32 ? 8 : desc.k / 4;
+      const tcgen05_tmem_address_t meta_decoded =
+          tcgen05_decode_tmem_address(sp_meta_address);
+      // .ws metadata is modeled segment-locally: the segment's lane
+      // block holds its rows' metadata with the M=128 (layout D) or
+      // M=64/32 (layout F) cell pattern folded into the block.  This
+      // mapping is a documented assumption, not PTX-verified.
+      const tcgen05_layout_t meta_layout =
+          is_ws ? (desc.m == 128 ? TCGEN05_LAYOUT_D : TCGEN05_LAYOUT_F)
+                : layout;
+      std::vector<uint32_t> addresses;
+      std::vector<tcgen05_sparse_meta_cell_t> cells;
+      for (uint32_t row = 0; row < a_tile_rows; ++row)
+        for (uint32_t chunk = 0; chunk < chunks; ++chunk) {
+          tcgen05_sparse_meta_cell_t cell = tcgen05_sparse_meta_cell(
+              meta_layout, lane_alignment, desc.sparsity_selector, row, chunk);
+          if (is_ws && segments > 1) {
+            const uint32_t seg_lanes = 128 / segments;
+            cell.column += cell.lane / seg_lanes;
+            cell.lane = tile * seg_lanes + (cell.lane % seg_lanes);
           }
-        std::vector<uint32_t> words = manager.read_cells(half.scope, addresses);
-        std::vector<uint32_t> meta_indices(cells.size(), 0);
-        for (size_t i = 0; i < cells.size(); ++i)
-          meta_indices[i] = (words[i] >> cells[i].bit_offset) & 0xf;
-        tcgen05_mma_descriptor_t half_desc = desc;
-        half_desc.m = rows_per_cta;
-        if (kind == TCGEN05_MMA_KIND_F16) {
-          std::vector<uint16_t> packed(a_packed.begin(), a_packed.end());
-          std::vector<uint16_t> expanded =
-              tcgen05_expand_sparse_a_f16(half_desc, packed, meta_indices);
-          a_dense.assign(expanded.begin(), expanded.end());
-        } else {
-          std::vector<uint32_t> packed(a_packed.begin(), a_packed.end());
-          std::vector<uint32_t> expanded =
-              tcgen05_expand_sparse_a_tf32(half_desc, packed, meta_indices);
-          a_dense.assign(expanded.begin(), expanded.end());
+          cells.push_back(cell);
+          addresses.push_back(tcgen05_encode_tmem_address(
+              cell.lane, meta_decoded.column + cell.column));
         }
+      std::vector<uint32_t> words = manager.read_cells(half.scope, addresses);
+      std::vector<uint32_t> meta_indices(cells.size(), 0);
+      for (size_t i = 0; i < cells.size(); ++i)
+        meta_indices[i] = (words[i] >> cells[i].bit_offset) & 0xf;
+      tcgen05_mma_descriptor_t tile_desc = desc;
+      tile_desc.m = a_tile_rows;
+      if (kind == TCGEN05_MMA_KIND_F16) {
+        std::vector<uint16_t> packed(a_packed.begin(), a_packed.end());
+        std::vector<uint16_t> expanded =
+            tcgen05_expand_sparse_a_f16(tile_desc, packed, meta_indices);
+        a_dense.assign(expanded.begin(), expanded.end());
+      } else if (kind == TCGEN05_MMA_KIND_TF32) {
+        a_dense = tcgen05_expand_sparse_a_tf32(tile_desc, a_packed,
+                                               meta_indices);
       } else {
-        a_dense = a_packed;
+        a_dense = tcgen05_expand_sparse_a_u32(tile_desc, a_packed,
+                                              meta_indices);
       }
-      for (uint32_t row = 0; row < rows_per_cta; ++row)
-        for (uint32_t k = 0; k < desc.k; ++k)
-          a_full[(cta * rows_per_cta + row) * desc.k + k] =
-              a_dense[row * desc.k + k];
-
-      // --- B half (k x n_per_cta in this CTA's shared memory) ---
-      std::vector<element_t> b_storage =
-          tcgen05_read_shared_linearized<element_t>(b_desc, desc.k * n_per_cta,
-                                                    half.smem, thread);
-      for (uint32_t k = 0; k < desc.k; ++k)
-        for (uint32_t col = 0; col < n_per_cta; ++col)
-          b_full[k * desc.n + cta * n_per_cta + col] =
-              desc.transpose_b ? b_storage[col * desc.k + k]
-                               : b_storage[k * n_per_cta + col];
-
-      // --- D input half ---
-      if (enable_input_d) {
-        std::vector<uint32_t> addresses;
-        for (uint32_t row = 0; row < rows_per_cta; ++row)
-          for (uint32_t col = 0; col < desc.n; ++col) {
-            tcgen05_tmem_cell_t cell =
-                tcgen05_d_cell(layout, desc.n, lane_alignment, row, col);
-            addresses.push_back(tcgen05_encode_tmem_address(
-                cell.lane, d_decoded.column + cell.column));
-          }
-        std::vector<uint32_t> words = manager.read_cells(half.scope, addresses);
-        for (uint32_t row = 0; row < rows_per_cta; ++row)
-          for (uint32_t col = 0; col < desc.n; ++col)
-            input_d[(cta * rows_per_cta + row) * desc.n + col] =
-                words[row * desc.n + col];
-      }
-    }
-
-    tcgen05_mma_descriptor_t compute_desc = desc;
-    compute_desc.transpose_a = false;
-    compute_desc.transpose_b = false;
-    std::vector<uint32_t> output;
-    if (kind == TCGEN05_MMA_KIND_F16) {
-      std::vector<uint16_t> a(a_full.begin(), a_full.end());
-      std::vector<uint16_t> b(b_full.begin(), b_full.end());
-      output = tcgen05_mma_f16_compute_words(compute_desc, a, b, input_d,
-                                             enable_input_d, scale_input_d);
     } else {
-      std::vector<uint32_t> a(a_full.begin(), a_full.end());
-      std::vector<uint32_t> b(b_full.begin(), b_full.end());
-      output = tcgen05_mma_tf32_compute_words(compute_desc, a, b, input_d,
-                                              enable_input_d, scale_input_d);
+      a_dense = a_packed;
     }
+    a_dense_tiles.push_back(a_dense);
+  }
 
-    // --- D output halves, honoring disable-output-lane ---
+  // ---- Gather logical B (k x n), applying column shift + mask ----
+  std::vector<uint32_t> b_full;
+  if (is_ws && collector_use) {
+    b_full = collector_resolve(local_scope, true, desc.k, desc.n, b_full,
+                               false);
+  } else {
+    const uint32_t n_phys = desc.n + zcm.column_shift;
+    const uint32_t n_per_cta = n_phys / cta_group;
+    std::vector<uint32_t> b_phys(static_cast<size_t>(desc.k) * n_phys, 0);
+    tcgen05_shared_descriptor_t b_desc =
+        tcgen05_decode_shared_descriptor(b_desc_value);
+    for (uint32_t cta = 0; cta < cta_group; ++cta) {
+      const cta_half_t &half = halves[cta];
+      std::vector<uint32_t> b_half(static_cast<size_t>(desc.k) * n_per_cta, 0);
+      if (kind == TCGEN05_MMA_KIND_F16) {
+        std::vector<uint16_t> storage =
+            tcgen05_read_shared_linearized<uint16_t>(
+                b_desc, desc.k * n_per_cta, half.smem, thread);
+        b_half.assign(storage.begin(), storage.end());
+      } else if (kind == TCGEN05_MMA_KIND_TF32) {
+        b_half = tcgen05_read_shared_linearized<uint32_t>(
+            b_desc, desc.k * n_per_cta, half.smem, thread);
+      } else {
+        std::vector<uint32_t> rows = tcgen05_read_shared_narrow_k_major(
+            b_desc, kind, desc.b_type, n_per_cta, desc.k, half.smem);
+        for (uint32_t col = 0; col < n_per_cta; ++col)
+          for (uint32_t kk = 0; kk < desc.k; ++kk)
+            b_half[kk * n_per_cta + col] = rows[col * desc.k + kk];
+      }
+      if (desc.transpose_b &&
+          (kind == TCGEN05_MMA_KIND_F16 || kind == TCGEN05_MMA_KIND_TF32)) {
+        std::vector<uint32_t> logical(b_half.size(), 0);
+        for (uint32_t kk = 0; kk < desc.k; ++kk)
+          for (uint32_t col = 0; col < n_per_cta; ++col)
+            logical[kk * n_per_cta + col] = b_half[col * desc.k + kk];
+        b_half = logical;
+      }
+      for (uint32_t kk = 0; kk < desc.k; ++kk)
+        for (uint32_t col = 0; col < n_per_cta; ++col)
+          b_phys[kk * n_phys + cta * n_per_cta + col] =
+              b_half[kk * n_per_cta + col];
+    }
+    b_full.assign(static_cast<size_t>(desc.k) * desc.n, 0);
+    for (uint32_t kk = 0; kk < desc.k; ++kk)
+      for (uint32_t col = 0; col < desc.n; ++col)
+        b_full[kk * desc.n + col] =
+            zcm.mask[col] ? 0 : b_phys[kk * n_phys + col + zcm.column_shift];
+    if (is_ws)
+      b_full = collector_resolve(local_scope, true, desc.k, desc.n, b_full,
+                                 true);
+  }
+
+  // ---- D input ----
+  std::vector<uint32_t> input_d;
+  if (enable_input_d) {
+    input_d.assign(static_cast<size_t>(desc.m) * desc.n, 0);
     for (uint32_t cta = 0; cta < cta_group; ++cta) {
       std::vector<uint32_t> addresses;
-      std::vector<uint32_t> values;
-      for (uint32_t row = 0; row < rows_per_cta; ++row) {
+      for (uint32_t row = 0; row < rows_per_cta; ++row)
         for (uint32_t col = 0; col < desc.n; ++col) {
           tcgen05_tmem_cell_t cell =
               tcgen05_d_cell(layout, desc.n, lane_alignment, row, col);
-          const uint32_t global_lane = cta * 128 + cell.lane;
-          if (!disable_lane_mask.empty() &&
-              ((disable_lane_mask[global_lane / 32] >> (global_lane % 32)) &
-               1u))
-            continue;
           addresses.push_back(tcgen05_encode_tmem_address(
               cell.lane, d_decoded.column + cell.column));
-          values.push_back(output[(cta * rows_per_cta + row) * desc.n + col]);
         }
-      }
-      if (!addresses.empty())
-        manager.write_cells(halves[cta].scope, addresses, values);
+      std::vector<uint32_t> words =
+          manager.read_cells(halves[cta].scope, addresses);
+      for (uint32_t row = 0; row < rows_per_cta; ++row)
+        for (uint32_t col = 0; col < desc.n; ++col)
+          input_d[(cta * rows_per_cta + row) * desc.n + col] =
+              words[row * desc.n + col];
     }
+  }
+
+  // ---- Compute ----
+  std::vector<uint32_t> output(static_cast<size_t>(desc.m) * desc.n, 0);
+  auto compute_tile = [&](const tcgen05_mma_descriptor_t &tile_desc,
+                          const std::vector<uint32_t> &a,
+                          const std::vector<uint32_t> &b,
+                          const std::vector<uint32_t> &d_in) {
+    tcgen05_mma_descriptor_t compute_desc = tile_desc;
+    compute_desc.transpose_a = false;
+    compute_desc.transpose_b = false;
+    if (kind == TCGEN05_MMA_KIND_F16) {
+      std::vector<uint16_t> a16(a.begin(), a.end());
+      std::vector<uint16_t> b16(b.begin(), b.end());
+      return tcgen05_mma_f16_compute_words(compute_desc, a16, b16, d_in,
+                                           enable_input_d, scale_input_d);
+    }
+    if (kind == TCGEN05_MMA_KIND_TF32)
+      return tcgen05_mma_tf32_compute_words(compute_desc, a, b, d_in,
+                                            enable_input_d, scale_input_d);
+    if (kind == TCGEN05_MMA_KIND_F8F6F4)
+      return tcgen05_mma_f8f6f4_compute_words(compute_desc, a, b, d_in,
+                                              enable_input_d);
+    return tcgen05_mma_i8_compute_words(compute_desc, a, b, d_in,
+                                        enable_input_d);
   };
 
-  if (kind == TCGEN05_MMA_KIND_F16)
-    gather_and_compute(uint16_t{});
-  else
-    gather_and_compute(uint32_t{});
-}
+  if (block_scaled) {
+    const uint32_t scale_a_address = static_cast<uint32_t>(
+        tcgen05_eval_address(pI->operand_lookup(scale_a_operand), thread));
+    const uint32_t scale_b_address = static_cast<uint32_t>(
+        tcgen05_eval_address(pI->operand_lookup(scale_b_operand), thread));
+    std::vector<uint8_t> scale_a = manager.read_scale_matrix(
+        local_scope, scale_a_address, desc.m, scale_vec,
+        desc.a_scale_factor_id);
+    std::vector<uint8_t> scale_b_rows = manager.read_scale_matrix(
+        local_scope, scale_b_address, desc.n, scale_vec,
+        desc.b_scale_factor_id);
+    std::vector<uint8_t> scale_b(scale_vec * desc.n, 0);
+    for (uint32_t col = 0; col < desc.n; ++col)
+      for (uint32_t chunk = 0; chunk < scale_vec; ++chunk)
+        scale_b[chunk * desc.n + col] = scale_b_rows[col * scale_vec + chunk];
+    tcgen05_mma_descriptor_t compute_desc = desc;
+    compute_desc.transpose_a = false;
+    compute_desc.transpose_b = false;
+    output = tcgen05_mma_block_scaled_compute_words(
+        compute_desc, scale_vec, a_dense_tiles[0], b_full, scale_a, scale_b,
+        input_d, enable_input_d);
+  } else if (is_ws) {
+    for (uint32_t seg = 0; seg < segments; ++seg) {
+      std::vector<uint32_t> b_seg(static_cast<size_t>(desc.k) * seg_n, 0);
+      for (uint32_t kk = 0; kk < desc.k; ++kk)
+        for (uint32_t col = 0; col < seg_n; ++col)
+          b_seg[kk * seg_n + col] = b_full[kk * desc.n + seg * seg_n + col];
+      std::vector<uint32_t> d_seg;
+      if (enable_input_d) {
+        d_seg.assign(static_cast<size_t>(desc.m) * seg_n, 0);
+        for (uint32_t row = 0; row < desc.m; ++row)
+          for (uint32_t col = 0; col < seg_n; ++col)
+            d_seg[row * seg_n + col] =
+                input_d[row * desc.n + seg * seg_n + col];
+      }
+      // A in shared memory is shared by segments (each tile gathered
+      // from the same descriptor); A in TMEM gives each segment its
+      // own tile.
+      tcgen05_mma_descriptor_t tile_desc = desc;
+      tile_desc.n = seg_n;
+      std::vector<uint32_t> out_seg =
+          compute_tile(tile_desc, a_dense_tiles[seg], b_seg, d_seg);
+      for (uint32_t row = 0; row < desc.m; ++row)
+        for (uint32_t col = 0; col < seg_n; ++col)
+          output[row * desc.n + seg * seg_n + col] =
+              out_seg[row * seg_n + col];
+    }
+  } else {
+    std::vector<uint32_t> a_full(static_cast<size_t>(desc.m) * desc.k, 0);
+    for (uint32_t cta = 0; cta < cta_group; ++cta)
+      for (uint32_t row = 0; row < rows_per_cta; ++row)
+        for (uint32_t kk = 0; kk < desc.k; ++kk)
+          a_full[(cta * rows_per_cta + row) * desc.k + kk] =
+              a_dense_tiles[cta][row * desc.k + kk];
+    output = compute_tile(desc, a_full, b_full, input_d);
+  }
 
-void handle_tcgen05_mma_inst(const ptx_instruction *pI,
-                             ptx_thread_info *thread) {
-  if (!tcgen05_is_warp_leader(thread))
-    return;
-  if (tcgen05_has_option(pI, TCGEN05_ASHIFT_OPTION))
-    tcgen05_fail("tcgen05.mma .ashift is not implemented yet");
-  if (tcgen05_has_option(pI, TCGEN05_KIND_TI16_OPTION))
-    tcgen05_fail("tcgen05.mma kind::ti16 is sm_107-family only and is "
-                 "not supported on sm_100");
-  const bool is_ws = tcgen05_has_option(pI, TCGEN05_WS_OPTION);
-  const bool sparse = tcgen05_has_option(pI, TCGEN05_SP_OPTION);
-  bool collector_is_b = false;
-  unsigned collector_buffer = 0;
-  unsigned collector_op = 0;
-  const bool has_collector = tcgen05_collector_qualifier(
-      pI, &collector_is_b, &collector_buffer, &collector_op);
-  const bool kind_f16 = tcgen05_has_option(pI, TCGEN05_KIND_F16_OPTION);
-  const bool kind_tf32 = tcgen05_has_option(pI, TCGEN05_KIND_TF32_OPTION);
-  if (is_ws || has_collector) {
-    if (!kind_f16 || sparse || tcgen05_cta_group(pI) != 1)
-      tcgen05_fail("tcgen05.mma .ws/collector execution is dense "
-                   "kind::f16 cta_group::1 only at this point in the "
-                   "stack");
-    handle_tcgen05_mma_narrow_ws_f16(pI, thread);
-    return;
+  // ---- D output, honoring disable-output-lane ----
+  for (uint32_t cta = 0; cta < cta_group; ++cta) {
+    std::vector<uint32_t> addresses;
+    std::vector<uint32_t> values;
+    for (uint32_t row = 0; row < rows_per_cta; ++row) {
+      for (uint32_t col = 0; col < desc.n; ++col) {
+        tcgen05_tmem_cell_t cell =
+            tcgen05_d_cell(layout, desc.n, lane_alignment, row, col);
+        const uint32_t global_lane = cta * 128 + cell.lane;
+        if (!disable_lane_mask.empty() &&
+            ((disable_lane_mask[global_lane / 32] >> (global_lane % 32)) &
+             1u))
+          continue;
+        addresses.push_back(tcgen05_encode_tmem_address(
+            cell.lane, d_decoded.column + cell.column));
+        values.push_back(output[(cta * rows_per_cta + row) * desc.n + col]);
+      }
+    }
+    if (!addresses.empty())
+      manager.write_cells(halves[cta].scope, addresses, values);
   }
-  if (kind_f16 || kind_tf32) {
-    handle_tcgen05_mma_f16_tf32(pI, thread);
-    return;
-  }
-  if (sparse || tcgen05_cta_group(pI) != 1)
-    tcgen05_fail("tcgen05.mma sparse/cta_group::2 narrow and "
-                 "block-scaled kinds are not implemented yet");
-  handle_tcgen05_mma_narrow_ws_f16(pI, thread);
 }
 
 void handle_tcgen05_commit_inst(const ptx_instruction *pI,

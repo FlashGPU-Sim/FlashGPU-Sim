@@ -32,6 +32,20 @@ std::vector<uint32_t>
 tcgen05_expand_sparse_a_tf32(const tcgen05_mma_descriptor_t &desc,
                              const std::vector<uint32_t> &packed_a,
                              const std::vector<uint32_t> &meta_indices);
+// 2:4 sparse expansion for the narrow kinds (f8f6f4/i8, K=64: 16
+// chunks of 4 per row, packed m x 32, meta m x 16).
+std::vector<uint32_t>
+tcgen05_expand_sparse_a_u32(const tcgen05_mma_descriptor_t &desc,
+                            const std::vector<uint32_t> &packed_a,
+                            const std::vector<uint32_t> &meta_indices);
+
+// .ashift row transform on a packed/dense A tile (m rows x k elems,
+// row-major, one CTA's rows): effective row i (i>0) is old row i-1,
+// row 0 is zero, the last old row is dropped.  PTX does not state
+// the first-row value or whether TMEM itself is modified; this is
+// the documented simulator assumption (see README), matching
+// tcgen05.shift.down's zero-fill.
+void tcgen05_ashift_a_rows(std::vector<uint32_t> *a, uint32_t m, uint32_t k);
 
 // Dense compute. `a` is m x k and `b` is k x n in logical row-major
 // order (the transpose descriptor bits reinterpret the storage order,

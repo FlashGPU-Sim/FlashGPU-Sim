@@ -43,8 +43,28 @@ tcgen05_shared_descriptor_t tcgen05_decode_shared_descriptor(uint64_t desc) {
 }
 
 std::string tcgen05_mma_shape_error(tcgen05_mma_kind_t kind, unsigned cta_group,
-                                    bool sparse, uint32_t m, uint32_t n) {
-  (void)kind; // f16 and tf32 share the Table 38 shape sets.
+                                    bool sparse, uint32_t m, uint32_t n,
+                                    bool ws) {
+  if (ws) {
+    // .ws / .ws.sp (PTX ISA shape table): cta_group::1 only, kinds
+    // f16/tf32/f8f6f4/i8 (no block-scaled .ws), M=32/64/128, dense
+    // N=64/128/256, sparse N=64/128.
+    if (kind == TCGEN05_MMA_KIND_MXF8F6F4 || kind == TCGEN05_MMA_KIND_MXF4 ||
+        kind == TCGEN05_MMA_KIND_MXF4NVF4)
+      return "tcgen05.mma.ws has no block-scaled form";
+    if (cta_group != 1)
+      return "tcgen05.mma.ws requires cta_group::1";
+    if (m != 32 && m != 64 && m != 128)
+      return "tcgen05.mma.ws requires M=32, M=64 or M=128";
+    if (sparse) {
+      if (n != 64 && n != 128)
+        return "tcgen05.mma.ws.sp requires N=64 or N=128";
+    } else if (n != 64 && n != 128 && n != 256) {
+      return "tcgen05.mma.ws requires N=64, N=128 or N=256";
+    }
+    return "";
+  }
+  (void)kind; // f16/tf32/f8f6f4/i8 share the non-.ws shape sets.
   (void)sparse;
   if (cta_group != 1 && cta_group != 2)
     return "tcgen05.mma cta_group must be ::1 or ::2";
@@ -69,13 +89,75 @@ std::string tcgen05_mma_shape_error(tcgen05_mma_kind_t kind, unsigned cta_group,
   return "";
 }
 
+tcgen05_zero_column_mask_t
+tcgen05_decode_zero_column_mask(uint64_t desc, uint32_t m, uint32_t n) {
+  if (((desc >> 36) & 0x7) != 0 || ((desc >> 62) & 0x3) != 0)
+    fail("tcgen05.mma.ws zero-column-mask descriptor reserved bits "
+         "36-38 and 62-63 must be zero");
+  tcgen05_zero_column_mask_t result;
+  result.mask.assign(n, 0);
+  result.enable = ((desc >> 39) & 0x1) != 0;
+  if (!result.enable)
+    return result; // all-zero mask, zero shift, other fields ignored
+  const uint32_t skip_span = static_cast<uint32_t>((desc >> 40) & 0xff);
+  const uint32_t use_span = static_cast<uint32_t>((desc >> 48) & 0xff);
+  result.column_shift = static_cast<uint32_t>((desc >> 56) & 0x3f);
+  const uint32_t max_shift = m == 32 ? 16 : 32;
+  if (result.column_shift > max_shift)
+    fail("tcgen05.mma.ws zero-column-mask column shift exceeds the "
+         "maximum for this M (16 for M=32, 32 otherwise)");
+  const uint32_t submasks = m == 128 ? 1 : (m == 64 ? 2 : 4);
+  if (m != 128 && m != 64 && m != 32)
+    fail("tcgen05.mma.ws zero-column-mask requires M=32, M=64 or M=128");
+  const uint32_t sub_n = n / submasks;
+  for (uint32_t i = 0; i < submasks; ++i) {
+    const uint32_t start_count =
+        static_cast<uint32_t>((desc >> (8 * i)) & 0xff);
+    uint32_t bit = static_cast<uint32_t>((desc >> (32 + i)) & 0x1);
+    // First span is shortened by start_count already-consumed LSBs;
+    // a start count covering the whole first span rolls into the
+    // following spans.
+    uint32_t remaining = (bit ? skip_span : use_span) + 1;
+    uint32_t skip_ahead = start_count;
+    while (skip_ahead >= remaining) {
+      skip_ahead -= remaining;
+      bit ^= 1;
+      remaining = (bit ? skip_span : use_span) + 1;
+    }
+    remaining -= skip_ahead;
+    for (uint32_t j = 0; j < sub_n; ++j) {
+      result.mask[i * sub_n + j] = static_cast<uint8_t>(bit);
+      if (--remaining == 0) {
+        bit ^= 1;
+        remaining = (bit ? skip_span : use_span) + 1;
+      }
+    }
+  }
+  return result;
+}
+
+namespace {
+// idesc bits 30-31: maximum B-reuse shift for .ws, encoding
+// 0/8/16/32 columns.  Nonzero outside .ws is illegal.
+uint32_t decode_max_b_reuse_shift(uint32_t idesc, bool ws) {
+  const uint32_t code = (idesc >> 30) & 0x3;
+  if (!ws && code != 0)
+    fail("tcgen05.mma maximum-shift field (idesc bits 30-31) is only "
+         "valid for .ws");
+  const uint32_t shifts[4] = {0, 8, 16, 32};
+  return shifts[code];
+}
+} // namespace
+
 tcgen05_mma_descriptor_t tcgen05_decode_mma_descriptor(uint32_t idesc,
                                                        tcgen05_mma_kind_t kind,
                                                        unsigned cta_group,
-                                                       bool sparse) {
+                                                       bool sparse, bool ws) {
   tcgen05_mma_descriptor_t decoded;
   decoded.kind = kind;
   decoded.cta_group = cta_group;
+  decoded.ws = ws;
+  decoded.max_b_reuse_shift = decode_max_b_reuse_shift(idesc, ws);
   decoded.sparsity_selector = static_cast<uint8_t>(idesc & 0x3);
   decoded.sparse = ((idesc >> 2) & 0x1) != 0;
   decoded.d_type = static_cast<uint8_t>((idesc >> 4) & 0x3);
@@ -101,9 +183,6 @@ tcgen05_mma_descriptor_t tcgen05_decode_mma_descriptor(uint32_t idesc,
     fail("tcgen05.mma instruction descriptor reserved bit 23 must be zero");
   if (((idesc >> 29) & 0x1) != 0)
     fail("tcgen05.mma instruction descriptor reserved bit 29 must be zero");
-  if (((idesc >> 30) & 0x3) != 0)
-    fail("tcgen05.mma maximum-shift field is only valid for .ws, which is "
-         "not executed by this change");
   if (decoded.sparse && decoded.sparsity_selector > 1)
     fail("tcgen05.mma.sp f16/tf32 sparsity selector must be 0 or 1");
 
@@ -121,7 +200,7 @@ tcgen05_mma_descriptor_t tcgen05_decode_mma_descriptor(uint32_t idesc,
   }
 
   const std::string shape_error =
-      tcgen05_mma_shape_error(kind, cta_group, sparse, decoded.m, decoded.n);
+      tcgen05_mma_shape_error(kind, cta_group, sparse, decoded.m, decoded.n, ws);
   if (!shape_error.empty()) {
     std::fprintf(stderr, "GPGPU-Sim ERROR: %s (M=%u N=%u)\n",
                  shape_error.c_str(), decoded.m, decoded.n);
@@ -156,11 +235,16 @@ uint32_t tcgen05_narrow_format_bits(uint8_t format) {
 
 tcgen05_mma_descriptor_t
 tcgen05_decode_narrow_mma_descriptor(uint32_t idesc, unsigned cta_group,
-                                     tcgen05_mma_kind_t kind) {
-  assert(kind == TCGEN05_MMA_KIND_F8F6F4 || kind == TCGEN05_MMA_KIND_I8);
+                                     tcgen05_mma_kind_t kind, bool sparse,
+                                     bool ws) {
+  if (kind != TCGEN05_MMA_KIND_F8F6F4 && kind != TCGEN05_MMA_KIND_I8)
+    fail("tcgen05 narrow descriptor decode requires kind::f8f6f4 or "
+         "kind::i8");
   tcgen05_mma_descriptor_t decoded;
   decoded.kind = kind;
   decoded.cta_group = cta_group;
+  decoded.ws = ws;
+  decoded.max_b_reuse_shift = decode_max_b_reuse_shift(idesc, ws);
   decoded.sparsity_selector = static_cast<uint8_t>(idesc & 0x3);
   decoded.sparse = ((idesc >> 2) & 0x1) != 0;
   decoded.saturate = ((idesc >> 3) & 0x1) != 0;
@@ -173,52 +257,54 @@ tcgen05_decode_narrow_mma_descriptor(uint32_t idesc, unsigned cta_group,
   decoded.transpose_b = ((idesc >> 16) & 0x1) != 0;
   decoded.n = ((idesc >> 17) & 0x3f) << 3;
   decoded.m = ((idesc >> 24) & 0x1f) << 4;
-  decoded.k = 32;
+  decoded.k = decoded.sparse ? 64 : 32;
 
-  assert(cta_group == 1 && "Only TCGen05 cta_group::1 is supported");
-  assert(!decoded.sparse && "Sparse TCGen05 narrow MMA is not supported");
-  assert(decoded.sparsity_selector == 0 &&
-         "TCGen05 narrow MMA sparsity selector must be zero when dense");
-  assert(((idesc >> 6) & 0x1) == 0 &&
-         "TCGen05 narrow MMA reserved bit 6 must be zero");
-  assert(((idesc >> 23) & 0x1) == 0 &&
-         "TCGen05 narrow MMA reserved bit 23 must be zero");
-  assert(((idesc >> 29) & 0x1) == 0 &&
-         "TCGen05 narrow MMA reserved bit 29 must be zero");
-  assert(((idesc >> 30) & 0x3) == 0 &&
-         "TCGen05 narrow MMA max-shift bits require .ws, unsupported");
-  assert((decoded.m == 64 || decoded.m == 128) &&
-         "TCGen05 narrow dense cta_group::1 supports M=64 or M=128");
-  assert(decoded.n >= 8 && decoded.n <= 256 && decoded.n % 8 == 0 &&
-         "TCGen05 narrow dense cta_group::1 supports N in steps of 8");
+  if (decoded.sparse != sparse)
+    fail("tcgen05.mma instruction descriptor sparsity bit does not match "
+         "the .sp qualifier");
+  if (decoded.sparsity_selector != 0)
+    fail("tcgen05.mma f8f6f4/i8 sparsity selector must be zero");
+  if (((idesc >> 6) & 0x1) != 0)
+    fail("tcgen05.mma narrow instruction descriptor reserved bit 6 must "
+         "be zero");
+  if (((idesc >> 23) & 0x1) != 0)
+    fail("tcgen05.mma narrow instruction descriptor reserved bit 23 must "
+         "be zero");
+  if (((idesc >> 29) & 0x1) != 0)
+    fail("tcgen05.mma narrow instruction descriptor bit 29 (K-dimension "
+         "selector) is sm_107-family only and must be zero on sm_100");
+  const std::string shape_error = tcgen05_mma_shape_error(
+      kind, cta_group, sparse, decoded.m, decoded.n, ws);
+  if (!shape_error.empty()) {
+    std::fprintf(stderr, "GPGPU-Sim ERROR: %s (M=%u N=%u)\n",
+                 shape_error.c_str(), decoded.m, decoded.n);
+    std::abort();
+  }
   if (kind == TCGEN05_MMA_KIND_F8F6F4) {
-    assert(!decoded.saturate &&
-           "TCGen05 f8f6f4 MMA saturate bit must be zero");
-    assert(decoded.d_type == 1 &&
-           "Only TCGen05 f8f6f4 MMA with f32 D is supported");
-    assert(tcgen05_narrow_format_supported(decoded.a_type) &&
-           "Unsupported TCGen05 f8f6f4 A format field");
-    assert(tcgen05_narrow_format_supported(decoded.b_type) &&
-           "Unsupported TCGen05 f8f6f4 B format field");
+    if (decoded.saturate)
+      fail("tcgen05.mma kind::f8f6f4 saturate bit must be zero");
+    if (decoded.d_type != 1)
+      fail("tcgen05.mma kind::f8f6f4 D type must be f32 (1)");
+    if (!tcgen05_narrow_format_supported(decoded.a_type) ||
+        !tcgen05_narrow_format_supported(decoded.b_type))
+      fail("tcgen05.mma kind::f8f6f4 A/B format field is unsupported");
     // PTX defines MN-major (transposed) narrow operands only for
     // 8-bit element formats; sub-byte operands are K-major only.
-    assert((!decoded.transpose_a ||
-            tcgen05_narrow_format_bits(decoded.a_type) == 8) &&
-           "TCGen05 f8f6f4 transpose A requires an 8-bit format");
-    assert((!decoded.transpose_b ||
-            tcgen05_narrow_format_bits(decoded.b_type) == 8) &&
-           "TCGen05 f8f6f4 transpose B requires an 8-bit format");
+    if ((decoded.transpose_a &&
+         tcgen05_narrow_format_bits(decoded.a_type) != 8) ||
+        (decoded.transpose_b &&
+         tcgen05_narrow_format_bits(decoded.b_type) != 8))
+      fail("tcgen05.mma kind::f8f6f4 transpose requires an 8-bit format");
   } else {
-    assert(decoded.d_type == 2 &&
-           "Only TCGen05 i8 MMA with s32 D is supported");
-    assert((decoded.a_type == TCGEN05_I8_FORMAT_U8 ||
-            decoded.a_type == TCGEN05_I8_FORMAT_S8) &&
-           "Unsupported TCGen05 i8 A format field");
-    assert((decoded.b_type == TCGEN05_I8_FORMAT_U8 ||
-            decoded.b_type == TCGEN05_I8_FORMAT_S8) &&
-           "Unsupported TCGen05 i8 B format field");
-    assert(!decoded.negate_a && !decoded.negate_b &&
-           "TCGen05 i8 MMA does not support operand negation");
+    if (decoded.d_type != 2)
+      fail("tcgen05.mma kind::i8 D type must be s32 (2)");
+    if ((decoded.a_type != TCGEN05_I8_FORMAT_U8 &&
+         decoded.a_type != TCGEN05_I8_FORMAT_S8) ||
+        (decoded.b_type != TCGEN05_I8_FORMAT_U8 &&
+         decoded.b_type != TCGEN05_I8_FORMAT_S8))
+      fail("tcgen05.mma kind::i8 A/B format field is unsupported");
+    if (decoded.negate_a || decoded.negate_b)
+      fail("tcgen05.mma kind::i8 does not support operand negation");
   }
   return decoded;
 }
@@ -400,6 +486,11 @@ tcgen05_mma_descriptor_t tcgen05_decode_f16_mma_descriptor(uint32_t idesc,
 }
 
 tcgen05_layout_t tcgen05_mma_layout(const tcgen05_mma_descriptor_t &desc) {
+  if (desc.ws) {
+    if (desc.m == 128)
+      return TCGEN05_LAYOUT_D;
+    return desc.m == 64 ? TCGEN05_LAYOUT_E : TCGEN05_LAYOUT_G;
+  }
   if (desc.cta_group == 2) {
     if (desc.m == 256)
       return TCGEN05_LAYOUT_A;
@@ -427,6 +518,14 @@ tcgen05_tmem_cell_t tcgen05_d_cell(tcgen05_layout_t layout, uint32_t n_dim,
     const uint32_t half = n_dim / 2;
     return tcgen05_tmem_cell_t{m_local + 64 * (n / half), n % half};
   }
+  case TCGEN05_LAYOUT_E: { // .ws M=64: N halves stacked on lane halves
+    const uint32_t half = n_dim / 2;
+    return tcgen05_tmem_cell_t{m_local + 64 * (n / half), n % half};
+  }
+  case TCGEN05_LAYOUT_G: { // .ws M=32: N quarters on lane quarters
+    const uint32_t quarter = n_dim / 4;
+    return tcgen05_tmem_cell_t{m_local + 32 * (n / quarter), n % quarter};
+  }
   case TCGEN05_LAYOUT_C: // 64 rows/CTA, half lanes, N columns
   case TCGEN05_LAYOUT_F: // 64 rows, half lanes, N columns
     return tcgen05_tmem_cell_t{
@@ -453,9 +552,12 @@ tcgen05_sparse_meta_cell(tcgen05_layout_t layout, uint32_t lane_alignment,
   const uint32_t subpartition = m_local / rows_per_subpartition;
   const uint32_t r = m_local % rows_per_subpartition;
   tcgen05_sparse_meta_cell_t cell;
+  const uint32_t chunk_in_word = chunk % 8;
   cell.lane = subpartition * 32 + lane_alignment + (r % 8) +
-              (chunk >= 4 ? 8 : 0) + (r >= 16 ? 16 : 0);
-  cell.column = selector;
+              (chunk_in_word >= 4 ? 8 : 0) + (r >= 16 ? 16 : 0);
+  // Narrow sparse (K=64) has 16 chunks; chunks 8-15 live in the next
+  // TMEM column (selector is 0 for those kinds, so no aliasing).
+  cell.column = selector + chunk / 8;
   cell.bit_offset = ((r / 8) % 2) * 16 + (chunk % 4) * 4;
   return cell;
 }
@@ -493,7 +595,7 @@ uint32_t tcgen05_sparse_index_positions(tcgen05_mma_kind_t kind, uint32_t index,
     positions[1] = (index >> 2) & 0x3;
     return 2;
   default:
-    fail("tcgen05.mma.sp kind::f16 sparsity metadata index is not one of "
+    fail("tcgen05.mma.sp sparsity metadata index is not one of "
          "the PTX meaningful values");
   }
 }

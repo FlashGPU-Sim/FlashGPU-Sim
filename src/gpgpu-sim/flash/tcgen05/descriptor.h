@@ -3,6 +3,7 @@
 
 #include <cstdint>
 #include <string>
+#include <vector>
 
 namespace flash_gpgpu_sim {
 
@@ -85,6 +86,10 @@ struct tcgen05_mma_descriptor_t {
   uint32_t m = 0;
   uint32_t n = 0;
   uint32_t k = 0;
+  // .ws (weight-stationary) form and its idesc bits 30-31 maximum
+  // B-reuse shift (0/8/16/32 columns; zero outside .ws).
+  bool ws = false;
+  uint32_t max_b_reuse_shift = 0;
 };
 
 tcgen05_shared_descriptor_t tcgen05_decode_shared_descriptor(uint64_t desc);
@@ -97,18 +102,22 @@ tcgen05_shared_descriptor_t tcgen05_decode_shared_descriptor(uint64_t desc);
 tcgen05_mma_descriptor_t tcgen05_decode_mma_descriptor(uint32_t idesc,
                                                        tcgen05_mma_kind_t kind,
                                                        unsigned cta_group,
-                                                       bool sparse);
+                                                       bool sparse,
+                                                       bool ws = false);
 
 // Backwards-compatible dense/sparse f16 entry point.
 tcgen05_mma_descriptor_t tcgen05_decode_f16_mma_descriptor(uint32_t idesc,
                                                            unsigned cta_group);
 
-// Decode a dense .kind::f8f6f4 or .kind::i8 instruction descriptor
-// (PTX ISA Table 43 layout, shared with .kind::f16/.kind::tf32).
-// cta_group::1 only, matching the rest of the tcgen05 model.
+// Decode a .kind::f8f6f4 or .kind::i8 instruction descriptor
+// (PTX ISA Table 43 layout, shared with .kind::f16/.kind::tf32),
+// dense or sparse (.sp, K=64, selector must be 0), cta_group::1 or
+// ::2, and the .ws form (cta_group::1, M=32/64/128, N=64/128/256
+// dense or N=64/128 sparse).
 tcgen05_mma_descriptor_t
 tcgen05_decode_narrow_mma_descriptor(uint32_t idesc, unsigned cta_group,
-                                     tcgen05_mma_kind_t kind);
+                                     tcgen05_mma_kind_t kind,
+                                     bool sparse = false, bool ws = false);
 
 // Decode a dense block-scaled instruction descriptor
 // (.kind::mxf8f6f4, .kind::mxf4 or .kind::mxf4nvf4; PTX ISA
@@ -139,7 +148,27 @@ uint32_t tcgen05_shared_k_major_chunk_address(
 // non-.ws shape (PTX ISA Table 38), else a description of the violated
 // constraint. Pure; used by the decoder and by unit tests.
 std::string tcgen05_mma_shape_error(tcgen05_mma_kind_t kind, unsigned cta_group,
-                                    bool sparse, uint32_t m, uint32_t n);
+                                    bool sparse, uint32_t m, uint32_t n,
+                                    bool ws = false);
+
+// ---- Zero-column-mask descriptor (.ws / .ws.sp only) ----
+// Bits 0-31: start counts sc0..sc3 (8 bits each); bits 32-35: first
+// spans fs0..fs3; bits 36-38 reserved; bit 39 enable; bits 40-47
+// skip span; bits 48-55 use span; bits 56-61 column shift; bits
+// 62-63 reserved.  When enable is 0 the generated mask is all-zero
+// and the column shift is 0 regardless of the other fields (reserved
+// bits are still validated).  mask has n entries; 1 means the B
+// column is zeroed.  Submasks: M=128 one n-bit mask, M=64 two n/2
+// masks, M=32 four n/4 masks.  A skip run is skip_span+1 one bits, a
+// use run is use_span+1 zero bits; fs_i is the first span's value and
+// sc_i the number of its LSBs already consumed.
+struct tcgen05_zero_column_mask_t {
+  bool enable = false;
+  uint32_t column_shift = 0;
+  std::vector<uint8_t> mask;
+};
+tcgen05_zero_column_mask_t
+tcgen05_decode_zero_column_mask(uint64_t desc, uint32_t m, uint32_t n);
 
 // ---- TMEM datapath layouts (PTX ISA "Data Path Layout Organization") ----
 //
@@ -147,14 +176,17 @@ std::string tcgen05_mma_shape_error(tcgen05_mma_kind_t kind, unsigned cta_group,
 // Layout B: M=128 cta_group::2 dense
 // Layout C: M=128 cta_group::2 sparse   (half datapath lanes)
 // Layout D: M=128 cta_group::1 (dense or sparse)
+// Layout E: M=64  .ws (N halves stacked across lane halves)
 // Layout F: M=64  cta_group::1 (dense or sparse, half datapath lanes)
-// (.ws layouts E/G are not executed here.)
+// Layout G: M=32  .ws (N quarters stacked across lane quarters)
 enum tcgen05_layout_t {
   TCGEN05_LAYOUT_A = 0,
   TCGEN05_LAYOUT_B,
   TCGEN05_LAYOUT_C,
   TCGEN05_LAYOUT_D,
+  TCGEN05_LAYOUT_E,
   TCGEN05_LAYOUT_F,
+  TCGEN05_LAYOUT_G,
 };
 
 tcgen05_layout_t tcgen05_mma_layout(const tcgen05_mma_descriptor_t &desc);
@@ -198,7 +230,8 @@ tcgen05_sparse_meta_cell(tcgen05_layout_t layout, uint32_t lane_alignment,
                          uint8_t selector, uint32_t m_local, uint32_t chunk);
 
 // Decode one sparsity-metadata index into the K positions of the packed
-// A elements of its chunk. f16 (2:4): writes two positions, returns 2.
+// A elements of its chunk. f16/f8f6f4/i8 (2:4): writes two positions,
+// returns 2.
 // tf32 (1:2): writes one position, returns 1. Values outside the PTX
 // meaningful set abort (PTX leaves them undefined; the simulator fails
 // closed instead of inventing a mapping).

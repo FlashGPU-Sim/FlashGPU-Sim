@@ -15,11 +15,32 @@ Current scope:
   f32 accumulator, 1:2 sparsity), including the PTX datapath layouts
   A/B/C/D/F, sparsity-metadata TMEM layout and selector,
   disable-output-lane masks and scale-input-d.
-- `cta_group::1` only.
-- Dense `.kind::f16` MMA with f16/bf16 inputs and f32 accumulator output.
-- Dense `.kind::f8f6f4` MMA (E4M3/E5M2/E3M2/E2M3/E2M1 inputs, mixed
-  A/B formats, negate, f32 accumulator, K=32) and `.kind::i8` MMA
-  (s8/u8 inputs, s32 accumulator, optional saturation, K=32).
+- Dense and sparse `.kind::f8f6f4` MMA (E4M3/E5M2/E3M2/E2M3/E2M1
+  inputs, mixed A/B formats, negate, f32 accumulator, K=32 dense /
+  K=64 sparse 2:4) and `.kind::i8` MMA (s8/u8 inputs, s32
+  accumulator, optional saturation, K=32 dense / K=64 sparse),
+  `cta_group::1` and `::2`, A in shared memory or TMEM (narrow TMEM
+  packing is byte containers, four per word, f6/f4 included).
+- `.ws` / `.ws.sp` weight-stationary MMA (`cta_group::1` only, kinds
+  f16/tf32/f8f6f4/i8, M=32/64/128, dense N=64/128/256, sparse
+  N=64/128; datapath layouts D/E/G with per-segment A tiles when A
+  is in TMEM), collector buffers (`.collector::a::{fill,use,lastuse,
+  discard}` non-.ws, `.collector::b0..b3::...` .ws; kind/shape/type
+  checked on use), the nonzero zero-column-mask descriptor (submask
+  generation, column shift into physical B columns, enable bit 0 =
+  all-zero mask), and idesc bits 30-31 maximum B-reuse shift
+  (0/8/16/32, rejected outside .ws).  Collector B stores the logical
+  B after the fill's shift/mask; a use must present the same
+  shift/mask.
+- `.ashift` on the A-in-TMEM convolution forms (`mma`/`mma.sp`,
+  kinds f16/tf32/f8f6f4/i8, M=128/256; illegal with
+  `.collector::a::use`/`::fill`).  PTX does not state the vacated
+  first row's value or whether TMEM itself is modified, and no
+  CUTLASS/hardware reference was found; the simulator assumption is
+  that the effective A row 0 is zero, row i takes old row i-1, the
+  last row of each CTA's TMEM is dropped (per-CTA boundary for
+  M=256 / cta_group::2), and TMEM is not modified.  Sparse .ashift shifts the packed A
+  rows before metadata expansion (metadata of the destination row).
 - Dense block-scaled MMA: `.kind::mxf8f6f4` (UE8M0 scales,
   `.scale_vec::1X`/`.block32`, K=32), `.kind::mxf4` (E2M1, UE8M0,
   `.scale_vec::2X`/`.block32`, K=64) and `.kind::mxf4nvf4` (E2M1,
@@ -57,9 +78,13 @@ Model limits:
 Unsupported execution variants (parsed where noted, then rejected
 fail-closed with a named message rather than approximated):
 
-- `.ashift`, sparse/block-scaled/cta_group::2 forms of the narrow and
-  block-scaled kinds, collector buffers outside dense f16, the mxf4
-  K=96 form, MN-major (transposed) narrow operands, narrow A operand
-  in TMEM, and the 128B-with-32B-atomicity shared swizzle mode.
+- Sparse and cta_group::2 block-scaled forms, collector buffers with
+  block-scaled kinds, the mxf4 K=96 form, MN-major (transposed)
+  narrow/block-scaled operands, and the 128B-with-32B-atomicity
+  shared swizzle mode.  The .ws.sp sparsity-metadata TMEM layout is
+  modeled segment-locally and the narrow-sparse metadata chunks 8-15
+  in the next TMEM column; neither mapping is PTX-figure-verified.
+  f16/tf32 shared operands are gathered linearized (descriptor
+  swizzle/LBO/SBO not modeled); narrow K-major gather models swizzle.
 - `.kind::ti16` and `tcgen05.ld.red` (sm_107-family / sm_101a+sm_103a
   only, not sm_100).

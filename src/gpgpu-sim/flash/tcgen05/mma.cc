@@ -174,6 +174,40 @@ tcgen05_expand_sparse_a_tf32(const tcgen05_mma_descriptor_t &desc,
   return dense;
 }
 
+std::vector<uint32_t>
+tcgen05_expand_sparse_a_u32(const tcgen05_mma_descriptor_t &desc,
+                            const std::vector<uint32_t> &packed_a,
+                            const std::vector<uint32_t> &meta_indices) {
+  assert(desc.sparse);
+  const uint32_t chunks = desc.k / 4;
+  assert(packed_a.size() == static_cast<size_t>(desc.m) * (desc.k / 2));
+  assert(meta_indices.size() == static_cast<size_t>(desc.m) * chunks);
+  std::vector<uint32_t> dense(static_cast<size_t>(desc.m) * desc.k, 0);
+  for (uint32_t row = 0; row < desc.m; ++row) {
+    for (uint32_t chunk = 0; chunk < chunks; ++chunk) {
+      uint32_t positions[2];
+      tcgen05_sparse_index_positions(desc.kind,
+                                     meta_indices[row * chunks + chunk],
+                                     positions);
+      for (uint32_t i = 0; i < 2; ++i) {
+        dense[row * desc.k + chunk * 4 + positions[i]] =
+            packed_a[row * (desc.k / 2) + chunk * 2 + i];
+      }
+    }
+  }
+  return dense;
+}
+
+void tcgen05_ashift_a_rows(std::vector<uint32_t> *a, uint32_t m, uint32_t k) {
+  assert(a->size() == static_cast<size_t>(m) * k);
+  for (uint32_t row = m; row-- > 1;) {
+    for (uint32_t j = 0; j < k; ++j)
+      (*a)[row * k + j] = (*a)[(row - 1) * k + j];
+  }
+  for (uint32_t j = 0; j < k; ++j)
+    (*a)[j] = 0;
+}
+
 std::vector<uint32_t> tcgen05_mma_f16_compute_words(
     const tcgen05_mma_descriptor_t &desc, const std::vector<uint16_t> &a,
     const std::vector<uint16_t> &b, const std::vector<uint32_t> &input_d,

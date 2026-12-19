@@ -33,6 +33,7 @@ sources = [
   "integration/shared_atomic_address_test.cu",
   "integration/cluster_basic_test.cu",
   "integration/tcgen05_sparse_cta2_test.cu",
+  "integration/tcgen05_ashift_zcm_ws_test.cu",
   "integration/cluster_launch_api_test.cu",
   "integration/cluster_multicast_multicluster_test.cu",
   "integration/cluster_real_shaped_test.cu",
