@@ -1198,6 +1198,22 @@ unsigned type_info_key::type_decode(int type, size_t &size, int &basic_type) {
       size = 8;
       basic_type = 0;
       return 12;
+    case E4M3X2_TYPE:
+      size = 16;
+      basic_type = -1;
+      return 24;
+    case E5M2X2_TYPE:
+      size = 16;
+      basic_type = -1;
+      return 25;
+    case E2M1X2_TYPE:
+      size = 8;
+      basic_type = -1;
+      return 26;
+    case BF16X2_TYPE:
+      size = 32;
+      basic_type = -1;
+      return 27;
     case E4M3_TYPE:
       size = 8;
       basic_type = -1;
@@ -1585,6 +1601,8 @@ ptx_instruction::ptx_instruction(
         break;
       case SAT_OPTION:
         m_saturation_mode = 1;
+        break;
+      case RELU_OPTION:
         break;
       case SATFINITE_OPTION:
         m_saturation_mode = 1;
