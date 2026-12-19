@@ -597,6 +597,18 @@ cudaError_t cudaGetDeviceInternal(int *device,
   return g_last_cudaError = cudaSuccess;
 }
 
+namespace {
+size_t *runtime_limit_store() {
+  static size_t store[16] = {0, 1024 * 1024, 0, 0, 0, 128, 0, 0,
+                             0, 0,          0, 0, 0, 0,   0, 0};
+  return store;
+}
+bool *runtime_limit_set() {
+  static bool set[16] = {};
+  return set;
+}
+}  // namespace
+
 __host__ cudaError_t CUDARTAPI cudaDeviceGetLimitInternal(
     size_t *pValue, cudaLimit limit, gpgpu_context *gpgpu_ctx = NULL) {
   gpgpu_context *ctx;
@@ -608,6 +620,13 @@ __host__ cudaError_t CUDARTAPI cudaDeviceGetLimitInternal(
   if (g_debug_execution >= 3) {
     announce_call(__my_func__);
   }
+  if (!pValue) return g_last_cudaError = cudaErrorInvalidValue;
+  if ((int)limit < 0 || (int)limit >= 16)
+    return g_last_cudaError = cudaErrorInvalidValue;
+  if (runtime_limit_set()[(int)limit]) {
+    *pValue = runtime_limit_store()[(int)limit];
+    return g_last_cudaError = cudaSuccess;
+  }
   _cuda_device_id *dev = ctx->GPGPUSim_Init();
   const struct cudaDeviceProp *prop = dev->get_prop();
   const gpgpu_sim_config &config = dev->get_gpgpu()->get_config();
@@ -618,29 +637,26 @@ __host__ cudaError_t CUDARTAPI cudaDeviceGetLimitInternal(
     case 2:  // cudaLimitMallocHeapSize
       *pValue = config.heap_limit();
       break;
-#if (CUDART_VERSION > 5050)
     case 3:  // cudaLimitDevRuntimeSyncDepth
-      if (prop->major > 2) {
-        *pValue = config.sync_depth_limit();
-        break;
-      } else {
-        printf("ERROR:Limit %d is not supported on this architecture \n",
-               limit);
-        abort();
-      }
+      *pValue = config.sync_depth_limit();
+      break;
     case 4:  // cudaLimitDevRuntimePendingLaunchCount
-      if (prop->major > 2) {
-        *pValue = config.pending_launch_count_limit();
-        break;
-      } else {
-        printf("ERROR:Limit %d is not supported on this architecture \n",
-               limit);
-        abort();
-      }
-#endif
+      *pValue = config.pending_launch_count_limit();
+      break;
+    case 1:  // cudaLimitPrintfFifoSize
+    case 5:  // cudaLimitMaxL2FetchGranularity
+      *pValue = runtime_limit_store()[(int)limit];
+      break;
+    case 6:  // cudaLimitPersistingL2CacheSize
+    case 8:  // cudaLimitCIGEnabled (query only)
+    case 9:  // cudaLimitCIGShmemFallbackEnabled
+      *pValue = 0;
+      break;
+    case 7:  // cudaLimitShmemSize (query only)
+      *pValue = prop->sharedMemPerBlock;
+      break;
     default:
-      printf("ERROR:Limit %d unimplemented \n", limit);
-      abort();
+      return g_last_cudaError = cudaErrorInvalidValue;
   }
   return g_last_cudaError = cudaSuccess;
 }
@@ -3336,7 +3352,9 @@ __host__ cudaError_t CUDARTAPI cudaStreamGetPriority(cudaStream_t hStream,
   if (g_debug_execution >= 3) {
     announce_call(__my_func__);
   }
-  cuda_not_implemented(__my_func__, __LINE__);
+  (void)hStream;
+  if (!priority) return g_last_cudaError = cudaErrorInvalidValue;
+  *priority = 0;  // streams are created at default priority
   return g_last_cudaError = cudaSuccess;
 }
 
@@ -3345,8 +3363,10 @@ __host__ cudaError_t CUDARTAPI cudaDeviceGetPCIBusId(char *pciBusId, int len,
   if (g_debug_execution >= 3) {
     announce_call(__my_func__);
   }
-  cuda_not_implemented(__my_func__, __LINE__);
-  return g_last_cudaError = cudaErrorUnknown;
+  if (!pciBusId || len <= 0) return g_last_cudaError = cudaErrorInvalidValue;
+  if (device != 0) return g_last_cudaError = cudaErrorInvalidDevice;
+  snprintf(pciBusId, len, "0000:00:00.0");
+  return g_last_cudaError = cudaSuccess;
 }
 
 __host__ cudaError_t CUDARTAPI cudaIpcGetMemHandle(cudaIpcMemHandle_t *handle,
@@ -4793,6 +4813,14 @@ __host__ cudaError_t CUDARTAPI cudaDeviceSetLimit(enum cudaLimit limit,
   if (g_debug_execution >= 3) {
     announce_call(__my_func__);
   }
+  if ((int)limit < 0 || (int)limit >= 16)
+    return g_last_cudaError = cudaErrorInvalidValue;
+  if ((int)limit == 7 || (int)limit == 8)
+    return g_last_cudaError = cudaErrorInvalidValue;
+  if ((int)limit == 5 && value > 128)
+    return g_last_cudaError = cudaErrorInvalidValue;
+  runtime_limit_store()[(int)limit] = value;
+  runtime_limit_set()[(int)limit] = true;
   return g_last_cudaError = cudaSuccess;
 }
 
@@ -5526,11 +5554,58 @@ CUresult CUDAAPI cuDeviceGetAttribute(int *pi, CUdevice_attribute attrib,
   return CUDA_SUCCESS;
 }
 #endif
+namespace {
+// State for driver-API queries that have no simulator config knob: limits
+// set through cuCtxSetLimit/cudaDeviceSetLimit, context cache/shared-memory
+// preferences, per-function cache/shared-memory preferences, profiler
+// start/stop, and unloaded module handles.  Values are stored and read back
+// exactly; they do not change the timing model.
+struct DriverApiState {
+  size_t limits[16];
+  bool limit_set[16] = {};
+  CUfunc_cache cache_config = CU_FUNC_CACHE_PREFER_NONE;
+  CUsharedconfig shared_mem_config = CU_SHARED_MEM_CONFIG_DEFAULT_BANK_SIZE;
+  std::map<CUfunction, CUfunc_cache> func_cache;
+  std::map<CUfunction, CUsharedconfig> func_shared;
+  std::map<CUfunction, int> func_block_shape[3];
+  std::map<CUfunction, unsigned int> func_shared_size;
+  bool profiler_running = false;
+  std::set<unsigned> unloaded_modules;
+  DriverApiState() {
+    for (size_t &v : limits) v = 0;
+    limits[1] = 1024 * 1024;  // printf FIFO default
+    limits[5] = 128;          // max L2 fetch granularity default
+  }
+};
+DriverApiState &driver_api_state() {
+  static DriverApiState state;
+  return state;
+}
+const struct cudaDeviceProp *driver_device_prop() {
+  return GPGPU_Context()->GPGPUSim_Init()->get_prop();
+}
+bool driver_valid_device(CUdevice dev) { return dev == 0; }
+}  // namespace
+
 CUresult CUDAAPI cuDeviceGetProperties(CUdevprop *prop, CUdevice dev) {
   if (g_debug_execution >= 3) {
     announce_call(__my_func__);
   }
-  printf("WARNING: this function has not been implemented yet %s\n", __my_func__);
+  if (!prop) return CUDA_ERROR_INVALID_VALUE;
+  if (!driver_valid_device(dev)) return CUDA_ERROR_INVALID_DEVICE;
+  const struct cudaDeviceProp *p = driver_device_prop();
+  prop->maxThreadsPerBlock = p->maxThreadsPerBlock;
+  for (int i = 0; i < 3; i++) {
+    prop->maxThreadsDim[i] = p->maxThreadsDim[i];
+    prop->maxGridSize[i] = p->maxGridSize[i];
+  }
+  prop->sharedMemPerBlock = (int)p->sharedMemPerBlock;
+  prop->totalConstantMemory = (int)p->totalConstMem;
+  prop->SIMDWidth = p->warpSize;
+  prop->memPitch = (int)p->memPitch;
+  prop->regsPerBlock = p->regsPerBlock;
+  prop->clockRate = p->clockRate;
+  prop->textureAlign = (int)p->textureAlignment;
   return CUDA_SUCCESS;
 }
 
@@ -5539,7 +5614,11 @@ CUresult CUDAAPI cuDeviceComputeCapability(int *major, int *minor,
   if (g_debug_execution >= 3) {
     announce_call(__my_func__);
   }
-  printf("WARNING: this function has not been implemented yet %s\n", __my_func__);
+  if (!major || !minor) return CUDA_ERROR_INVALID_VALUE;
+  if (!driver_valid_device(dev)) return CUDA_ERROR_INVALID_DEVICE;
+  const struct cudaDeviceProp *p = driver_device_prop();
+  *major = p->major;
+  *minor = p->minor;
   return CUDA_SUCCESS;
 }
 
@@ -5692,7 +5771,12 @@ CUresult CUDAAPI cuCtxSetLimit(CUlimit limit, size_t value) {
   if (g_debug_execution >= 3) {
     announce_call(__my_func__);
   }
-  printf("WARNING: this function has not been implemented yet %s\n", __my_func__);
+  if ((int)limit < 0 || (int)limit >= 16) return CUDA_ERROR_INVALID_VALUE;
+  // Query-only limits (shared-memory size / CIG state) cannot be set.
+  if ((int)limit == 7 || (int)limit == 8) return CUDA_ERROR_INVALID_VALUE;
+  if ((int)limit == 5 && value > 128) return CUDA_ERROR_INVALID_VALUE;
+  driver_api_state().limits[(int)limit] = value;
+  driver_api_state().limit_set[(int)limit] = true;
   return CUDA_SUCCESS;
 }
 
@@ -5700,15 +5784,43 @@ CUresult CUDAAPI cuCtxGetLimit(size_t *pvalue, CUlimit limit) {
   if (g_debug_execution >= 3) {
     announce_call(__my_func__);
   }
-  printf("WARNING: this function has not been implemented yet %s\n", __my_func__);
-  return CUDA_SUCCESS;
+  if (!pvalue) return CUDA_ERROR_INVALID_VALUE;
+  if ((int)limit < 0 || (int)limit >= 16) return CUDA_ERROR_INVALID_VALUE;
+  DriverApiState &st = driver_api_state();
+  if (st.limit_set[(int)limit]) {
+    *pvalue = st.limits[(int)limit];
+    return CUDA_SUCCESS;
+  }
+  switch ((int)limit) {
+    case 0:  // stack size
+    case 2:  // malloc heap size
+    case 3:  // dev runtime sync depth
+    case 4: {  // dev runtime pending launch count
+      cudaError_t e = cudaDeviceGetLimitInternal(pvalue, (cudaLimit)limit);
+      return e == cudaSuccess ? CUDA_SUCCESS : CUDA_ERROR_INVALID_VALUE;
+    }
+    case 7:  // shared memory size available to kernels
+      *pvalue = driver_device_prop()->sharedMemPerBlock;
+      return CUDA_SUCCESS;
+    case 8:  // CIG enabled
+    case 9:  // CIG shared-memory fallback enabled
+      *pvalue = 0;
+      return CUDA_SUCCESS;
+    case 6:  // persisting L2 cache size: none reserved by default
+      *pvalue = 0;
+      return CUDA_SUCCESS;
+    default:
+      *pvalue = st.limits[(int)limit];
+      return CUDA_SUCCESS;
+  }
 }
 
 CUresult CUDAAPI cuCtxGetCacheConfig(CUfunc_cache *pconfig) {
   if (g_debug_execution >= 3) {
     announce_call(__my_func__);
   }
-  printf("WARNING: this function has not been implemented yet %s\n", __my_func__);
+  if (!pconfig) return CUDA_ERROR_INVALID_VALUE;
+  *pconfig = driver_api_state().cache_config;
   return CUDA_SUCCESS;
 }
 
@@ -5716,7 +5828,8 @@ CUresult CUDAAPI cuCtxSetCacheConfig(CUfunc_cache config) {
   if (g_debug_execution >= 3) {
     announce_call(__my_func__);
   }
-  printf("WARNING: this function has not been implemented yet %s\n", __my_func__);
+  if ((int)config < 0 || (int)config > 3) return CUDA_ERROR_INVALID_VALUE;
+  driver_api_state().cache_config = config;
   return CUDA_SUCCESS;
 }
 
@@ -5725,7 +5838,8 @@ CUresult CUDAAPI cuCtxGetSharedMemConfig(CUsharedconfig *pConfig) {
   if (g_debug_execution >= 3) {
     announce_call(__my_func__);
   }
-  printf("WARNING: this function has not been implemented yet %s\n", __my_func__);
+  if (!pConfig) return CUDA_ERROR_INVALID_VALUE;
+  *pConfig = driver_api_state().shared_mem_config;
   return CUDA_SUCCESS;
 }
 
@@ -5733,7 +5847,8 @@ CUresult CUDAAPI cuCtxSetSharedMemConfig(CUsharedconfig config) {
   if (g_debug_execution >= 3) {
     announce_call(__my_func__);
   }
-  printf("WARNING: this function has not been implemented yet %s\n", __my_func__);
+  if ((int)config < 0 || (int)config > 2) return CUDA_ERROR_INVALID_VALUE;
+  driver_api_state().shared_mem_config = config;
   return CUDA_SUCCESS;
 }
 #endif
@@ -5759,7 +5874,11 @@ CUresult CUDAAPI cuCtxAttach(CUcontext *pctx, unsigned int flags) {
   if (g_debug_execution >= 3) {
     announce_call(__my_func__);
   }
-  printf("WARNING: this function has not been implemented yet %s\n", __my_func__);
+  (void)flags;
+  if (!pctx) return CUDA_ERROR_INVALID_VALUE;
+  // Deprecated attach: increments the primary context reference count and
+  // returns it; the simulator has the one primary context.
+  *pctx = (CUcontext)GPGPUSim_Context(GPGPU_Context());
   return CUDA_SUCCESS;
 }
 
@@ -5767,7 +5886,7 @@ CUresult CUDAAPI cuCtxDetach(CUcontext ctx) {
   if (g_debug_execution >= 3) {
     announce_call(__my_func__);
   }
-  printf("WARNING: this function has not been implemented yet %s\n", __my_func__);
+  if (!ctx) return CUDA_ERROR_INVALID_CONTEXT;
   return CUDA_SUCCESS;
 }
 
@@ -5857,15 +5976,24 @@ CUresult CUDAAPI cuModuleLoadFatBinary(CUmodule *module, const void *fatCubin) {
   if (g_debug_execution >= 3) {
     announce_call(__my_func__);
   }
-  printf("WARNING: this function has not been implemented yet %s\n", __my_func__);
-  return CUDA_SUCCESS;
+  if (!module || !fatCubin) return CUDA_ERROR_INVALID_VALUE;
+  // Same in-memory image path as cuModuleLoadData: the PTX sidecar named by
+  // the environment is the module image the simulator can execute.
+  return load_module_from_cuda_library_ptx(module, __my_func__);
 }
 
 CUresult CUDAAPI cuModuleUnload(CUmodule hmod) {
   if (g_debug_execution >= 3) {
     announce_call(__my_func__);
   }
-  printf("WARNING: this function has not been implemented yet %s\n", __my_func__);
+  if (!hmod) return CUDA_ERROR_INVALID_HANDLE;
+  unsigned handle = (unsigned)(unsigned long long)hmod;
+  CUctx_st *context = GPGPUSim_Context(GPGPU_Context());
+  if (!context->get_symbol_table(handle) &&
+      !driver_api_state().unloaded_modules.count(handle))
+    return CUDA_ERROR_INVALID_HANDLE;
+  if (!driver_api_state().unloaded_modules.insert(handle).second)
+    return CUDA_ERROR_INVALID_HANDLE;
   return CUDA_SUCCESS;
 }
 
@@ -5940,7 +6068,18 @@ CUresult CUDAAPI cuModuleGetGlobal(CUdeviceptr *dptr, size_t *bytes,
   if (g_debug_execution >= 3) {
     announce_call(__my_func__);
   }
-  printf("WARNING: this function has not been implemented yet %s\n", __my_func__);
+  if (!hmod || !name) return CUDA_ERROR_INVALID_VALUE;
+  unsigned handle = (unsigned)(unsigned long long)hmod;
+  if (driver_api_state().unloaded_modules.count(handle))
+    return CUDA_ERROR_INVALID_HANDLE;
+  CUctx_st *context = GPGPUSim_Context(GPGPU_Context());
+  symbol_table *symtab = context->get_symbol_table(handle);
+  if (!symtab) return CUDA_ERROR_INVALID_HANDLE;
+  symbol *sym = symtab->lookup(name);
+  if (!sym || sym->get_pc() || !sym->has_valid_address())
+    return CUDA_ERROR_NOT_FOUND;
+  if (dptr) *dptr = (CUdeviceptr)sym->get_address();
+  if (bytes) *bytes = sym->get_size_in_bytes();
   return CUDA_SUCCESS;
 }
 #endif /* CUDART_VERSION >= 3020 */
@@ -6124,7 +6263,13 @@ CUresult CUDAAPI cuDeviceGetByPCIBusId(CUdevice *dev, const char *pciBusId) {
   if (g_debug_execution >= 3) {
     announce_call(__my_func__);
   }
-  printf("WARNING: this function has not been implemented yet %s\n", __my_func__);
+  if (!dev || !pciBusId) return CUDA_ERROR_INVALID_VALUE;
+  // The single simulated device reports bus id 0000:00:00.0; accept that
+  // spelling with or without the domain, reject anything else.
+  std::string id(pciBusId);
+  if (id != "0000:00:00.0" && id != "00:00.0")
+    return CUDA_ERROR_INVALID_DEVICE;
+  *dev = 0;
   return CUDA_SUCCESS;
 }
 
@@ -6132,7 +6277,9 @@ CUresult CUDAAPI cuDeviceGetPCIBusId(char *pciBusId, int len, CUdevice dev) {
   if (g_debug_execution >= 3) {
     announce_call(__my_func__);
   }
-  printf("WARNING: this function has not been implemented yet %s\n", __my_func__);
+  if (!pciBusId || len <= 0) return CUDA_ERROR_INVALID_VALUE;
+  if (!driver_valid_device(dev)) return CUDA_ERROR_INVALID_DEVICE;
+  snprintf(pciBusId, len, "0000:00:00.0");
   return CUDA_SUCCESS;
 }
 
@@ -6202,7 +6349,9 @@ extern "C" __host__ cudaError_t cudaProfilerStart() {
   if (g_debug_execution >= 3) {
     announce_call(__my_func__);
   }
-  printf("WARNING: this function has not been implemented yet %s\n", __my_func__);
+  // No external profiler is attached; start/stop are recorded so paired
+  // calls behave, and simulation statistics are unaffected.
+  driver_api_state().profiler_running = true;
   return g_last_cudaError = cudaSuccess;
 }
 
@@ -6210,7 +6359,7 @@ extern "C" __host__ cudaError_t cudaProfilerStop() {
   if (g_debug_execution >= 3) {
     announce_call(__my_func__);
   }
-  printf("WARNING: this function has not been implemented yet %s\n", __my_func__);
+  driver_api_state().profiler_running = false;
   return g_last_cudaError = cudaSuccess;
 }
 
@@ -6911,8 +7060,72 @@ CUresult CUDAAPI cuFuncGetAttribute(int *pi, CUfunction_attribute attrib,
   if (g_debug_execution >= 3) {
     announce_call(__my_func__);
   }
-  printf("WARNING: this function has not been implemented yet %s\n", __my_func__);
-  if (pi) *pi = 0;
+  if (!pi || !hfunc) return CUDA_ERROR_INVALID_VALUE;
+  struct cudaFuncAttributes attr = {};
+  cudaError_t e =
+      cudaFuncGetAttributesInternal(&attr, (const char *)hfunc);
+  if (e != cudaSuccess) return CUDA_ERROR_INVALID_HANDLE;
+  switch ((int)attrib) {
+    case CU_FUNC_ATTRIBUTE_MAX_THREADS_PER_BLOCK:
+      *pi = attr.maxThreadsPerBlock; break;
+    case CU_FUNC_ATTRIBUTE_SHARED_SIZE_BYTES:
+      *pi = (int)attr.sharedSizeBytes; break;
+    case CU_FUNC_ATTRIBUTE_CONST_SIZE_BYTES:
+      *pi = (int)attr.constSizeBytes; break;
+    case CU_FUNC_ATTRIBUTE_LOCAL_SIZE_BYTES:
+      *pi = (int)attr.localSizeBytes; break;
+    case CU_FUNC_ATTRIBUTE_NUM_REGS:
+      *pi = attr.numRegs; break;
+    case CU_FUNC_ATTRIBUTE_PTX_VERSION:
+      *pi = attr.ptxVersion; break;
+    case CU_FUNC_ATTRIBUTE_BINARY_VERSION:
+      *pi = attr.binaryVersion; break;
+    case CU_FUNC_ATTRIBUTE_CACHE_MODE_CA:
+      *pi = driver_api_state().func_cache.count(hfunc) &&
+                    driver_api_state().func_cache[hfunc] ==
+                        CU_FUNC_CACHE_PREFER_L1
+                ? 1
+                : 0;
+      break;
+    case CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES: {
+      CUctx_st *context = GPGPUSim_Context(GPGPU_Context());
+      function_info *entry = context->get_kernel((const char *)hfunc);
+      unsigned optin =
+          context->get_device()->get_gpgpu()->shared_mem_per_block_optin();
+      *pi = (int)(optin > attr.sharedSizeBytes
+                      ? optin - attr.sharedSizeBytes
+                      : 0);
+      (void)entry;
+      break;
+    }
+    case CU_FUNC_ATTRIBUTE_PREFERRED_SHARED_MEMORY_CARVEOUT:
+      *pi = -1;  // CU_SHAREDMEM_CARVEOUT_DEFAULT
+      break;
+    case 10:  // CU_FUNC_ATTRIBUTE_CLUSTER_SIZE_MUST_BE_SET
+    case 14:  // CU_FUNC_ATTRIBUTE_NON_PORTABLE_CLUSTER_SIZE_ALLOWED
+      *pi = 0; break;
+    case 11:  // CU_FUNC_ATTRIBUTE_REQUIRED_CLUSTER_WIDTH
+    case 12:  // CU_FUNC_ATTRIBUTE_REQUIRED_CLUSTER_HEIGHT
+    case 13: {  // CU_FUNC_ATTRIBUTE_REQUIRED_CLUSTER_DEPTH
+      CUctx_st *context = GPGPUSim_Context(GPGPU_Context());
+      function_info *entry = context->get_kernel((const char *)hfunc);
+      int v = 0;
+      if (entry && entry->has_explicit_cluster()) {
+        dim3 d = entry->get_req_cluster_dim();
+        v = (int)attrib == 11
+                ? (int)d.x
+                : (int)attrib == 12
+                      ? (int)d.y
+                      : (int)d.z;
+      }
+      *pi = v;
+      break;
+    }
+    case 15:  // CU_FUNC_ATTRIBUTE_CLUSTER_SCHEDULING_POLICY_PREFERENCE
+      *pi = 0; break;
+    default:
+      return CUDA_ERROR_INVALID_VALUE;
+  }
   return CUDA_SUCCESS;
 }
 
@@ -7028,7 +7241,9 @@ CUresult CUDAAPI cuFuncSetCacheConfig(CUfunction hfunc, CUfunc_cache config) {
   if (g_debug_execution >= 3) {
     announce_call(__my_func__);
   }
-  printf("WARNING: this function has not been implemented yet %s\n", __my_func__);
+  if (!hfunc) return CUDA_ERROR_INVALID_HANDLE;
+  if ((int)config < 0 || (int)config > 3) return CUDA_ERROR_INVALID_VALUE;
+  driver_api_state().func_cache[hfunc] = config;
   return CUDA_SUCCESS;
 }
 
@@ -7038,7 +7253,9 @@ CUresult CUDAAPI cuFuncSetSharedMemConfig(CUfunction hfunc,
   if (g_debug_execution >= 3) {
     announce_call(__my_func__);
   }
-  printf("WARNING: this function has not been implemented yet %s\n", __my_func__);
+  if (!hfunc) return CUDA_ERROR_INVALID_HANDLE;
+  if ((int)config < 0 || (int)config > 2) return CUDA_ERROR_INVALID_VALUE;
+  driver_api_state().func_shared[hfunc] = config;
   return CUDA_SUCCESS;
 }
 #endif
@@ -7062,7 +7279,16 @@ CUresult CUDAAPI cuFuncSetBlockShape(CUfunction hfunc, int x, int y, int z) {
   if (g_debug_execution >= 3) {
     announce_call(__my_func__);
   }
-  printf("WARNING: this function has not been implemented yet %s\n", __my_func__);
+  if (!hfunc) return CUDA_ERROR_INVALID_HANDLE;
+  if (x <= 0 || y <= 0 || z <= 0) return CUDA_ERROR_INVALID_VALUE;
+  const struct cudaDeviceProp *p = driver_device_prop();
+  if (x > p->maxThreadsDim[0] || y > p->maxThreadsDim[1] ||
+      z > p->maxThreadsDim[2] ||
+      (long long)x * y * z > p->maxThreadsPerBlock)
+    return CUDA_ERROR_INVALID_VALUE;
+  driver_api_state().func_block_shape[0][hfunc] = x;
+  driver_api_state().func_block_shape[1][hfunc] = y;
+  driver_api_state().func_block_shape[2][hfunc] = z;
   return CUDA_SUCCESS;
 }
 
@@ -7070,7 +7296,10 @@ CUresult CUDAAPI cuFuncSetSharedSize(CUfunction hfunc, unsigned int bytes) {
   if (g_debug_execution >= 3) {
     announce_call(__my_func__);
   }
-  printf("WARNING: this function has not been implemented yet %s\n", __my_func__);
+  if (!hfunc) return CUDA_ERROR_INVALID_HANDLE;
+  if (bytes > driver_device_prop()->sharedMemPerBlock)
+    return CUDA_ERROR_INVALID_VALUE;
+  driver_api_state().func_shared_size[hfunc] = bytes;
   return CUDA_SUCCESS;
 }
 
@@ -7144,13 +7373,25 @@ CUresult CUDAAPI cuParamSetTexRef(CUfunction hfunc, int texunit,
 
 #if CUDART_VERSION >= 6050
 
+
+namespace {
+CUresult driver_occupancy_blocks(int *numBlocks, CUfunction func,
+                                 int blockSize, size_t dynamicSMemSize,
+                                 unsigned int flags) {
+  if (!numBlocks || !func) return CUDA_ERROR_INVALID_VALUE;
+  if (blockSize <= 0) return CUDA_ERROR_INVALID_VALUE;
+  cudaError_t e = cudaOccupancyMaxActiveBlocksPerMultiprocessorWithFlagsInternal(
+      numBlocks, (const char *)func, blockSize, dynamicSMemSize, flags);
+  return e == cudaSuccess ? CUDA_SUCCESS : CUDA_ERROR_INVALID_VALUE;
+}
+}  // namespace
 CUresult CUDAAPI cuOccupancyMaxActiveBlocksPerMultiprocessor(
     int *numBlocks, CUfunction func, int blockSize, size_t dynamicSMemSize) {
   if (g_debug_execution >= 3) {
     announce_call(__my_func__);
   }
-  printf("WARNING: this function has not been implemented yet %s\n", __my_func__);
-  return CUDA_SUCCESS;
+  return driver_occupancy_blocks(numBlocks, func, blockSize, dynamicSMemSize,
+                                 cudaOccupancyDefault);
 }
 
 CUresult CUDAAPI cuOccupancyMaxActiveBlocksPerMultiprocessorWithFlags(
@@ -7159,8 +7400,8 @@ CUresult CUDAAPI cuOccupancyMaxActiveBlocksPerMultiprocessorWithFlags(
   if (g_debug_execution >= 3) {
     announce_call(__my_func__);
   }
-  printf("WARNING: this function has not been implemented yet %s\n", __my_func__);
-  return CUDA_SUCCESS;
+  return driver_occupancy_blocks(numBlocks, func, blockSize, dynamicSMemSize,
+                                 flags);
 }
 
 CUresult CUDAAPI cuOccupancyMaxPotentialBlockSize(
@@ -7170,7 +7411,31 @@ CUresult CUDAAPI cuOccupancyMaxPotentialBlockSize(
   if (g_debug_execution >= 3) {
     announce_call(__my_func__);
   }
-  printf("WARNING: this function has not been implemented yet %s\n", __my_func__);
+  if (!minGridSize || !blockSize || !func) return CUDA_ERROR_INVALID_VALUE;
+  int limit = blockSizeLimit > 0 ? blockSizeLimit
+                                 : driver_device_prop()->maxThreadsPerBlock;
+  int best_block = 0, best_blocks = -1;
+  // Largest block size (multiple of warp size) with maximal active blocks;
+  // dynamic shared memory comes from the callback when supplied.
+  for (int bs = 32; bs <= limit; bs += 32) {
+    size_t dyn = blockSizeToDynamicSMemSize
+                     ? blockSizeToDynamicSMemSize(bs)
+                     : dynamicSMemSize;
+    int blocks = 0;
+    if (driver_occupancy_blocks(&blocks, func, bs, dyn, cudaOccupancyDefault) !=
+        CUDA_SUCCESS)
+      continue;
+    if (blocks > 0 && blocks * bs >= best_blocks * (best_block ? best_block : 1)) {
+      if (blocks * bs > best_blocks * (best_block ? best_block : 1) ||
+          bs > best_block) {
+        best_blocks = blocks;
+        best_block = bs;
+      }
+    }
+  }
+  if (best_block == 0) return CUDA_ERROR_INVALID_VALUE;
+  *blockSize = best_block;
+  *minGridSize = best_blocks * driver_device_prop()->multiProcessorCount;
   return CUDA_SUCCESS;
 }
 
@@ -7181,7 +7446,31 @@ CUresult CUDAAPI cuOccupancyMaxPotentialBlockSizeWithFlags(
   if (g_debug_execution >= 3) {
     announce_call(__my_func__);
   }
-  printf("WARNING: this function has not been implemented yet %s\n", __my_func__);
+  if (!minGridSize || !blockSize || !func) return CUDA_ERROR_INVALID_VALUE;
+  int limit = blockSizeLimit > 0 ? blockSizeLimit
+                                 : driver_device_prop()->maxThreadsPerBlock;
+  int best_block = 0, best_blocks = -1;
+  // Largest block size (multiple of warp size) with maximal active blocks;
+  // dynamic shared memory comes from the callback when supplied.
+  for (int bs = 32; bs <= limit; bs += 32) {
+    size_t dyn = blockSizeToDynamicSMemSize
+                     ? blockSizeToDynamicSMemSize(bs)
+                     : dynamicSMemSize;
+    int blocks = 0;
+    if (driver_occupancy_blocks(&blocks, func, bs, dyn, flags) !=
+        CUDA_SUCCESS)
+      continue;
+    if (blocks > 0 && blocks * bs >= best_blocks * (best_block ? best_block : 1)) {
+      if (blocks * bs > best_blocks * (best_block ? best_block : 1) ||
+          bs > best_block) {
+        best_blocks = blocks;
+        best_block = bs;
+      }
+    }
+  }
+  if (best_block == 0) return CUDA_ERROR_INVALID_VALUE;
+  *blockSize = best_block;
+  *minGridSize = best_blocks * driver_device_prop()->multiProcessorCount;
   return CUDA_SUCCESS;
 }
 
@@ -7528,7 +7817,10 @@ CUresult CUDAAPI cuDeviceCanAccessPeer(int *canAccessPeer, CUdevice dev,
   if (g_debug_execution >= 3) {
     announce_call(__my_func__);
   }
-  printf("WARNING: this function has not been implemented yet %s\n", __my_func__);
+  if (!canAccessPeer) return CUDA_ERROR_INVALID_VALUE;
+  if (!driver_valid_device(dev) || !driver_valid_device(peerDev))
+    return CUDA_ERROR_INVALID_DEVICE;
+  *canAccessPeer = 0;  // one simulated device: no peer
   return CUDA_SUCCESS;
 }
 
@@ -7539,7 +7831,11 @@ CUresult CUDAAPI cuDeviceGetP2PAttribute(int *value,
   if (g_debug_execution >= 3) {
     announce_call(__my_func__);
   }
-  printf("WARNING: this function has not been implemented yet %s\n", __my_func__);
+  if (!value) return CUDA_ERROR_INVALID_VALUE;
+  if (!driver_valid_device(srcDevice) || !driver_valid_device(dstDevice))
+    return CUDA_ERROR_INVALID_DEVICE;
+  if ((int)attrib < 1 || (int)attrib > 5) return CUDA_ERROR_INVALID_VALUE;
+  *value = 0;  // no peer link on the single simulated device
   return CUDA_SUCCESS;
 }
 
@@ -7548,7 +7844,12 @@ CUresult CUDAAPI cuCtxEnablePeerAccess(CUcontext peerContext,
   if (g_debug_execution >= 3) {
     announce_call(__my_func__);
   }
-  printf("WARNING: this function has not been implemented yet %s\n", __my_func__);
+  (void)Flags;
+  if (!peerContext) return CUDA_ERROR_INVALID_CONTEXT;
+  // The only context is the primary one; enabling peer access to itself is
+  // already in effect, any other context does not exist here.
+  if (peerContext != (CUcontext)GPGPUSim_Context(GPGPU_Context()))
+    return CUDA_ERROR_INVALID_CONTEXT;
   return CUDA_SUCCESS;
 }
 
@@ -7556,7 +7857,9 @@ CUresult CUDAAPI cuCtxDisablePeerAccess(CUcontext peerContext) {
   if (g_debug_execution >= 3) {
     announce_call(__my_func__);
   }
-  printf("WARNING: this function has not been implemented yet %s\n", __my_func__);
+  if (!peerContext) return CUDA_ERROR_INVALID_CONTEXT;
+  if (peerContext != (CUcontext)GPGPUSim_Context(GPGPU_Context()))
+    return CUDA_ERROR_INVALID_CONTEXT;
   return CUDA_SUCCESS;
 }
 
@@ -8172,21 +8475,21 @@ CUresult cuProfilerInitialize(const char *configFile, const char *outputFile,
   if (g_debug_execution >= 3) {
     announce_call(__my_func__);
   }
-  printf("WARNING: this function has not been implemented yet %s\n", __my_func__);
+  (void)configFile; (void)outputFile; (void)outputMode;
   return CUDA_SUCCESS;
 }
 CUresult cuProfilerStart(void) {
   if (g_debug_execution >= 3) {
     announce_call(__my_func__);
   }
-  printf("WARNING: this function has not been implemented yet %s\n", __my_func__);
+  driver_api_state().profiler_running = true;
   return CUDA_SUCCESS;
 }
 CUresult cuProfilerStop(void) {
   if (g_debug_execution >= 3) {
     announce_call(__my_func__);
   }
-  printf("WARNING: this function has not been implemented yet %s\n", __my_func__);
+  driver_api_state().profiler_running = false;
   return CUDA_SUCCESS;
 }
 
