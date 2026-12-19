@@ -1362,6 +1362,7 @@ inst_class_t classify_inst(const ptx_instruction *inst) {
                                           : inst_class_t::intp;
 
   case SHFL_OP:
+  case REDUX_OP:
     return inst_class_t::shfl;
 
   case NOP_OP:

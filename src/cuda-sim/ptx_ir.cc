@@ -1691,6 +1691,8 @@ ptx_instruction::ptx_instruction(
       case ABS_OPTION:
         m_abs = true;
         break;
+      case REDUX_NAN_OPTION:
+        break;
       case NEG_OPTION:
         m_neg = true;
         break;
