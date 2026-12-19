@@ -1564,6 +1564,32 @@ __host__ cudaError_t CUDARTAPI cudaMallocArrayInternal(
   }
 }
 
+namespace {
+// Classify a cudaMemcpyDefault peer against the simulator address map:
+// heap allocations in [GLOBAL_HEAP_START, dev_malloc watermark) and
+// registered __constant__/__device__ variables. A bare address threshold
+// cannot work: ASLR host pointers sit above the heap, while non-PIE host
+// pointers sit below the static-symbol region.
+bool is_device_pointer(gpgpu_context *ctx, const void *ptr) {
+  if (!ptr) return false;
+  const unsigned long long addr = (unsigned long long)(size_t)ptr;
+  gpgpu_t *gpu = GPGPUSim_Context(ctx)->get_device()->get_gpgpu();
+  if (addr >= GLOBAL_HEAP_START && addr < gpu->get_dev_malloc())
+    return true;
+  if (flash_gpgpu_sim::sass::runtime_functional_requested())
+    return flash_gpgpu_sim::sass::runtime_device_global_contains(addr);
+  return ctx->func_sim->gpgpu_ptx_sim_is_symbol_address(addr, gpu);
+}
+
+// cudaStreamLegacy and cudaStreamPerThread are sentinel values, not
+// CUstream_st objects; both name the default stream here.
+cudaStream_t normalize_legacy_stream(cudaStream_t stream) {
+  if (stream == cudaStreamLegacy || stream == cudaStreamPerThread)
+    return 0;
+  return stream;
+}
+}  // namespace
+
 __host__ cudaError_t CUDARTAPI
 cudaMemcpyInternal(void *dst, const void *src, size_t count,
                    enum cudaMemcpyKind kind, gpgpu_context *gpgpu_ctx = NULL) {
@@ -1590,15 +1616,15 @@ cudaMemcpyInternal(void *dst, const void *src, size_t count,
     ctx->the_gpgpusim->g_stream_manager->push(
         stream_operation((size_t)src, (size_t)dst, count, 0));
   else if (kind == cudaMemcpyDefault) {
-    if ((size_t)src >= GLOBAL_HEAP_START) {
-      if ((size_t)dst >= GLOBAL_HEAP_START)
+    if (is_device_pointer(ctx, src)) {
+      if (is_device_pointer(ctx, dst))
         ctx->the_gpgpusim->g_stream_manager->push(stream_operation(
             (size_t)src, (size_t)dst, count, 0));  // device to device
       else
         ctx->the_gpgpusim->g_stream_manager->push(
             stream_operation((size_t)src, dst, count, 0));  // device to host
     } else {
-      if ((size_t)dst >= GLOBAL_HEAP_START)
+      if (is_device_pointer(ctx, dst))
         ctx->the_gpgpusim->g_stream_manager->push(
             stream_operation(src, (size_t)dst, count, 0));
       else {
@@ -1724,10 +1750,42 @@ __host__ cudaError_t CUDARTAPI cudaMemcpy2DToArrayInternal(
   return g_last_cudaError = cudaSuccess;
 }
 
+__host__ cudaError_t CUDARTAPI cudaMemcpyAsyncInternal(
+    void *dst, const void *src, size_t count, enum cudaMemcpyKind kind,
+    cudaStream_t stream, gpgpu_context *gpgpu_ctx = NULL);
+
+namespace {
+// Resolve a symbol for a copy, validating bounds upfront so an unknown
+// symbol or an out-of-range offset/count returns an error instead of
+// aborting on the GPU thread or overwriting adjacent symbols. On success
+// *address holds the symbol base (SASS mode only; PTX copies resolve the
+// symbol again when the stream operation executes).
+cudaError_t resolve_symbol_for_copy(gpgpu_context *ctx, const char *symbol,
+                                    size_t count, size_t offset,
+                                    uint64_t *address) {
+  size_t symbol_size = 0;
+  bool found;
+  if (flash_gpgpu_sim::sass::runtime_functional_requested()) {
+    found = flash_gpgpu_sim::sass::runtime_device_global_query(
+        symbol, address, &symbol_size);
+  } else {
+    unsigned long long ptx_address = 0;
+    found = ctx->func_sim->gpgpu_ptx_sim_symbol_address_size(
+        symbol, GPGPUSim_Context(ctx)->get_device()->get_gpgpu(),
+        &ptx_address, &symbol_size);
+    *address = ptx_address;
+  }
+  if (!found) return cudaErrorInvalidSymbol;
+  if (offset > symbol_size || count > symbol_size - offset)
+    return cudaErrorInvalidValue;
+  return cudaSuccess;
+}
+}  // namespace
+
 __host__ cudaError_t CUDARTAPI cudaMemcpyToSymbolInternal(
     const char *symbol, const void *src, size_t count, size_t offset __dv(0),
     enum cudaMemcpyKind kind __dv(cudaMemcpyHostToDevice),
-    gpgpu_context *gpgpu_ctx = NULL) {
+    cudaStream_t stream = 0, gpgpu_context *gpgpu_ctx = NULL) {
   gpgpu_context *ctx;
   if (gpgpu_ctx) {
     ctx = gpgpu_ctx;
@@ -1737,27 +1795,36 @@ __host__ cudaError_t CUDARTAPI cudaMemcpyToSymbolInternal(
   if (g_debug_execution >= 3) {
     announce_call(__my_func__);
   }
-  // CUctx_st *context = GPGPUSim_Context();
-  assert(kind == cudaMemcpyHostToDevice);
+  if (!symbol) return g_last_cudaError = cudaErrorInvalidSymbol;
+  if (!src && count) return g_last_cudaError = cudaErrorInvalidValue;
+  if (kind == cudaMemcpyDefault)
+    kind = is_device_pointer(ctx, src) ? cudaMemcpyDeviceToDevice
+                                       : cudaMemcpyHostToDevice;
+  if (kind != cudaMemcpyHostToDevice && kind != cudaMemcpyDeviceToDevice)
+    return g_last_cudaError = cudaErrorInvalidMemcpyDirection;
+  uint64_t address = 0;
+  const cudaError_t resolved =
+      resolve_symbol_for_copy(ctx, symbol, count, offset, &address);
+  if (resolved != cudaSuccess) return g_last_cudaError = resolved;
+  if (count == 0) return g_last_cudaError = cudaSuccess;
+  stream = normalize_legacy_stream(stream);
   if (flash_gpgpu_sim::sass::runtime_functional_requested()) {
-    const uint64_t address = flash_gpgpu_sim::sass::runtime_device_global_address(
-        symbol, count, offset);
-    return cudaMemcpyInternal(reinterpret_cast<void *>(address), src, count,
-                              kind, ctx);
+    return cudaMemcpyAsyncInternal(
+        reinterpret_cast<void *>(address + offset), src, count, kind, stream,
+        ctx);
   }
   printf("GPGPU-Sim PTX: cudaMemcpyToSymbol: symbol = %p\n", symbol);
-  // stream_operation( const char *symbol, const void *src, size_t count, size_t
-  // offset )
-  ctx->the_gpgpusim->g_stream_manager->push(
-      stream_operation(src, symbol, count, offset, 0));
-  // gpgpu_ptx_sim_memcpy_symbol(symbol,src,count,offset,1,context->get_device()->get_gpgpu());
+  GPGPUSim_Context(ctx);
+  ctx->the_gpgpusim->g_stream_manager->push(stream_operation(
+      src, symbol, count, offset, (struct CUstream_st *)stream,
+      kind == cudaMemcpyDeviceToDevice));
   return g_last_cudaError = cudaSuccess;
 }
 
 __host__ cudaError_t CUDARTAPI cudaMemcpyFromSymbolInternal(
     void *dst, const char *symbol, size_t count, size_t offset __dv(0),
     enum cudaMemcpyKind kind __dv(cudaMemcpyDeviceToHost),
-    gpgpu_context *gpgpu_ctx = NULL) {
+    cudaStream_t stream = 0, gpgpu_context *gpgpu_ctx = NULL) {
   gpgpu_context *ctx;
   if (gpgpu_ctx) {
     ctx = gpgpu_ctx;
@@ -1767,24 +1834,35 @@ __host__ cudaError_t CUDARTAPI cudaMemcpyFromSymbolInternal(
   if (g_debug_execution >= 3) {
     announce_call(__my_func__);
   }
-  // CUctx_st *context = GPGPUSim_Context();
-  assert(kind == cudaMemcpyDeviceToHost);
+  if (!symbol) return g_last_cudaError = cudaErrorInvalidSymbol;
+  if (!dst && count) return g_last_cudaError = cudaErrorInvalidValue;
+  if (kind == cudaMemcpyDefault)
+    kind = is_device_pointer(ctx, dst) ? cudaMemcpyDeviceToDevice
+                                       : cudaMemcpyDeviceToHost;
+  if (kind != cudaMemcpyDeviceToHost && kind != cudaMemcpyDeviceToDevice)
+    return g_last_cudaError = cudaErrorInvalidMemcpyDirection;
+  uint64_t address = 0;
+  const cudaError_t resolved =
+      resolve_symbol_for_copy(ctx, symbol, count, offset, &address);
+  if (resolved != cudaSuccess) return g_last_cudaError = resolved;
+  if (count == 0) return g_last_cudaError = cudaSuccess;
+  stream = normalize_legacy_stream(stream);
   if (flash_gpgpu_sim::sass::runtime_functional_requested()) {
-    const uint64_t address = flash_gpgpu_sim::sass::runtime_device_global_address(
-        symbol, count, offset);
-    return cudaMemcpyInternal(dst, reinterpret_cast<const void *>(address), count,
-                              kind, ctx);
+    return cudaMemcpyAsyncInternal(
+        dst, reinterpret_cast<const void *>(address + offset), count, kind,
+        stream, ctx);
   }
   printf("GPGPU-Sim PTX: cudaMemcpyFromSymbol: symbol = %p\n", symbol);
-  ctx->the_gpgpusim->g_stream_manager->push(
-      stream_operation(symbol, dst, count, offset, 0));
-  // gpgpu_ptx_sim_memcpy_symbol(symbol,dst,count,offset,0,context->get_device()->get_gpgpu());
+  GPGPUSim_Context(ctx);
+  ctx->the_gpgpusim->g_stream_manager->push(stream_operation(
+      symbol, dst, count, offset, (struct CUstream_st *)stream,
+      kind == cudaMemcpyDeviceToDevice));
   return g_last_cudaError = cudaSuccess;
 }
 
 __host__ cudaError_t CUDARTAPI cudaMemcpyAsyncInternal(
     void *dst, const void *src, size_t count, enum cudaMemcpyKind kind,
-    cudaStream_t stream, gpgpu_context *gpgpu_ctx = NULL) {
+    cudaStream_t stream, gpgpu_context *gpgpu_ctx) {
   gpgpu_context *ctx;
   if (gpgpu_ctx) {
     ctx = gpgpu_ctx;
@@ -1794,7 +1872,20 @@ __host__ cudaError_t CUDARTAPI cudaMemcpyAsyncInternal(
   if (g_debug_execution >= 3) {
     announce_call(__my_func__);
   }
-  struct CUstream_st *s = (struct CUstream_st *)stream;
+  if (kind == cudaMemcpyDefault) {
+    const bool src_device = is_device_pointer(ctx, src);
+    const bool dst_device = is_device_pointer(ctx, dst);
+    if (src_device && dst_device)
+      kind = cudaMemcpyDeviceToDevice;
+    else if (src_device)
+      kind = cudaMemcpyDeviceToHost;
+    else if (dst_device)
+      kind = cudaMemcpyHostToDevice;
+    else
+      return g_last_cudaError = cudaErrorInvalidValue;
+  }
+  struct CUstream_st *s =
+      (struct CUstream_st *)normalize_legacy_stream(stream);
   switch (kind) {
     case cudaMemcpyHostToDevice:
       ctx->the_gpgpusim->g_stream_manager->push(
@@ -1809,7 +1900,7 @@ __host__ cudaError_t CUDARTAPI cudaMemcpyAsyncInternal(
           stream_operation((size_t)src, (size_t)dst, count, s));
       break;
     default:
-      abort();
+      return g_last_cudaError = cudaErrorInvalidMemcpyDirection;
   }
   return g_last_cudaError = cudaSuccess;
 }
@@ -2648,9 +2739,11 @@ __host__ cudaError_t CUDARTAPI cudaStreamSynchronizeInternal(
     announce_call(__my_func__);
   }
 #if (CUDART_VERSION >= 3000)
-  if (stream == NULL) ctx->synchronize();
-  return g_last_cudaError = cudaSuccess;
-  stream->synchronize();
+  stream = normalize_legacy_stream(stream);
+  if (stream == NULL)
+    ctx->synchronize();
+  else
+    stream->synchronize();
 #else
   printf(
       "GPGPU-Sim PTX: WARNING: Asynchronous kernel execution not supported "
@@ -3123,6 +3216,45 @@ __host__ cudaError_t CUDARTAPI cudaMemcpyFromSymbol(
   return cudaMemcpyFromSymbolInternal(dst, symbol, count, offset, kind);
 }
 
+__host__ cudaError_t CUDARTAPI cudaMemcpyToSymbolAsync(
+    const char *symbol, const void *src, size_t count, size_t offset __dv(0),
+    enum cudaMemcpyKind kind __dv(cudaMemcpyHostToDevice),
+    cudaStream_t stream __dv(0)) {
+  return cudaMemcpyToSymbolInternal(symbol, src, count, offset, kind, stream);
+}
+
+__host__ cudaError_t CUDARTAPI cudaMemcpyFromSymbolAsync(
+    void *dst, const char *symbol, size_t count, size_t offset __dv(0),
+    enum cudaMemcpyKind kind __dv(cudaMemcpyDeviceToHost),
+    cudaStream_t stream __dv(0)) {
+  return cudaMemcpyFromSymbolInternal(dst, symbol, count, offset, kind, stream);
+}
+
+// Entry points redirected to by --default-stream per-thread compilation.
+__host__ cudaError_t CUDARTAPI cudaMemcpyToSymbol_ptds(
+    const char *symbol, const void *src, size_t count, size_t offset,
+    enum cudaMemcpyKind kind) {
+  return cudaMemcpyToSymbolInternal(symbol, src, count, offset, kind);
+}
+
+__host__ cudaError_t CUDARTAPI cudaMemcpyFromSymbol_ptds(
+    void *dst, const char *symbol, size_t count, size_t offset,
+    enum cudaMemcpyKind kind) {
+  return cudaMemcpyFromSymbolInternal(dst, symbol, count, offset, kind);
+}
+
+__host__ cudaError_t CUDARTAPI cudaMemcpyToSymbolAsync_ptsz(
+    const char *symbol, const void *src, size_t count, size_t offset,
+    enum cudaMemcpyKind kind, cudaStream_t stream) {
+  return cudaMemcpyToSymbolInternal(symbol, src, count, offset, kind, stream);
+}
+
+__host__ cudaError_t CUDARTAPI cudaMemcpyFromSymbolAsync_ptsz(
+    void *dst, const char *symbol, size_t count, size_t offset,
+    enum cudaMemcpyKind kind, cudaStream_t stream) {
+  return cudaMemcpyFromSymbolInternal(dst, symbol, count, offset, kind, stream);
+}
+
 __host__ cudaError_t CUDARTAPI cudaMemGetInfo(size_t *free, size_t *total) {
   if (g_debug_execution >= 3) {
     announce_call(__my_func__);
@@ -3273,13 +3405,40 @@ __host__ cudaError_t CUDARTAPI cudaMemset2D(void *mem, size_t pitch, int c,
  *                                                                              *
  *******************************************************************************/
 
+namespace {
+static cudaError_t cudaGetSymbolAddressSizeInternal(void **devPtr, size_t *size,
+                                             const char *symbol) {
+  if (!symbol) return g_last_cudaError = cudaErrorInvalidSymbol;
+  if (!devPtr && !size)
+    return g_last_cudaError = cudaErrorInvalidValue;
+  uint64_t address = 0;
+  size_t symbol_size = 0;
+  bool found;
+  if (flash_gpgpu_sim::sass::runtime_functional_requested()) {
+    found = flash_gpgpu_sim::sass::runtime_device_global_query(
+        symbol, &address, &symbol_size);
+  } else {
+    gpgpu_context *ctx = GPGPU_Context();
+    unsigned long long ptx_address = 0;
+    found = ctx->func_sim->gpgpu_ptx_sim_symbol_address_size(
+        symbol, GPGPUSim_Context(ctx)->get_device()->get_gpgpu(),
+        &ptx_address, &symbol_size);
+    address = ptx_address;
+  }
+  if (!found) return g_last_cudaError = cudaErrorInvalidSymbol;
+  if (devPtr) *devPtr = reinterpret_cast<void *>(address);
+  if (size) *size = symbol_size;
+  return g_last_cudaError = cudaSuccess;
+}
+}  // namespace
+
 __host__ cudaError_t CUDARTAPI cudaGetSymbolAddress(void **devPtr,
                                                     const char *symbol) {
   if (g_debug_execution >= 3) {
     announce_call(__my_func__);
   }
-  cuda_not_implemented(__my_func__, __LINE__);
-  return g_last_cudaError = cudaErrorUnknown;
+  if (!devPtr) return g_last_cudaError = cudaErrorInvalidValue;
+  return cudaGetSymbolAddressSizeInternal(devPtr, NULL, symbol);
 }
 
 __host__ cudaError_t CUDARTAPI cudaGetSymbolSize(size_t *size,
@@ -3287,8 +3446,8 @@ __host__ cudaError_t CUDARTAPI cudaGetSymbolSize(size_t *size,
   if (g_debug_execution >= 3) {
     announce_call(__my_func__);
   }
-  cuda_not_implemented(__my_func__, __LINE__);
-  return g_last_cudaError = cudaErrorUnknown;
+  if (!size) return g_last_cudaError = cudaErrorInvalidValue;
+  return cudaGetSymbolAddressSizeInternal(NULL, size, symbol);
 }
 
 /*******************************************************************************
@@ -3549,6 +3708,11 @@ __host__ cudaError_t CUDARTAPI cudaStreamDestroy(cudaStream_t stream) {
 }
 
 __host__ cudaError_t CUDARTAPI cudaStreamSynchronize(cudaStream_t stream) {
+  return cudaStreamSynchronizeInternal(stream);
+}
+
+__host__ cudaError_t CUDARTAPI cudaStreamSynchronize_ptsz(
+    cudaStream_t stream) {
   return cudaStreamSynchronizeInternal(stream);
 }
 

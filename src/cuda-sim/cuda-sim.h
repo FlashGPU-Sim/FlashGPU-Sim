@@ -196,7 +196,16 @@ class cuda_sim {
   address_type get_converge_point(address_type pc);
   void gpgpu_ptx_sim_memcpy_symbol(const char *hostVar, const void *src,
                                    size_t count, size_t offset, int to,
-                                   gpgpu_t *gpu);
+                                   gpgpu_t *gpu, bool peer_is_device = false);
+  // Resolve a registered __constant__/__device__ variable to its device
+  // address and size. Returns false when the symbol is unknown.
+  bool gpgpu_ptx_sim_symbol_address_size(const char *hostVar, gpgpu_t *gpu,
+                                         unsigned long long *address,
+                                         size_t *size);
+  // True when addr falls inside a registered __constant__/__device__
+  // variable. Used to classify cudaMemcpyDefault peers.
+  bool gpgpu_ptx_sim_is_symbol_address(unsigned long long addr,
+                                       gpgpu_t *gpu);
   void ptx_print_insn(address_type pc, FILE *fp);
   std::string ptx_get_insn_str(address_type pc);
   template <int activate_level>
