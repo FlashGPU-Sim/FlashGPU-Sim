@@ -19,6 +19,16 @@ bool tcgen05_warp_stream_key_t::operator<(
          std::tie(other.hw_cta_id, other.warp_id);
 }
 
+unsigned tcgen05_rf_service_cycles(unsigned registers_per_thread,
+                                   unsigned warp_size,
+                                   unsigned bytes_per_cycle) {
+  if (bytes_per_cycle == 0 || registers_per_thread == 0 || warp_size == 0)
+    return 0;
+  const uint64_t bytes = static_cast<uint64_t>(registers_per_thread) *
+                         warp_size * sizeof(uint32_t);
+  return static_cast<unsigned>((bytes + bytes_per_cycle - 1) / bytes_per_cycle);
+}
+
 tcgen05_unit_t::tcgen05_unit_t(const tcgen05_timing_config_t &config)
     : m_config(config) {
   assert(m_config.mma_issue_interval > 0);

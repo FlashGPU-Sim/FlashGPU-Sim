@@ -156,3 +156,39 @@ TEST(Tcgen05TimingTest, CleanupCtaPreservesOtherCtas) {
   EXPECT_EQ(unit.queue_occupancy(), 1u);
   EXPECT_FALSE(unit.wait_st(warp_stream(1)));
 }
+
+TEST(Tcgen05TimingTest, RfServiceCyclesScaleWithRegisterWidth) {
+  // 512 B/cycle: a warp-wide vector of R b32 registers per thread is
+  // 128*R bytes, so x64 drains in 16 cycles and x128 in 32.
+  EXPECT_EQ(tcgen05_rf_service_cycles(1, 32, 512), 1u);
+  EXPECT_EQ(tcgen05_rf_service_cycles(16, 32, 512), 4u);
+  EXPECT_EQ(tcgen05_rf_service_cycles(64, 32, 512), 16u);
+  EXPECT_EQ(tcgen05_rf_service_cycles(128, 32, 512), 32u);
+  // Disabled rate leaves the per-width tables in sole control.
+  EXPECT_EQ(tcgen05_rf_service_cycles(128, 32, 0), 0u);
+}
+
+TEST(Tcgen05TimingTest, WaitStDrainsWideStoreThroughRfService) {
+  tcgen05_unit_t unit(config());
+  const tcgen05_warp_stream_key_t stream = warp_stream();
+  const unsigned latency = tcgen05_rf_service_cycles(128, 32, 512);
+  unit.enqueue_warp_mem_op(
+      stream, memory_op(TCGEN05_TIMING_ST, latency, latency), 0);
+
+  // The wait parks until the whole x128 vector has drained, not merely
+  // until the store issues; an ld wait is unaffected by the store.
+  EXPECT_TRUE(unit.wait_ld(stream));
+  EXPECT_FALSE(unit.wait_st(stream));
+  for (uint64_t cycle = 1; cycle < latency; ++cycle) {
+    unit.cycle(cycle);
+    EXPECT_TRUE(unit.take_completion_events().empty()) << cycle;
+  }
+  unit.cycle(latency);
+  const std::vector<tcgen05_completion_event_t> events =
+      unit.take_completion_events();
+  ASSERT_EQ(events.size(), 1u);
+  EXPECT_EQ(events[0].kind, tcgen05_completion_event_t::RELEASE_ST_WAIT);
+  EXPECT_EQ(unit.stats().st_wait_cycles, latency);
+  // A second wait after the drain returns immediately.
+  EXPECT_TRUE(unit.wait_st(stream));
+}

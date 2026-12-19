@@ -1468,6 +1468,13 @@ void shader_core_config::reg_options(class OptionParser *opp) {
       &gpgpu_tcgen05_async_queue_depth,
       "Maximum per-SM outstanding TCGen05 operations (0=unlimited)", "0");
   option_parser_register(
+      opp, "-gpgpu_tcgen05_ldst_rf_bytes_per_cycle", OPT_UINT32,
+      &gpgpu_tcgen05_ldst_rf_bytes_per_cycle,
+      "Register-file byte rate flooring TCGen05 LD/ST completion latency "
+      "and initiation interval by register-vector width (0=disabled, "
+      "per-width tables govern alone)",
+      "0");
+  option_parser_register(
       opp, "-ptx_opcode_tcgen05_cp_completion_latency", OPT_CSTR,
       &ptx_opcode_tcgen05_cp_completion_latency,
       "TCGen05 CP completion cycles for "

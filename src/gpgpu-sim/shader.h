@@ -2659,6 +2659,7 @@ class shader_core_config : public core_config {
   unsigned int ptx_opcode_tcgen05_mma_completion_tail_latency;
   unsigned int ptx_opcode_tcgen05_mma_f16_flops_per_cycle;
   unsigned int gpgpu_tcgen05_async_queue_depth;
+  unsigned int gpgpu_tcgen05_ldst_rf_bytes_per_cycle;
   char *ptx_opcode_tcgen05_cp_completion_latency;
   char *ptx_opcode_tcgen05_cp_initiation_interval;
   unsigned int tcgen05_cp_completion_latency[5];

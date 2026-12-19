@@ -40,6 +40,13 @@ struct tcgen05_timing_config_t {
   unsigned async_queue_depth = 0;
 };
 
+// Cycles to move one warp-wide tcgen05.ld/st register vector through the
+// register file at the given byte rate; 0 when the rate is disabled (the
+// configurable per-width latency/interval tables then govern alone).
+unsigned tcgen05_rf_service_cycles(unsigned registers_per_thread,
+                                   unsigned warp_size,
+                                   unsigned bytes_per_cycle);
+
 struct tcgen05_op_t {
   tcgen05_op_kind_t kind = TCGEN05_TIMING_MMA;
   uint64_t work = 0;
