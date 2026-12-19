@@ -7713,20 +7713,6 @@ CUresult CUDAAPI cuMemsetD2D32Async(CUdeviceptr dstDevice, size_t dstPitch,
 #endif /* CUDART_VERSION >= 3020 */
 
 #if CUDART_VERSION >= 5000
-
-CUresult CUDAAPI
-cuMipmappedArrayCreate(CUmipmappedArray *pHandle,
-                       const CUDA_ARRAY3D_DESCRIPTOR *pMipmappedArrayDesc,
-                       unsigned int numMipmapLevels) {
-  if (g_debug_execution >= 3) {
-    announce_call(__my_func__);
-  }
-  printf("WARNING: this function has not been implemented yet %s\n", __my_func__);
-  return CUDA_SUCCESS;
-}
-
-
-
 #endif /* CUDART_VERSION >= 5000 */
 
 /** @} */ /* END CUDA_MEM */
@@ -8305,16 +8291,6 @@ CUresult CUDAAPI cuOccupancyMaxPotentialBlockSizeWithFlags(
 /** @} */ /* END CUDA_SURFREF */
 
 #if CUDART_VERSION >= 5000
-CUresult CUDAAPI
-cuTexObjectCreate(CUtexObject *pTexObject, const CUDA_RESOURCE_DESC *pResDesc,
-                  const CUDA_TEXTURE_DESC *pTexDesc,
-                  const CUDA_RESOURCE_VIEW_DESC *pResViewDesc) {
-  if (g_debug_execution >= 3) {
-    announce_call(__my_func__);
-  }
-  printf("WARNING: this function has not been implemented yet %s\n", __my_func__);
-  return CUDA_SUCCESS;
-}
 
 
 

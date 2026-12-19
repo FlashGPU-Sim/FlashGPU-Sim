@@ -7195,7 +7195,7 @@ void sured_impl(const ptx_instruction *pI, ptx_thread_info *thread) {
 
 namespace {
 
-void ts_query_impl(const ptx_instruction *pI, ptx_thread_info *thread,
+void ts_query(const ptx_instruction *pI, ptx_thread_info *thread,
                    bool is_surface) {
   const operand_info &dst = pI->dst();
   const tex_surf_object *obj = ts_resolve(pI, thread, pI->src1(), is_surface);
@@ -7254,7 +7254,7 @@ void ts_query_impl(const ptx_instruction *pI, ptx_thread_info *thread,
 }  // namespace
 
 void suq_impl(const ptx_instruction *pI, ptx_thread_info *thread) {
-  ts_query_impl(pI, thread, true);
+  ts_query(pI, thread, true);
 }
 
 union intfloat {
@@ -7750,7 +7750,7 @@ void tld4_impl(const ptx_instruction *pI, ptx_thread_info *thread) {
 }
 
 void txq_impl(const ptx_instruction *pI, ptx_thread_info *thread) {
-  ts_query_impl(pI, thread, false);
+  ts_query(pI, thread, false);
 }
 
 void trap_impl(const ptx_instruction *pI, ptx_thread_info *thread) {

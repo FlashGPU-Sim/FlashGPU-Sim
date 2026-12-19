@@ -414,6 +414,8 @@ struct cudaArray {
   struct cudaArray **levels;  // mipmapped arrays: per-level arrays
 };
 
+#endif  // !defined(__CUDA_RUNTIME_API_H__)
+
 // One texture or surface object (or a legacy named texture/surface
 // reference binding).  Plain integer fields mirror the CUDA runtime
 // enums (cudaTextureAddressMode, cudaTextureFilterMode,
@@ -476,8 +478,6 @@ struct tex_surf_object {
         0.0f;
   }
 };
-
-#endif
 
 // Struct that record other attributes in the textureReference declaration
 // - These attributes are passed thru __cudaRegisterTexture()
