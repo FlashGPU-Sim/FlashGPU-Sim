@@ -13,6 +13,7 @@ microarchitecture.
 | Compute capability | 10.0 |
 | SMs | 148 |
 | Resident threads / warps per SM | 2048 / 64 |
+| Resident CTAs per SM | 32 |
 | Shared memory per SM | 228 KiB |
 | Default / opt-in shared memory per block | 48 / 227 KiB |
 | Unified L1/shared capacity per SM | 256 KiB |

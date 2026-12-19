@@ -271,6 +271,9 @@ struct _cuda_device_id *gpgpu_context::GPGPUSim_Init() {
 #if (CUDART_VERSION >= 4000)
     prop->maxThreadsPerMultiProcessor = the_gpu->threads_per_core();
 #endif
+#if (CUDART_VERSION >= 11000)
+    prop->maxBlocksPerMultiProcessor = the_gpu->max_cta_per_core();
+#endif
     the_gpu->set_prop(prop);
     the_gpgpusim->the_cude_device = new _cuda_device_id(the_gpu);
     the_device = the_gpgpusim->the_cude_device;
@@ -1843,6 +1846,7 @@ cudaOccupancyMaxActiveBlocksPerMultiprocessorWithFlagsInternal(
     // because this fuction is only checking for resource requirements, we do
     // not care which stream this kernel runs at, just picked -1
     kernel_info_t result(gridDim, blockDim, entry, -1);
+    result.set_dynamic_smem((unsigned)dynamicSMemSize);
     // if(entry == NULL){
     //	*numBlocks = 1;
     //	return g_last_cudaError = cudaErrorUnknown;
@@ -2349,7 +2353,7 @@ cudaDeviceGetAttributeInternal(int *value, enum cudaDeviceAttr attr, int device,
         *value = 0;
         break;
       case 106:  // cudaDevAttrMaxBlocksPerMultiprocessor
-        *value = 32;  // Reasonable default for modern GPUs
+        *value = dev->get_gpgpu()->max_cta_per_core();
         break;
       case 107:  // Unassigned
         *value = 0;

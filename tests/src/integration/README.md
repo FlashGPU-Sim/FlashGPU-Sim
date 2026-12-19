@@ -9,6 +9,7 @@ behavior across the architectures selected by the test runner.
 | `vector_operand_test.cu` | Vector operands, compiler patterns and PTX transformations |
 | `vector_add_test.cu` | Allocation, kernel launch and memory copies |
 | `shared_memory_optin_test.cu` | Dynamic shared-memory opt-in |
+| `occupancy_limits_test.cu` | Resident thread/warp/CTA limits per compute capability |
 | `ldst_matrix_test.cu` | `ldmatrix`/`stmatrix` variants |
 | `ldst_multi_sector_test.cu` | Loads and stores spanning multiple memory sectors |
 | `cp_async_src_size_test.cu` | `cp.async` source-size forms |
