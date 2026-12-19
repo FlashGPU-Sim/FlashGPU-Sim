@@ -1212,6 +1212,9 @@ void ptx_instruction::set_opcode_and_latency() {
     case NOT_OP:
     case SHL_OP:
     case SHR_OP:
+    case LOP3_OP:
+    case BMSK_OP:
+    case SZEXT_OP:
       if (get_type() == B32_TYPE || get_type() == U32_TYPE ||
           get_type() == S32_TYPE) {
         latency = gpgpu_ctx->instruction_timing.opcode_latency_int_logic;
@@ -1223,6 +1226,7 @@ void ptx_instruction::set_opcode_and_latency() {
       break;
     case SETP_OP:
     case SELP_OP:
+    case TESTP_OP:
       if (gpgpu_ctx->instruction_timing.opcode_latency_predicate) {
         latency = gpgpu_ctx->instruction_timing.opcode_latency_predicate;
         initiation_interval = 1;
@@ -1739,12 +1743,15 @@ static unsigned datatype2size(unsigned data_type) {
     case S16_TYPE:
     case U16_TYPE:
     case F16_TYPE:
+    case BF16_TYPE:
       data_size = 2;
       break;
     case B32_TYPE:
     case S32_TYPE:
     case U32_TYPE:
     case F32_TYPE:
+    case F16X2_TYPE:
+    case BF16X2_TYPE:
       data_size = 4;
       break;
     case B64_TYPE:
