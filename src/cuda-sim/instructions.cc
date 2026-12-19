@@ -285,6 +285,57 @@ static inline float f32_from_f16_bits(uint16_t bits) {
   return half_float::detail::half2float<float>(bits);
 }
 
+// Packed half-precision arithmetic for add/sub/mul.f16x2: the two
+// half-word lanes of each 32-bit operand are operated on in parallel
+// (low half first). .ftz flushes subnormal inputs and results to
+// sign-preserving zero; .sat clamps each lane to [0.0, 1.0] with NaN
+// and -0.0 flushed to +0.0. Lane results are rounded to f16 with
+// rounding_mode (.rn for these forms).
+enum class f16x2_op { add, sub, mul };
+static inline uint32_t f16x2_arith(uint32_t a, uint32_t b, f16x2_op op,
+                                   bool ftz, bool sat,
+                                   unsigned rounding_mode) {
+  uint32_t result = 0;
+  for (unsigned lane = 0; lane < 2; ++lane) {
+    const uint16_t a_bits = static_cast<uint16_t>(a >> (16 * lane));
+    const uint16_t b_bits = static_cast<uint16_t>(b >> (16 * lane));
+    float x = f32_from_f16_bits(a_bits);
+    float y = f32_from_f16_bits(b_bits);
+    if (ftz) {
+      // A subnormal f16 has a zero exponent and a nonzero mantissa.
+      if ((a_bits & 0x7c00u) == 0 && (a_bits & 0x03ffu) != 0)
+        x = std::copysign(0.0f, x);
+      if ((b_bits & 0x7c00u) == 0 && (b_bits & 0x03ffu) != 0)
+        y = std::copysign(0.0f, y);
+    }
+    float r = op == f16x2_op::mul ? x * y
+              : op == f16x2_op::sub ? x - y
+                                     : x + y;
+    if (ftz) {
+      // Flush tiny results before .sat/conversion. Hardware detects
+      // tininess after rounding with an unbounded exponent, so under
+      // .rn a result flushes iff |r| < 2^-14 - 2^-26 (the tie at
+      // 2^-14 - 2^-26 rounds up to the smallest normal, 2^-14).
+      // Checking the converted f16 bits instead would use the
+      // bounded-exponent threshold 2^-14 - 2^-25 and keep results in
+      // [2^-14 - 2^-25, 2^-14 - 2^-26) that hardware flushes.
+      constexpr float kFtzThreshold = 1.0f / 16384.0f - 1.0f / 67108864.0f;
+      if (std::fabs(r) < kFtzThreshold) r = std::copysign(0.0f, r);
+    }
+    if (sat) {
+      if (std::isnan(r) || r <= 0.0f)
+        r = 0.0f;
+      else if (r > 1.0f)
+        r = 1.0f;
+    }
+    uint16_t r_bits = f16_bits_from_f32(r, rounding_mode);
+    if (ftz && (r_bits & 0x7c00u) == 0 && (r_bits & 0x03ffu) != 0)
+      r_bits = static_cast<uint16_t>(r_bits & 0x8000u);
+    result |= static_cast<uint32_t>(r_bits) << (16 * lane);
+  }
+  return result;
+}
+
 void ptx_thread_info::set_reg(const symbol *reg, const ptx_reg_t &value) {
   assert(reg != NULL);
   if (reg->name() == "_") return;
@@ -1249,19 +1300,11 @@ void add_impl(const ptx_instruction *pI, ptx_thread_info *thread) {
       data.f16 = src1_data.f16 + src2_data.f16;
       break;  // assert(0); break;
     case F16X2_TYPE: {
-      uint16_t s1lo = static_cast<uint16_t>(src1_data.u32 & 0xFFFFu);
-      uint16_t s1hi = static_cast<uint16_t>((src1_data.u32 >> 16) & 0xFFFFu);
-      uint16_t s2lo = static_cast<uint16_t>(src2_data.u32 & 0xFFFFu);
-      uint16_t s2hi = static_cast<uint16_t>((src2_data.u32 >> 16) & 0xFFFFu);
-      float rlo = f32_from_f16_bits(s1lo) + f32_from_f16_bits(s2lo);
-      float rhi = f32_from_f16_bits(s1hi) + f32_from_f16_bits(s2hi);
-      if (pI->saturation_mode()) {
-        rlo = (rlo < 0.0f) ? 0.0f : (rlo > 1.0f) ? 1.0f : rlo;
-        rhi = (rhi < 0.0f) ? 0.0f : (rhi > 1.0f) ? 1.0f : rhi;
-      }
-      uint16_t dlo = f16_bits_from_f32(rlo, rounding_mode);
-      uint16_t dhi = f16_bits_from_f32(rhi, rounding_mode);
-      data.u32 = (static_cast<uint32_t>(dhi) << 16) | static_cast<uint32_t>(dlo);
+      bool ftz = false;
+      for (int option : pI->get_options()) ftz |= option == FTZ_OPTION;
+      data.u64 = 0;
+      data.u32 = f16x2_arith(src1_data.u32, src2_data.u32, f16x2_op::add,
+                             ftz, pI->saturation_mode() != 0, rounding_mode);
       break;
     }
     case F32X2_TYPE: {
@@ -3693,8 +3736,46 @@ void div_impl(const ptx_instruction *pI, ptx_thread_info *thread) {
 }
 
 void dp4a_impl(const ptx_instruction *pI, ptx_thread_info *thread) {
-  printf("DP4A instruction not implemented yet");
-  assert(0);
+  // dp4a.atype.btype d, a, b, c; with .atype/.btype in {.s32, .u32}.
+  // Operands a and b each pack four bytes; each byte is sign-extended
+  // (.s32) or zero-extended (.u32) according to its operand type, the
+  // four products are summed, and the sum is accumulated into c.
+  // The accumulator (and destination) is .u32 only when both operand
+  // types are .u32, otherwise .s32; the 32-bit result wraps.
+  const operand_info &dst = pI->dst();
+  const int a_type = pI->get_type();
+  const int b_type = pI->get_type2();
+  assert(a_type == S32_TYPE || a_type == U32_TYPE);
+  assert(b_type == S32_TYPE || b_type == U32_TYPE);
+  const unsigned result_type =
+      (a_type == U32_TYPE && b_type == U32_TYPE) ? U32_TYPE : S32_TYPE;
+
+  const ptx_reg_t a =
+      thread->get_operand_value(pI->src1(), dst, U32_TYPE, thread, 1);
+  const ptx_reg_t b =
+      thread->get_operand_value(pI->src2(), dst, U32_TYPE, thread, 1);
+  const ptx_reg_t c =
+      thread->get_operand_value(pI->src3(), dst, result_type, thread, 1);
+
+  int64_t sum = 0;
+  for (unsigned i = 0; i < 4; ++i) {
+    const uint32_t a_byte = (a.u32 >> (8 * i)) & 0xffu;
+    const uint32_t b_byte = (b.u32 >> (8 * i)) & 0xffu;
+    const int64_t a_value =
+        a_type == S32_TYPE
+            ? static_cast<int64_t>(static_cast<int8_t>(a_byte))
+            : static_cast<int64_t>(a_byte);
+    const int64_t b_value =
+        b_type == S32_TYPE
+            ? static_cast<int64_t>(static_cast<int8_t>(b_byte))
+            : static_cast<int64_t>(b_byte);
+    sum += a_value * b_value;
+  }
+
+  ptx_reg_t data;
+  data.u64 = 0;
+  data.u32 = static_cast<uint32_t>(static_cast<int64_t>(c.u32) + sum);
+  thread->set_operand_value(dst, data, result_type, thread, pI);
 }
 
 void ex2_impl(const ptx_instruction *pI, ptx_thread_info *thread) {
@@ -5163,6 +5244,14 @@ void mul_impl(const ptx_instruction *pI, ptx_thread_info *thread) {
           d.f16 = 1.0f;
       }
       fesetround(orig_rm);
+      break;
+    }
+    case F16X2_TYPE: {
+      bool ftz = false;
+      for (int option : pI->get_options()) ftz |= option == FTZ_OPTION;
+      d.u64 = 0;
+      d.u32 = f16x2_arith(a.u32, b.u32, f16x2_op::mul, ftz,
+                            pI->saturation_mode() != 0, rounding_mode);
       break;
     }
     case F32_TYPE: {
@@ -6798,6 +6887,15 @@ void sub_impl(const ptx_instruction *pI, ptx_thread_info *thread) {
     case F16_TYPE:
       data.f16 = src1_data.f16 - src2_data.f16;
       break;  // assert(0); break;
+    case F16X2_TYPE: {
+      bool ftz = false;
+      for (int option : pI->get_options()) ftz |= option == FTZ_OPTION;
+      data.u64 = 0;
+      data.u32 = f16x2_arith(src1_data.u32, src2_data.u32, f16x2_op::sub, ftz,
+                               pI->saturation_mode() != 0,
+                               pI->rounding_mode());
+      break;
+    }
     case F32X2_TYPE: {
       uint32_t s1lo = static_cast<uint32_t>(src1_data.u64 & 0xFFFFFFFFu);
       uint32_t s1hi = static_cast<uint32_t>(src1_data.u64 >> 32);
