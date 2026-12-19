@@ -278,20 +278,16 @@ unsigned ptx_thread_info::get_builtin(int builtin_id, unsigned dim_mod) {
     case LANEID_REG:
       return get_hw_tid() % m_core->get_warp_size();
     case LANEMASK_EQ_REG:
-      feature_not_implemented("%lanemask_eq");
-      return 0;
+      return 1u << get_laneid();
     case LANEMASK_LE_REG:
-      feature_not_implemented("%lanemask_le");
-      return 0;
+      return (get_laneid() == 31) ? 0xffffffffu
+                                  : ((1u << (get_laneid() + 1)) - 1u);
     case LANEMASK_LT_REG:
-      feature_not_implemented("%lanemask_lt");
-      return 0;
+      return (get_laneid() == 0) ? 0u : ((1u << get_laneid()) - 1u);
     case LANEMASK_GE_REG:
-      feature_not_implemented("%lanemask_ge");
-      return 0;
+      return 0xffffffffu << get_laneid();
     case LANEMASK_GT_REG:
-      feature_not_implemented("%lanemask_gt");
-      return 0;
+      return (get_laneid() == 31) ? 0u : (0xfffffffeu << get_laneid());
     case NCTAID_REG:
       assert(dim_mod < 3);
       if (dim_mod == 0) return m_nctaid.x;
@@ -306,12 +302,28 @@ unsigned ptx_thread_info::get_builtin(int builtin_id, unsigned dim_mod) {
       if (dim_mod == 2) return m_ntid.z;
       abort();
       break;
-    case NWARPID_REG:
-      feature_not_implemented("%nwarpid");
-      return 0;
+    case NWARPID_REG: {
+      const unsigned threads = m_ntid.x * m_ntid.y * m_ntid.z;
+      const unsigned warp_size = m_core ? m_core->get_warp_size() : 32;
+      return (threads + warp_size - 1) / warp_size;
+    }
     case PM_REG:
-      feature_not_implemented("%pm");
+      // Performance-monitor counters are not modeled; PTX permits reading
+      // them as an opaque value, and zero is the documented reset state.
       return 0;
+    case GLOBALTIMER_LO_REG:
+      return (unsigned)get_builtin_u64(GLOBALTIMER_REG, dim_mod);
+    case GLOBALTIMER_HI_REG:
+      return (unsigned)(get_builtin_u64(GLOBALTIMER_REG, dim_mod) >> 32);
+    case DYNAMIC_SMEM_SIZE_REG:
+      return m_kernel.get_dynamic_smem();
+    case TOTAL_SMEM_SIZE_REG:
+      return m_kernel.static_shared_memory() + m_kernel.get_dynamic_smem();
+    case AGGR_SMEM_SIZE_REG: {
+      const unsigned per_cta =
+          m_kernel.static_shared_memory() + m_kernel.get_dynamic_smem();
+      return per_cta * m_kernel.get_ctas_per_cluster();
+    }
     case SMID_REG:
       return m_hw_sid;
     case TID_REG:
