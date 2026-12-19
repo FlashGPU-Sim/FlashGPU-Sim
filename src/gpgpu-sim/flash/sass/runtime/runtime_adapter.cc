@@ -8,6 +8,8 @@
 #include <cstdlib>
 #include <cstring>
 #include <limits>
+#include <map>
+#include <memory>
 #include <mutex>
 #include <sstream>
 #include <unordered_map>
@@ -218,7 +220,10 @@ private:
   memory_space_impl<8192> local_memory_;
 };
 
-void configure_cta(cta_executor &cta, dim3 cta_id, dim3 block_dim) {
+void configure_cta(cta_executor &cta, dim3 cta_id, dim3 block_dim,
+                   kernel_info_t &launch,
+                   std::shared_ptr<cluster_broadcast_state> cluster,
+                   uint32_t cluster_rank) {
   const uint64_t threads = uint64_t{block_dim.x} * block_dim.y * block_dim.z;
   for (unsigned warp_id = 0; warp_id < cta.warp_count(); ++warp_id) {
     warp_state &warp = cta.warp(warp_id);
@@ -227,7 +232,17 @@ void configure_cta(cta_executor &cta, dim3 cta_id, dim3 block_dim) {
     context.cta_id_x = cta_id.x;
     context.cta_id_y = cta_id.y;
     context.cta_id_z = cta_id.z;
-    context.cga_cta_id = 0;
+    context.cga_cta_id = cluster_rank;
+    context.clc_cluster = cluster;
+    context.clc_cluster_rank = cluster_rank;
+    context.cluster_launch_control =
+        [&launch](bool /*broadcast*/, std::array<uint32_t, 3> &first_ctaid) {
+          dim3 first;
+          if (!launch.try_cancel_next_cluster(&first))
+            return false;
+          first_ctaid = {first.x, first.y, first.z};
+          return true;
+        };
     context.local_memory_base = 0;
     context.local_memory_thread_stride = runtime_detail::kLocalThreadStride;
     for (unsigned lane = 0; lane < kWarpLanes; ++lane) {
@@ -672,63 +687,104 @@ execute_runtime_functional_grid(kernel_info_t &launch,
     register_sm120_functional_semantics(sass_frontend);
 
   functional_grid_summary summary;
+  // Issue whole clusters before executing any member: the launch
+  // cursor must already be past the issuing cluster when a member
+  // executes UGETNEXTWORKID, or the claim would cancel the issuing
+  // CTA itself (or its not-yet-executed peers) instead of the next
+  // unissued cluster.  Members still execute sequentially in rank
+  // order; a .BROADCAST to a peer that has not executed yet is queued
+  // in the cluster state and applied when that peer starts, and a
+  // broadcast from a later rank to an already-departed peer fails
+  // closed (the timing runtime, where cluster CTAs are co-resident,
+  // delivers to any rank).
+  std::map<std::array<uint32_t, 3>, std::shared_ptr<cluster_broadcast_state>>
+      clusters;
   while (!launch.no_more_ctas_to_run()) {
-    const dim3 cta_id = launch.get_next_cta_id();
-    simulator_functional_memory memory(
-        launch, global_memory, image->arch, image->parameter_base,
-        image->parameter_size, image->constant_banks);
-    cta_executor cta(sass_frontend, kernel_name, warp_count, &memory);
-    configure_cta(cta, cta_id, launch.get_cta_dim());
+    const dim3 first_cta = launch.get_next_cta_id();
+    const dim3 cluster_dim = launch.get_cluster_dim();
+    const runtime_detail::cluster_geometry geometry =
+        runtime_detail::cluster_geometry_for(
+            {first_cta.x, first_cta.y, first_cta.z},
+            {cluster_dim.x, cluster_dim.y, cluster_dim.z},
+            launch.is_cluster_launch());
+    if (geometry.size == 0)
+      panic("unsupported SASS cluster dimensions");
+    if (geometry.rank != 0)
+      panic("SASS functional grid cursor is inside a cluster");
+    std::vector<dim3> members;
+    for (uint32_t i = 0; i < geometry.size && !launch.no_more_ctas_to_run();
+         ++i) {
+      members.push_back(launch.get_next_cta_id());
+      launch.increment_cta_id();
+    }
+    if (members.size() != geometry.size)
+      panic("SASS functional grid ends inside a cluster");
+    auto &cluster = clusters[geometry.origin];
+    if (!cluster)
+      cluster = std::make_shared<cluster_broadcast_state>(geometry.size);
 
-    step_result result;
-    do {
-      result = cta.step();
-      if (cta.instructions_executed() > instruction_limit) {
-        std::ostringstream detail;
-        detail << cta_location(cta_id)
-               << " exceeded the SASS instruction limit; warp state:";
-        for (unsigned warp_id = 0; warp_id < cta.warp_count(); ++warp_id) {
-          const warp_state &warp = cta.warp(warp_id);
-          detail << " w" << warp_id << "=pc:0x" << std::hex << warp.pc
-                 << "/mask:0x" << warp.active_mask << std::dec;
-          if (warp.waiting_at_cta_barrier)
-            detail << "/bar:" << warp.cta_barrier_id;
-          if (warp.active_mask != 0) {
-            const unsigned lane =
-                static_cast<unsigned>(__builtin_ctz(warp.active_mask));
-            detail << "/lane:" << lane << "/r0-17:";
-            for (unsigned reg = 0; reg < 18; ++reg)
-              detail << (reg == 0 ? "" : ",") << "0x" << std::hex
-                     << warp.read_register(lane, reg) << std::dec;
-            for (unsigned reg = 0; reg < 18; ++reg) {
-              const uint64_t candidate = warp.read_register(lane, reg);
-              if (!cta.cta_state().mbarrier_initialized(candidate))
-                continue;
-              detail << "/r" << reg << "-mbar:phase="
-                     << cta.cta_state().mbarrier_phase(candidate)
-                     << ",arrivals="
-                     << cta.cta_state().mbarrier_pending_arrivals(candidate)
-                     << ",bytes="
-                     << cta.cta_state().mbarrier_pending_transaction_bytes(
-                            candidate);
+    for (uint32_t rank = 0; rank < geometry.size; ++rank) {
+      const dim3 cta_id = members[rank];
+      simulator_functional_memory memory(
+          launch, global_memory, image->arch, image->parameter_base,
+          image->parameter_size, image->constant_banks);
+      cta_executor cta(sass_frontend, kernel_name, warp_count, &memory);
+      configure_cta(cta, cta_id, launch.get_cta_dim(), launch, cluster, rank);
+      if (!cluster->register_peer(rank, &memory, &cta.cta_state()))
+        panic("cannot register SASS CTA with its cluster broadcast state");
+
+      step_result result;
+      do {
+        result = cta.step();
+        if (cta.instructions_executed() > instruction_limit) {
+          std::ostringstream detail;
+          detail << cta_location(cta_id)
+                 << " exceeded the SASS instruction limit; warp state:";
+          for (unsigned warp_id = 0; warp_id < cta.warp_count(); ++warp_id) {
+            const warp_state &warp = cta.warp(warp_id);
+            detail << " w" << warp_id << "=pc:0x" << std::hex << warp.pc
+                   << "/mask:0x" << warp.active_mask << std::dec;
+            if (warp.waiting_at_cta_barrier)
+              detail << "/bar:" << warp.cta_barrier_id;
+            if (warp.active_mask != 0) {
+              const unsigned lane =
+                  static_cast<unsigned>(__builtin_ctz(warp.active_mask));
+              detail << "/lane:" << lane << "/r0-17:";
+              for (unsigned reg = 0; reg < 18; ++reg)
+                detail << (reg == 0 ? "" : ",") << "0x" << std::hex
+                       << warp.read_register(lane, reg) << std::dec;
+              for (unsigned reg = 0; reg < 18; ++reg) {
+                const uint64_t candidate = warp.read_register(lane, reg);
+                if (!cta.cta_state().mbarrier_initialized(candidate))
+                  continue;
+                detail << "/r" << reg << "-mbar:phase="
+                       << cta.cta_state().mbarrier_phase(candidate)
+                       << ",arrivals="
+                       << cta.cta_state().mbarrier_pending_arrivals(candidate)
+                       << ",bytes="
+                       << cta.cta_state().mbarrier_pending_transaction_bytes(
+                              candidate);
+              }
             }
           }
+          panic(detail.str());
         }
-        panic(detail.str());
-      }
-    } while (result.status == step_status::kAdvanced);
+      } while (result.status == step_status::kAdvanced);
 
-    if (result.status != step_status::kExited) {
-      std::ostringstream error;
-      error << cta_location(cta_id) << " failed after "
-            << cta.instructions_executed()
-            << " SASS instructions: " << result.detail;
-      panic(error.str());
+      if (result.status != step_status::kExited) {
+        std::ostringstream error;
+        error << cta_location(cta_id) << " failed after "
+              << cta.instructions_executed()
+              << " SASS instructions: " << result.detail;
+        panic(error.str());
+      }
+      ++summary.ctas_executed;
+      summary.warps_executed += warp_count;
+      summary.instructions_executed += cta.instructions_executed();
+      if (!cluster->unregister_peer(rank, &memory, &cta.cta_state()))
+        panic("cannot unregister SASS CTA from its cluster broadcast state");
     }
-    ++summary.ctas_executed;
-    summary.warps_executed += warp_count;
-    summary.instructions_executed += cta.instructions_executed();
-    launch.increment_cta_id();
+    clusters.erase(geometry.origin);
   }
   return summary;
 }

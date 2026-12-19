@@ -194,7 +194,7 @@ bool has_destination(const std::string &base) {
          base != "UTMACMDFLUSH" && base != "FENCE" && base != "UTMALDG" &&
          base != "UTMASTG" && base != "UTMAREDG" && base != "UTMAPF" &&
          base != "UBLKCP" && base != "UBLKRED" && base != "LDGSTS" &&
-         base != "LDGDEPBAR";
+         base != "LDGDEPBAR" && base != "UGETNEXTWORKID";
 }
 
 // Native output lists can contain a value and carry/status predicates. Keep
@@ -735,6 +735,23 @@ void classify(const instruction &source, const timing_profile &profile,
     if (info.operation == inst_t::mbarrier_static_info_t::MBARRIER_INVALID)
       panic("unsupported SASS mbarrier timing projection for opcode " +
             source.opcode);
+    target.set_mbarrier_static_info(info);
+  } else if (base == "UGETNEXTWORKID") {
+    if (source.opcode != "UGETNEXTWORKID.SELFCAST" &&
+        source.opcode != "UGETNEXTWORKID.BROADCAST")
+      panic("unsupported SASS cluster-launch-control timing projection for "
+            "opcode " +
+            source.opcode);
+    // The claim completes a 16-byte transaction on the mbarrier operand;
+    // the functional handler records that completion, and the timing
+    // backend consumes it through the mbarrier complete-tx path.  The
+    // response write itself is shared-memory traffic of the same size.
+    target.op = MBARRIER_OP;
+    target.op_pipe = MEM__OP;
+    target.data_size = 16;
+    target.space = memory_space_t(shared_space);
+    inst_t::mbarrier_static_info_t info;
+    info.operation = inst_t::mbarrier_static_info_t::MBARRIER_COMPLETE_TX;
     target.set_mbarrier_static_info(info);
   } else if (base == "UTMACMDFLUSH") {
     target.op = TENSOR_MEMORY_ACCELERATOR_OP;
