@@ -1046,6 +1046,15 @@ void cudaRegisterVarInternal(
     cuda_not_implemented(__my_func__, __LINE__);
 }
 
+// The legacy default stream (0, cudaStreamLegacy) and the per-thread
+// default stream (cudaStreamPerThread) are sentinel values, not
+// CUstream_st objects.  Map them to NULL, which the stream manager
+// services as stream zero, so they are never dereferenced as streams.
+static struct CUstream_st *gpgpusim_stream(cudaStream_t stream) {
+  if ((size_t)(void *)stream <= 2) return NULL;
+  return (struct CUstream_st *)stream;
+}
+
 cudaError_t cudaConfigureCallInternal(dim3 gridDim, dim3 blockDim,
                                       size_t sharedMem, cudaStream_t stream,
                                       gpgpu_context *gpgpu_ctx = NULL) {
@@ -1063,7 +1072,7 @@ cudaError_t cudaConfigureCallInternal(dim3 gridDim, dim3 blockDim,
         gridDim.x, gridDim.y, gridDim.z, blockDim.x, blockDim.y, blockDim.z,
         sharedMem, stream);
   }
-  struct CUstream_st *s = (struct CUstream_st *)stream;
+  struct CUstream_st *s = gpgpusim_stream(stream);
   ctx->api->g_cuda_launch_stack.push_back(
       kernel_config(gridDim, blockDim, sharedMem, s));
   return g_last_cudaError = cudaSuccess;
@@ -1794,7 +1803,10 @@ __host__ cudaError_t CUDARTAPI cudaMemcpyAsyncInternal(
   if (g_debug_execution >= 3) {
     announce_call(__my_func__);
   }
-  struct CUstream_st *s = (struct CUstream_st *)stream;
+  struct CUstream_st *s = gpgpusim_stream(stream);
+  // Initialize before touching g_stream_manager: it is NULL until the
+  // first GPGPUSim_Context call.
+  GPGPUSim_Context(ctx);
   switch (kind) {
     case cudaMemcpyHostToDevice:
       ctx->the_gpgpusim->g_stream_manager->push(
@@ -1809,6 +1821,9 @@ __host__ cudaError_t CUDARTAPI cudaMemcpyAsyncInternal(
           stream_operation((size_t)src, (size_t)dst, count, s));
       break;
     default:
+      printf(
+          "GPGPU-Sim PTX: cudaMemcpyAsync - ERROR : unsupported "
+          "cudaMemcpyKind\n");
       abort();
   }
   return g_last_cudaError = cudaSuccess;
@@ -1870,13 +1885,15 @@ __host__ cudaError_t CUDARTAPI cudaMemsetInternal(
   if (g_debug_execution >= 3) {
     announce_call(__my_func__);
   }
-  CUctx_st *context = GPGPUSim_Context(ctx);
-  gpgpu_t *gpu = context->get_device()->get_gpgpu();
-  gpu->gpu_memset((size_t)mem, c, count);
+  GPGPUSim_Context(ctx);
+  // Queue on stream zero like cudaMemcpyInternal: pushing a stream-zero
+  // operation waits for previously issued work, so the memset cannot be
+  // applied ahead of a kernel still queued on a non-default stream.
+  ctx->the_gpgpusim->g_stream_manager->push(
+      stream_operation((size_t)mem, c, count, NULL));
   return g_last_cudaError = cudaSuccess;
 }
 
-// memset operation is done but i think its not async?
 __host__ cudaError_t CUDARTAPI
 cudaMemsetAsyncInternal(void *mem, int c, size_t count, cudaStream_t stream = 0,
                         gpgpu_context *gpgpu_ctx = NULL) {
@@ -1889,11 +1906,9 @@ cudaMemsetAsyncInternal(void *mem, int c, size_t count, cudaStream_t stream = 0,
   if (g_debug_execution >= 3) {
     announce_call(__my_func__);
   }
-  printf("GPGPU-Sim PTX: WARNING: Asynchronous memset not supported (%s)\n",
-         __my_func__);
-  CUctx_st *context = GPGPUSim_Context(ctx);
-  gpgpu_t *gpu = context->get_device()->get_gpgpu();
-  gpu->gpu_memset((size_t)mem, c, count);
+  GPGPUSim_Context(ctx);
+  ctx->the_gpgpusim->g_stream_manager->push(
+      stream_operation((size_t)mem, c, count, gpgpusim_stream(stream)));
   return g_last_cudaError = cudaSuccess;
 }
 
@@ -2626,6 +2641,8 @@ __host__ cudaError_t CUDARTAPI cudaStreamDestroyInternal(
     announce_call(__my_func__);
   }
 #if (CUDART_VERSION >= 3000)
+  if (!gpgpusim_stream(stream))
+    return g_last_cudaError = cudaErrorInvalidResourceHandle;
   // per-stream synchronization required for application using external
   // libraries without explicit synchronization in the code to avoid the
   // stream_manager from spinning forever to destroy non-empty streams without
@@ -2648,9 +2665,11 @@ __host__ cudaError_t CUDARTAPI cudaStreamSynchronizeInternal(
     announce_call(__my_func__);
   }
 #if (CUDART_VERSION >= 3000)
-  if (stream == NULL) ctx->synchronize();
-  return g_last_cudaError = cudaSuccess;
-  stream->synchronize();
+  GPGPUSim_Context(ctx);
+  if (struct CUstream_st *s = gpgpusim_stream(stream))
+    s->synchronize();
+  else
+    ctx->synchronize();
 #else
   printf(
       "GPGPU-Sim PTX: WARNING: Asynchronous kernel execution not supported "
@@ -2823,7 +2842,7 @@ __host__ cudaError_t CUDARTAPI cudaEventRecordInternal(
   }
   CUevent_st *e = get_event(event);
   if (!e) return g_last_cudaError = cudaErrorUnknown;
-  struct CUstream_st *s = (struct CUstream_st *)stream;
+  struct CUstream_st *s = gpgpusim_stream(stream);
   stream_operation op(e, s);
   e->issue();
   ctx->the_gpgpusim->g_stream_manager->push(op);
@@ -2856,11 +2875,11 @@ __host__ cudaError_t CUDARTAPI cudaStreamWaitEventInternal(
         "before calling cudaStreamWaitEvent.\nNothin    g to be done.\n");
     return g_last_cudaError = cudaSuccess;
   }
-  if (!stream) {
+  if (!gpgpusim_stream(stream)) {
     ctx->the_gpgpusim->g_stream_manager->pushCudaStreamWaitEventToAllStreams(
         e, flags);
   } else {
-    struct CUstream_st *s = (struct CUstream_st *)stream;
+    struct CUstream_st *s = gpgpusim_stream(stream);
     stream_operation op(s, e, flags);
     ctx->the_gpgpusim->g_stream_manager->push(op);
   }
@@ -3252,10 +3271,9 @@ __host__ cudaError_t CUDARTAPI cudaMemset(void *mem, int c, size_t count) {
   return cudaMemsetInternal(mem, c, count);
 }
 
-// memset operation is done but i think its not async?
 __host__ cudaError_t CUDARTAPI cudaMemsetAsync(void *mem, int c, size_t count,
                                                cudaStream_t stream = 0) {
-  return cudaMemsetAsyncInternal(mem, c, count, stream = 0);
+  return cudaMemsetAsyncInternal(mem, c, count, stream);
 }
 
 __host__ cudaError_t CUDARTAPI cudaMemset2D(void *mem, size_t pitch, int c,
@@ -3557,14 +3575,14 @@ __host__ cudaError_t CUDARTAPI cudaStreamQuery(cudaStream_t stream) {
     announce_call(__my_func__);
   }
 #if (CUDART_VERSION >= 3000)
-  if (stream == NULL) {
-    gpgpu_context *ctx = GPGPU_Context();
-    return g_last_cudaError =
-               ctx->the_gpgpusim->g_stream_manager->empty_protected()
-                   ? cudaSuccess
-                   : cudaErrorNotReady;
-  }
-  return g_last_cudaError = stream->empty() ? cudaSuccess : cudaErrorNotReady;
+  gpgpu_context *ctx = GPGPU_Context();
+  GPGPUSim_Context(ctx);
+  if (struct CUstream_st *s = gpgpusim_stream(stream))
+    return g_last_cudaError = s->empty() ? cudaSuccess : cudaErrorNotReady;
+  return g_last_cudaError =
+             ctx->the_gpgpusim->g_stream_manager->empty_protected()
+                 ? cudaSuccess
+                 : cudaErrorNotReady;
 #else
   printf(
       "GPGPU-Sim PTX: WARNING: Asynchronous kernel execution not supported "
@@ -3604,6 +3622,48 @@ __host__ cudaError_t CUDARTAPI cudaStreamWaitEvent(cudaStream_t stream,
                                                    cudaEvent_t event,
                                                    unsigned int flags) {
   return cudaStreamWaitEventInternal(stream, event, flags);
+}
+
+// Per-thread default stream variants emitted for binaries compiled with
+// --default-stream per-thread.  The sentinel stream they may carry is
+// normalized to stream zero by gpgpusim_stream at the entry points above.
+__host__ cudaError_t CUDARTAPI cudaStreamSynchronize_ptsz(
+    cudaStream_t stream) {
+  return cudaStreamSynchronize(stream);
+}
+
+__host__ cudaError_t CUDARTAPI cudaStreamQuery_ptsz(cudaStream_t stream) {
+  return cudaStreamQuery(stream);
+}
+
+__host__ cudaError_t CUDARTAPI cudaMemcpyAsync_ptsz(
+    void *dst, const void *src, size_t count, enum cudaMemcpyKind kind,
+    cudaStream_t stream) {
+  return cudaMemcpyAsync(dst, src, count, kind, stream);
+}
+
+__host__ cudaError_t CUDARTAPI cudaMemsetAsync_ptsz(void *mem, int c,
+                                                    size_t count,
+                                                    cudaStream_t stream) {
+  return cudaMemsetAsync(mem, c, count, stream);
+}
+
+__host__ cudaError_t CUDARTAPI cudaEventRecord_ptsz(cudaEvent_t event,
+                                                    cudaStream_t stream) {
+  return cudaEventRecord(event, stream);
+}
+
+__host__ cudaError_t CUDARTAPI cudaStreamWaitEvent_ptsz(cudaStream_t stream,
+                                                        cudaEvent_t event,
+                                                        unsigned int flags) {
+  return cudaStreamWaitEvent(stream, event, flags);
+}
+
+__host__ cudaError_t CUDARTAPI cudaLaunchKernel_ptsz(
+    const char *hostFun, dim3 gridDim, dim3 blockDim, const void **args,
+    size_t sharedMem, cudaStream_t stream) {
+  return cudaLaunchKernel(hostFun, gridDim, blockDim, args, sharedMem,
+                          stream);
 }
 
 __host__ cudaError_t CUDARTAPI cudaEventQuery(cudaEvent_t event) {
@@ -6799,16 +6859,29 @@ CUresult CUDAAPI cuStreamQuery(CUstream hStream) {
   if (g_debug_execution >= 3) {
     announce_call(__my_func__);
   }
-  printf("WARNING: this function has not been implemented yet %s\n", __my_func__);
-  return CUDA_SUCCESS;
+  // Driver API calls do not overwrite the runtime API last error.
+  cudaError_t saved_error = g_last_cudaError;
+  CUresult result = cudaStreamQuery((cudaStream_t)hStream) == cudaSuccess
+                        ? CUDA_SUCCESS
+                        : CUDA_ERROR_NOT_READY;
+  g_last_cudaError = saved_error;
+  return result;
 }
 
 CUresult CUDAAPI cuStreamSynchronize(CUstream hStream) {
   if (g_debug_execution >= 3) {
     announce_call(__my_func__);
   }
-  printf("WARNING: this function has not been implemented yet %s\n", __my_func__);
-  return CUDA_SUCCESS;
+  // Same per-stream synchronization as the runtime API: returning before
+  // the queued kernel and copies complete lets the host read stale data.
+  // Driver API calls do not overwrite the runtime API last error.
+  cudaError_t saved_error = g_last_cudaError;
+  CUresult result =
+      cudaStreamSynchronizeInternal((cudaStream_t)hStream) == cudaSuccess
+          ? CUDA_SUCCESS
+          : CUDA_ERROR_UNKNOWN;
+  g_last_cudaError = saved_error;
+  return result;
 }
 
 #if CUDART_VERSION >= 4000
@@ -8085,15 +8158,28 @@ CUresult CUDAAPI cuStreamQuery(CUstream hStream) {
   if (g_debug_execution >= 3) {
     announce_call(__my_func__);
   }
-  printf("WARNING: this function has not been implemented yet %s\n", __my_func__);
-  return CUDA_SUCCESS;
+  // Driver API calls do not overwrite the runtime API last error.
+  cudaError_t saved_error = g_last_cudaError;
+  CUresult result = cudaStreamQuery((cudaStream_t)hStream) == cudaSuccess
+                        ? CUDA_SUCCESS
+                        : CUDA_ERROR_NOT_READY;
+  g_last_cudaError = saved_error;
+  return result;
 }
 CUresult CUDAAPI cuStreamSynchronize(CUstream hStream) {
   if (g_debug_execution >= 3) {
     announce_call(__my_func__);
   }
-  printf("WARNING: this function has not been implemented yet %s\n", __my_func__);
-  return CUDA_SUCCESS;
+  // Same per-stream synchronization as the runtime API: returning before
+  // the queued kernel and copies complete lets the host read stale data.
+  // Driver API calls do not overwrite the runtime API last error.
+  cudaError_t saved_error = g_last_cudaError;
+  CUresult result =
+      cudaStreamSynchronizeInternal((cudaStream_t)hStream) == cudaSuccess
+          ? CUDA_SUCCESS
+          : CUDA_ERROR_UNKNOWN;
+  g_last_cudaError = saved_error;
+  return result;
 }
 CUresult CUDAAPI cuEventRecord(CUevent hEvent, CUstream hStream) {
   if (g_debug_execution >= 3) {
@@ -8537,19 +8623,11 @@ extern "C" CUresult CUDAAPI cuStreamAddCallback_ptsz(CUstream hStream,
 }
 
 extern "C" CUresult CUDAAPI cuStreamSynchronize_ptsz(CUstream hStream) {
-  if (g_debug_execution >= 3) {
-    announce_call(__my_func__);
-  }
-  printf("WARNING: this function has not been implemented yet %s\n", __my_func__);
-  return CUDA_SUCCESS;
+  return cuStreamSynchronize(hStream);
 }
 
 extern "C" CUresult CUDAAPI cuStreamQuery_ptsz(CUstream hStream) {
-  if (g_debug_execution >= 3) {
-    announce_call(__my_func__);
-  }
-  printf("WARNING: this function has not been implemented yet %s\n", __my_func__);
-  return CUDA_SUCCESS;
+  return cuStreamQuery(hStream);
 }
 extern "C" CUresult CUDAAPI cuStreamAttachMemAsync_ptsz(CUstream hStream,
                                                         CUdeviceptr dptr,
@@ -8851,7 +8929,7 @@ __host__ cudaError_t CUDARTAPI cudaLaunchKernelExC(
   }
 
   // Push config (with optional cluster metadata) then set up args + launch.
-  struct CUstream_st *s = (struct CUstream_st *)stream;
+  struct CUstream_st *s = gpgpusim_stream(stream);
   kernel_config kcfg(gridDim, blockDim, sharedMem, s);
   if (have_cluster_attr) {
     kcfg.set_cluster_dim(cluster_dim);
