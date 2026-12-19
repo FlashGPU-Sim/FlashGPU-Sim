@@ -1,6 +1,7 @@
 #ifndef FLASH_GPGPU_SIM_TCGEN05_H
 #define FLASH_GPGPU_SIM_TCGEN05_H
 
+#include "tcgen05/cp.h"
 #include "tcgen05/descriptor.h"
 #include "tcgen05/mma.h"
 #include "tcgen05/timing.h"
