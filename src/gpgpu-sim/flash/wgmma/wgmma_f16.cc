@@ -25,19 +25,21 @@ uint16_t packed_f16(const ptx_reg_t &reg, int half_index) {
 } // namespace
 
 void wgmma_m64nXk16_f16_impl(const ptx_instruction *pI, core_t *core,
-                             warp_inst_t &inst) {
+                             warp_inst_t &inst, bool f16_accumulator) {
   constexpr int M = 64;
   constexpr int K = 16;
 
   const operand_info &dst = pI->operand_lookup(0);
   const operand_info &src_a = pI->operand_lookup(1);
   const operand_info &src_b_desc = pI->operand_lookup(2);
-  const operand_info &scale_d_pred = pI->operand_lookup(3);
   int N = pI->get_wgmma_shape_n();
-  if (!dst.is_vector() ||
-      dst.get_vect_nelem() != static_cast<unsigned>(N / 2)) {
-    return;
-  }
+  // f32 accumulator: N/2 registers. f16 accumulator: N/4 f16x2 registers,
+  // each packing the (col, col+1) pair of one m64n8 fragment row.
+  wgmma_require(dst.is_vector() &&
+                    dst.get_vect_nelem() ==
+                        static_cast<unsigned>(f16_accumulator ? N / 4 : N / 2),
+                "f16 accumulator register count must be N/2 (f32) or "
+                "N/4 (f16x2)");
 
   float A_mat[M * K];
   float B_mat[256 * K];
@@ -48,46 +50,14 @@ void wgmma_m64nXk16_f16_impl(const ptx_instruction *pI, core_t *core,
 
   unsigned thread_count = wgmma_thread_count(core, inst);
   ptx_thread_info *representative_thread = wgmma_thread(core, inst, 0);
-  bool a_from_register = src_a.is_vector();
-  int operand_count = static_cast<int>(pI->get_num_operands());
-  int scale_a = 1;
-  int scale_b = 1;
-  int major_a = 0;
-  int major_b = 0;
-
-  if (operand_count > 4) {
-    ptx_reg_t scale = representative_thread->get_operand_value(
-        pI->operand_lookup(4), pI->operand_lookup(4), S32_TYPE,
-        representative_thread, 0);
-    scale_a = scale.s32 == -1 ? -1 : 1;
-  }
-  if (operand_count > 5) {
-    ptx_reg_t scale = representative_thread->get_operand_value(
-        pI->operand_lookup(5), pI->operand_lookup(5), S32_TYPE,
-        representative_thread, 0);
-    scale_b = scale.s32 == -1 ? -1 : 1;
-  }
-  if (a_from_register) {
-    if (operand_count > 6) {
-      ptx_reg_t major = representative_thread->get_operand_value(
-          pI->operand_lookup(6), pI->operand_lookup(6), S32_TYPE,
-          representative_thread, 0);
-      major_b = major.s32;
-    }
-  } else {
-    if (operand_count > 6) {
-      ptx_reg_t major = representative_thread->get_operand_value(
-          pI->operand_lookup(6), pI->operand_lookup(6), S32_TYPE,
-          representative_thread, 0);
-      major_a = major.s32;
-    }
-    if (operand_count > 7) {
-      ptx_reg_t major = representative_thread->get_operand_value(
-          pI->operand_lookup(7), pI->operand_lookup(7), S32_TYPE,
-          representative_thread, 0);
-      major_b = major.s32;
-    }
-  }
+  const wgmma_imm_operands_t imm =
+      wgmma_parse_imm_operands(pI, core, inst, /*has_scale=*/true,
+                               /*has_trans=*/true);
+  const bool a_from_register = imm.a_from_register;
+  const int scale_a = imm.scale_a;
+  const int scale_b = imm.scale_b;
+  const int major_a = imm.major_a;
+  const int major_b = imm.major_b;
 
   ptx_reg_t b_desc_reg = representative_thread->get_operand_value(
       src_b_desc, src_b_desc, U64_TYPE, representative_thread, 0);
@@ -108,8 +78,8 @@ void wgmma_m64nXk16_f16_impl(const ptx_instruction *pI, core_t *core,
   }
 
   if (a_from_register) {
-    if (src_a.get_vect_nelem() != 4)
-      return;
+    wgmma_require(src_a.get_vect_nelem() == 4,
+                  "register A operand must hold 4 packed f16x2 registers");
     for (unsigned thrd = 0; thrd < thread_count; ++thrd) {
       ptx_thread_info *thread = wgmma_thread(core, inst, thrd);
       unsigned lane = wgmma_lane(thread);
@@ -154,26 +124,50 @@ void wgmma_m64nXk16_f16_impl(const ptx_instruction *pI, core_t *core,
   for (unsigned thrd = 0; thrd < thread_count; ++thrd) {
     ptx_thread_info *thread = wgmma_thread(core, inst, thrd);
     unsigned lane = wgmma_lane(thread);
-    unsigned dst_elements = dst.get_vect_nelem();
+    bool include_c = wgmma_include_accumulator(pI, thread);
 
-    ptx_reg_t pred = thread->get_operand_value(scale_d_pred, scale_d_pred,
-                                               PRED_TYPE, thread, 0);
-    bool include_c = (pred.pred & 0x1u) == 0;
+    if (!f16_accumulator) {
+      for (unsigned reg = 0; reg < dst.get_vect_nelem(); ++reg) {
+        int row = 0;
+        int col = 0;
+        wgmma_m64nX_accumulator_coord(lane, static_cast<int>(reg), row, col);
 
-    for (unsigned reg = 0; reg < dst_elements; ++reg) {
-      ptx_reg_t c_reg = thread->get_reg(dst.vec_symbol(reg));
-      int row = 0;
-      int col_in_tile = 0;
-      wgmma_m64n8_accumulator_coord(lane, reg % 4, row, col_in_tile);
-      int col = static_cast<int>((reg / 4) * 8) + col_in_tile;
+        float product = 0.0f;
+        for (int k = 0; k < K; ++k)
+          product += A_mat[row * K + k] * B_mat[col * K + k];
 
-      float product = 0.0f;
-      for (int k = 0; k < K; ++k)
-        product += A_mat[row * K + k] * B_mat[col * K + k];
+        ptx_reg_t d_reg;
+        d_reg.f32 =
+            product +
+            (include_c ? thread->get_reg(dst.vec_symbol(reg)).f32 : 0.0f);
+        thread->set_reg(dst.vec_symbol(reg), d_reg);
+      }
+    } else {
+      // Each destination register packs two adjacent columns of the same
+      // fragment row: low half = even column, high half = odd column.
+      for (unsigned reg = 0; reg < dst.get_vect_nelem(); ++reg) {
+        ptx_reg_t c_reg = thread->get_reg(dst.vec_symbol(reg));
+        uint32_t packed = 0;
+        for (int half = 0; half < 2; ++half) {
+          int row = 0;
+          int col = 0;
+          wgmma_m64nX_accumulator_coord(
+              lane, static_cast<int>((reg / 2) * 4 + (reg % 2) * 2 + half), row,
+              col);
 
-      ptx_reg_t d_reg;
-      d_reg.f32 = product + (include_c ? c_reg.f32 : 0.0f);
-      thread->set_reg(dst.vec_symbol(reg), d_reg);
+          float product = 0.0f;
+          for (int k = 0; k < K; ++k)
+            product += A_mat[row * K + k] * B_mat[col * K + k];
+
+          float c_value =
+              include_c ? mma_f16_to_f32(packed_f16(c_reg, half)) : 0.0f;
+          packed |= static_cast<uint32_t>(mma_f32_to_f16(product + c_value))
+                    << (half * 16);
+        }
+        ptx_reg_t d_reg;
+        d_reg.u32 = packed;
+        thread->set_reg(dst.vec_symbol(reg), d_reg);
+      }
     }
   }
 }
