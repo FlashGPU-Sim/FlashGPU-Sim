@@ -71,6 +71,7 @@ the flash defaults, with DSM off.
 | Config | Role |
 | --- | --- |
 | `SM90_H200` | H200 packing for calibration. DSM and remote mbarrier are on. Not a default CI config. |
+| `SM100_B200` | 148 SMs in the measured B200 cluster-visible GPC skyline (20,20,20,18,18,18,18,10,2,2,2). DSM and remote mbarrier are on with default transport parameters. |
 
 
 The separate [SM120_RTX5090_SASS_FRONTEND](SM120_RTX5090_SASS_FRONTEND/README.md)
