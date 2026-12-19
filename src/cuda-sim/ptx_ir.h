@@ -1324,6 +1324,8 @@ class ptx_instruction : public warp_inst_t {
 
   bool has_memory_read() const {
     if (m_opcode == PREFETCH_OP || m_opcode == PREFETCHU_OP) return false;
+    // createpolicy.range names an address range; it does not load from it.
+    if (m_opcode == CREATEPOLICY_OP) return false;
     if (m_opcode == LD_OP || m_opcode == LDU_OP || m_opcode == TEX_OP ||
         m_opcode == MMA_LD_OP)
       return true;

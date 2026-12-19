@@ -640,6 +640,8 @@ void ptx_recognizer::add_scalar_type_spec(int type_spec) {
     case U32_TYPE:
     case F32_TYPE:
     case TF32_TYPE:
+    case F16X2_TYPE:
+    case BF16X2_TYPE:
       g_size = 4;
       break;
     case F32X2_TYPE:
@@ -668,8 +670,9 @@ void ptx_recognizer::add_scalar_type_spec(int type_spec) {
             (g_opcode == FMA_OP) ||
             (g_opcode == WGMMA_MMA_ASYNC_OP) ||
             (g_opcode == WGMMA_MMA_ASYNC_SP_OP) ||
-            (g_opcode == DP4A_OP) || (g_opcode == VMIN_OP) || (g_opcode == VMAX_OP),
-        "only cvt, set, slct, tex, mma, fma, wgmma, vmin, vmax and dp4a can have "
+            (g_opcode == DP4A_OP) || (g_opcode == DP2A_OP) ||
+            (g_opcode == VMIN_OP) || (g_opcode == VMAX_OP),
+        "only cvt, set, slct, tex, mma, fma, wgmma, vmin, vmax, dp2a and dp4a can have "
         "more than one type specifier.");
   }
   g_scalar_type_spec = type_spec;
@@ -874,7 +877,8 @@ bool is_integer_scalar_type(int type) {
 
 bool is_float_scalar_type(int type) {
   return type == F16_TYPE || type == F32_TYPE || type == F64_TYPE ||
-         type == FF64_TYPE || type == BF16_TYPE || type == TF32_TYPE;
+         type == FF64_TYPE || type == BF16_TYPE || type == TF32_TYPE ||
+         type == F16X2_TYPE || type == BF16X2_TYPE;
 }
 
 unsigned scalar_type_bits(int type) {
