@@ -289,6 +289,16 @@ bool symbol_table::add_function_decl(const char *name, int entry_point,
   return prior_decl;
 }
 
+std::vector<std::string> symbol_table::entry_function_names() const {
+  std::vector<std::string> names;
+  for (const auto &kv : m_function_info_lookup) {
+    if (kv.second && kv.second->is_entry_point()) names.push_back(kv.first);
+  }
+  std::sort(names.begin(), names.end());
+  names.erase(std::unique(names.begin(), names.end()), names.end());
+  return names;
+}
+
 function_info *symbol_table::lookup_function(std::string name) {
   std::string key = std::string(name);
   std::map<std::string, function_info *>::iterator it =

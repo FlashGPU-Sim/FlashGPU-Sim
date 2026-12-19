@@ -361,6 +361,9 @@ class symbol_table {
                          function_info **func_info,
                          symbol_table **symbol_table);
   function_info *lookup_function(std::string name);
+  // Names of entry-point (.entry) functions defined in this table,
+  // sorted by name. Used by cuLibraryGetKernelCount/EnumerateKernels.
+  std::vector<std::string> entry_function_names() const;
   type_info *add_type(memory_space_t space_spec, int scalar_type_spec,
                       int vector_spec, int alignment_spec, int extern_spec);
   type_info *add_type(function_info *func);
