@@ -184,6 +184,7 @@ class ptx_recognizer;
 %token GEOM_MODIFIER_3D
 %token SAT_OPTION
 %token SATFINITE_OPTION
+%token RELU_OPTION
 %token FTZ_OPTION
 %token NEG_OPTION
 %token SYNC_OPTION
@@ -674,6 +675,7 @@ option: type_spec
 	| GEOM_MODIFIER_3D { recognizer->add_option(GEOM_MODIFIER_3D); }
 	| SAT_OPTION { recognizer->add_option(SAT_OPTION); }
 	| SATFINITE_OPTION { recognizer->add_option(SATFINITE_OPTION); recognizer->add_wgmma_option(SATFINITE_OPTION); }
+	| RELU_OPTION { recognizer->add_option(RELU_OPTION); }
 	| WGMMA_SHAPE { recognizer->add_wgmma_option($1); }
 	| FTZ_OPTION { recognizer->add_option(FTZ_OPTION); }
 	| NEG_OPTION { recognizer->add_option(NEG_OPTION); }
