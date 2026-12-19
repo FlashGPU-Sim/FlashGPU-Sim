@@ -518,6 +518,58 @@ void wgmma_m64n8_accumulator_coord(unsigned lane, int reg, int &row, int &col) {
   col = 2 * tid_mma_col + reg_col;
 }
 
+void wgmma_m64nX_accumulator_coord(unsigned lane, int reg, int &row, int &col) {
+  int col_in_tile = 0;
+  wgmma_m64n8_accumulator_coord(lane, reg % 4, row, col_in_tile);
+  col = (reg / 4) * 8 + col_in_tile;
+}
+
+void wgmma_require(bool condition, const char *what) {
+  if (condition)
+    return;
+  fprintf(stderr, "GPGPU-Sim: ERROR - malformed WGMMA instruction: %s\n", what);
+  fflush(stderr);
+  std::abort();
+}
+
+bool wgmma_include_accumulator(const ptx_instruction *pI,
+                               ptx_thread_info *thread) {
+  const operand_info &scale_d_pred = pI->operand_lookup(3);
+  ptx_reg_t pred = thread->get_operand_value(scale_d_pred, scale_d_pred,
+                                             PRED_TYPE, thread, 0);
+  // PTXPlus predicate convention: 0 = true, 1 = false.
+  return (pred.pred & 0x1u) == 0;
+}
+
+wgmma_imm_operands_t wgmma_parse_imm_operands(const ptx_instruction *pI,
+                                              core_t *core, warp_inst_t &inst,
+                                              bool has_scale, bool has_trans) {
+  wgmma_imm_operands_t result;
+  result.a_from_register = pI->operand_lookup(1).is_vector();
+  ptx_thread_info *thread = wgmma_thread(core, inst, 0);
+  const int operand_count = static_cast<int>(pI->get_num_operands());
+  auto imm_at = [&](int index) {
+    ptx_reg_t value = thread->get_operand_value(pI->operand_lookup(index),
+                                                pI->operand_lookup(index),
+                                                S32_TYPE, thread, 0);
+    return value.s32;
+  };
+  int index = 4;
+  if (has_scale) {
+    if (index < operand_count)
+      result.scale_a = imm_at(index++) == -1 ? -1 : 1;
+    if (index < operand_count)
+      result.scale_b = imm_at(index++) == -1 ? -1 : 1;
+  }
+  if (has_trans) {
+    if (!result.a_from_register && index < operand_count)
+      result.major_a = imm_at(index++) != 0 ? 1 : 0;
+    if (index < operand_count)
+      result.major_b = imm_at(index++) != 0 ? 1 : 0;
+  }
+  return result;
+}
+
 void tensor_wgmma_impl(const ptx_instruction *pI, core_t *core,
                        warp_inst_t &inst) {
   if (pI->is_wgmma_sparse()) {
@@ -527,49 +579,48 @@ void tensor_wgmma_impl(const ptx_instruction *pI, core_t *core,
   int accumulator_type = wgmma_scalar_type_at(pI, 0, F32_TYPE);
   int a_type = wgmma_scalar_type_at(pI, 1, F16_TYPE);
   int b_type = wgmma_scalar_type_at(pI, 2, a_type);
+  const int n = pI->get_wgmma_shape_n();
+  const int k = pI->get_wgmma_shape_k();
+  // Dense WGMMA shapes are m64nN with N = 8..256 in steps of 8; K is fixed
+  // by the input type family.
+  const bool wide_n = n >= 8 && n <= 256 && (n % 8) == 0;
 
-  if (accumulator_type == F32_TYPE && a_type == F16_TYPE &&
-      b_type == F16_TYPE && pI->get_wgmma_shape_n() >= 8 &&
-      pI->get_wgmma_shape_n() <= 256 && (pI->get_wgmma_shape_n() % 8) == 0 &&
-      pI->get_wgmma_shape_k() == 16) {
-    wgmma_m64nXk16_f16_impl(pI, core, inst);
+  if (wide_n && k == 16 && a_type == F16_TYPE && b_type == F16_TYPE &&
+      (accumulator_type == F32_TYPE || accumulator_type == F16_TYPE)) {
+    wgmma_m64nXk16_f16_impl(pI, core, inst, accumulator_type == F16_TYPE);
     return;
   }
 
-  if (accumulator_type == F32_TYPE && a_type == BF16_TYPE &&
-      b_type == BF16_TYPE && pI->get_wgmma_shape_n() == 8 &&
-      pI->get_wgmma_shape_k() == 16) {
-    wgmma_m64n8k16_bf16_impl(pI, core, inst);
+  if (wide_n && k == 16 && accumulator_type == F32_TYPE &&
+      a_type == BF16_TYPE && b_type == BF16_TYPE) {
+    wgmma_m64nXk16_bf16_impl(pI, core, inst);
     return;
   }
 
-  if (accumulator_type == F32_TYPE && a_type == TF32_TYPE &&
-      b_type == TF32_TYPE && pI->get_wgmma_shape_n() == 8 &&
-      pI->get_wgmma_shape_k() == 8) {
-    wgmma_m64n8k8_tf32_impl(pI, core, inst);
+  if (wide_n && k == 8 && accumulator_type == F32_TYPE && a_type == TF32_TYPE &&
+      b_type == TF32_TYPE) {
+    wgmma_m64nXk8_tf32_impl(pI, core, inst);
     return;
   }
 
-  if (accumulator_type == F32_TYPE &&
+  if (wide_n && k == 32 && accumulator_type == F32_TYPE &&
       (a_type == E4M3_TYPE || a_type == E5M2_TYPE) &&
-      (b_type == E4M3_TYPE || b_type == E5M2_TYPE) &&
-      pI->get_wgmma_shape_n() == 8 && pI->get_wgmma_shape_k() == 32) {
-    wgmma_m64n8k32_fp8_impl(pI, core, inst, a_type == E4M3_TYPE,
+      (b_type == E4M3_TYPE || b_type == E5M2_TYPE)) {
+    wgmma_m64nXk32_fp8_impl(pI, core, inst, a_type == E4M3_TYPE,
                             b_type == E4M3_TYPE);
     return;
   }
 
-  if (accumulator_type == S32_TYPE &&
+  if (wide_n && k == 32 && accumulator_type == S32_TYPE &&
       (a_type == S8_TYPE || a_type == U8_TYPE) &&
-      (b_type == S8_TYPE || b_type == U8_TYPE) &&
-      pI->get_wgmma_shape_n() == 8 && pI->get_wgmma_shape_k() == 32) {
-    wgmma_m64n8k32_int8_impl(pI, core, inst, a_type == S8_TYPE,
+      (b_type == S8_TYPE || b_type == U8_TYPE)) {
+    wgmma_m64nXk32_int8_impl(pI, core, inst, a_type == S8_TYPE,
                              b_type == S8_TYPE);
     return;
   }
 
   if (accumulator_type == S32_TYPE && a_type == B1_TYPE && b_type == B1_TYPE &&
-      pI->get_wgmma_shape_n() == 8 && pI->get_wgmma_shape_k() == 256) {
+      n == 8 && k == 256) {
     wgmma_m64n8k256_b1_impl(pI, core, inst);
     return;
   }
@@ -577,8 +628,7 @@ void tensor_wgmma_impl(const ptx_instruction *pI, core_t *core,
   fprintf(stderr,
           "GPGPU-Sim: ERROR - unsupported WGMMA variant "
           "m64n%dk%d type tuple (%d, %d, %d)\n",
-          pI->get_wgmma_shape_n(), pI->get_wgmma_shape_k(), accumulator_type,
-          a_type, b_type);
+          n, k, accumulator_type, a_type, b_type);
   assert(0 && "unsupported WGMMA variant");
   std::abort();
 }

@@ -32,6 +32,13 @@ Uniform-input cases compare every accumulator register with the same CPU
 reference. The data-type cases also exercise their respective operand formats
 and accumulation behavior.
 
+`wgmma_wide_n_test.cu` covers wide shapes (`m64nN`, N = 8..256) for the
+dense f16/bf16/tf32/fp8/int8 families: register and descriptor A operands,
+`imm-scale-a`/`imm-scale-b` negation, f16/bf16 transpose (MN-major)
+layouts, the f16 accumulator form, and integer `.satfinite` saturation vs
+wraparound overflow. BF16 register-A is swept over every N; the other
+families use representative widths plus descriptor-A cases.
+
 ## Running On Hopper
 
 WGMMA requires an architecture-accelerated Hopper build. From `tests/`:
