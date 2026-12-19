@@ -63,6 +63,54 @@ See the [RTX 5090 model notes](SM120_RTX5090/README.md) for assumptions and limi
 All three configuration directories include `sass_primary_hints.rules` and
 enable SASS-guided PTX reordering.
 
+### Derived Hopper/Blackwell product configs
+
+These start from the calibrated config named in each directory's README and
+change only SM count, modeled memory channels/clocks where noted, and the
+reported device identity below. Timing is retained from the base config;
+none is a separate timing calibration.
+
+| Config | Product | SMs | Memory | Reported boost |
+| --- | --- | ---: | --- | ---: |
+| `SM90_H200_SXM` | H200 SXM | 132 | 141 GiB HBM3e | 1980 MHz |
+| `SM90_H100_NVL` | H100 NVL | 132 | 94 GiB HBM3 | 1785 MHz |
+| `SM90_H100_PCIE` | H100 PCIe | 114 | 80 GiB HBM2e | 1755 MHz |
+| `SM100_GB200` | GB200 | 152 | 186 GiB HBM3e | 2062 MHz |
+
+`SM90_H100` is H100 SXM (132 SMs, 80 GiB, boost 1980 MHz), `SM90_H200` is
+H200 NVL (132 SMs, 141 GiB, boost/memory 1785/3201 MHz), and `SM100_B200`
+is B200 HGX (148 SMs, 180 GiB, boost 1965 MHz).
+
+### Reported device identity
+
+`cudaDeviceProp`, `cudaDeviceGetAttribute`, the driver API, and
+`cudaMemGetInfo` report the product a config models, independently of the
+timing model. Reported capacity is nominal (for example 80 GiB), not
+driver-reserved usable bytes, and reported L2/bus width can differ from
+modeled geometry: H200 NVL reports the driver-visible 6144-bit bus and
+60 MiB L2 while timing models 94 channels (6016 bits, 58.75 MiB of L2
+slices). Likewise `clockRate` is the product boost clock, not the modeled
+core clock in `-gpgpu_clock_domains`.
+
+| Option | Meaning |
+| --- | --- |
+| `-gpgpu_device_name` | Reported device name; empty uses the simulator version string |
+| `-gpgpu_device_total_global_mem_bytes` | Reported `totalGlobalMem`; `0` keeps the legacy 2 GiB |
+| `-gpgpu_device_l2_cache_size_bytes` | Reported `l2CacheSize`; `0` is unset |
+| `-gpgpu_device_memory_bus_width_bits` | Reported `memoryBusWidth`; `0` is unset |
+| `-gpgpu_device_memory_clock_khz` | Reported `memoryClockRate`; `0` uses the modeled DRAM clock |
+| `-gpgpu_device_boost_clock_khz` | Reported `clockRate`; `0` uses the modeled core clock |
+| `-gpgpu_device_max_blocks_per_sm` | Reported `maxBlocksPerMultiProcessor`; `0` uses `-gpgpu_shader_cta` |
+
+`totalConstMem` is always 64 KiB. Reported
+`maxBlocksPerMultiProcessor` is 32 for the Hopper/Blackwell products above;
+the modeled resident-CTA limit remains `-gpgpu_shader_cta` (24 in
+`SM90_H100`/`SM100_B200`, 32 in `SM90_H200`), so occupancy can still be
+modeled below the reported architectural limit. The cluster-visible SM skylines for
+H100 SXM (`18,18,16,16,16,16,16,8,2,2,2,2`) and B200 HGX
+(`20,20,20,18,18,18,18,10,2,2,2`) are handled by the DSM topology work
+(PRs #116 and #99) and are not duplicated in these configs.
+
 ### Cluster and DSM presets
 
 Design: `docs/cluster_noc/README.md`. `SM120_RTX5090` and `SM90_H100` stay

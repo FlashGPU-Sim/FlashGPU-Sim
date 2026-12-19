@@ -503,6 +503,30 @@ class gpgpu_sim_config : public power_config,
     m_valid = true;
   }
   unsigned get_core_freq() const { return core_freq; }
+  // Reported device identity/capacity (cudaDeviceProp). These describe the
+  // product a config models and are deliberately separate from the timing
+  // model: e.g. H200 NVL reports the driver-visible 6144-bit bus and 60 MiB
+  // L2 while timing uses 94 modeled 64-bit channels (6016 bits, 58.75 MiB
+  // of L2 slices). Zero means unset; callers fall back to legacy/model values.
+  const char *device_name() const { return gpgpu_device_name; }
+  unsigned long long device_total_global_mem_bytes() const {
+    return gpgpu_device_total_global_mem_bytes;
+  }
+  unsigned long long device_l2_cache_size_bytes() const {
+    return gpgpu_device_l2_cache_size_bytes;
+  }
+  unsigned device_memory_bus_width_bits() const {
+    return gpgpu_device_memory_bus_width_bits;
+  }
+  unsigned device_memory_clock_khz() const {
+    return gpgpu_device_memory_clock_khz;
+  }
+  unsigned device_boost_clock_khz() const {
+    return gpgpu_device_boost_clock_khz;
+  }
+  unsigned device_max_blocks_per_sm() const {
+    return gpgpu_device_max_blocks_per_sm;
+  }
   double get_l2_freq() const { return l2_freq; }
   unsigned num_shader() const { return m_shader_config.num_shader(); }
   unsigned num_cluster() const { return m_shader_config.n_simt_clusters; }
@@ -581,6 +605,14 @@ class gpgpu_sim_config : public power_config,
   // gpu compute capability options
   unsigned int gpgpu_compute_capability_major;
   unsigned int gpgpu_compute_capability_minor;
+  // Reported device identity/capacity; see accessors above.
+  char *gpgpu_device_name;
+  unsigned long long gpgpu_device_total_global_mem_bytes;
+  unsigned long long gpgpu_device_l2_cache_size_bytes;
+  unsigned int gpgpu_device_memory_bus_width_bits;
+  unsigned int gpgpu_device_memory_clock_khz;
+  unsigned int gpgpu_device_boost_clock_khz;
+  unsigned int gpgpu_device_max_blocks_per_sm;
   unsigned long long liveness_message_freq;
 
   friend class gpgpu_sim;
@@ -678,6 +710,11 @@ class gpgpu_sim : public gpgpu_t {
   int num_registers_per_block() const;
   int wrp_size() const;
   int shader_clock() const;
+  // Reported boost clock in kHz (cudaDeviceProp.clockRate); falls back to
+  // the modeled core clock when the config does not set a boost clock.
+  int device_boost_clock_khz() const;
+  int device_memory_clock_khz() const;
+  int max_blocks_per_sm() const;
   int max_cta_per_core() const;
   int get_max_cta(const kernel_info_t &k) const;
   const struct cudaDeviceProp *get_prop() const;
