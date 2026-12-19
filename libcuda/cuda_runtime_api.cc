@@ -8591,6 +8591,54 @@ extern "C" CUresult CUDAAPI cuMemPrefetchAsync_ptsz(CUdeviceptr devPtr,
   return CUDA_SUCCESS;
 }
 
+// ---------------------------------------------------------------------------
+// CUDA user objects (cudaUserObjectCreate/Retain/Release and the graph
+// retain/release forms). Reference counting is exact: the destroy callback
+// runs once, when the count reaches zero, after synchronizing the device
+// unless cudaUserObjectNoDestructorSync was given. Graph-held references
+// are tracked per graph handle so cudaGraphReleaseUserObject cannot release
+// more references than the graph retained.
+// ---------------------------------------------------------------------------
+namespace {
+struct UserObjectState {
+  void *ptr = nullptr;
+  cudaHostFn_t destroy = nullptr;
+  unsigned int refcount = 0;
+  unsigned int flags = 0;
+  bool destroyed = false;
+};
+std::map<cudaUserObject_t, UserObjectState *> &user_object_registry() {
+  static std::map<cudaUserObject_t, UserObjectState *> registry;
+  return registry;
+}
+std::map<std::pair<cudaGraph_t, cudaUserObject_t>, unsigned int> &
+graph_user_object_refs() {
+  static std::map<std::pair<cudaGraph_t, cudaUserObject_t>, unsigned int>
+      refs;
+  return refs;
+}
+UserObjectState *user_object_state(cudaUserObject_t object) {
+  auto it = user_object_registry().find(object);
+  if (it == user_object_registry().end() || it->second->destroyed)
+    return nullptr;
+  return it->second;
+}
+cudaError_t user_object_release_refs(UserObjectState *state,
+                                     unsigned int count) {
+  if (count > state->refcount) return cudaErrorInvalidValue;
+  state->refcount -= count;
+  if (state->refcount == 0) {
+    state->destroyed = true;
+    if (!(state->flags & cudaUserObjectNoDestructorSync)) {
+      gpgpu_context *ctx = GPGPU_Context();
+      if (ctx) ctx->synchronize();
+    }
+    if (state->destroy) state->destroy(state->ptr);
+  }
+  return cudaSuccess;
+}
+}  // namespace
+
 extern "C" {
 
 #define cuda_error_not_impl \
@@ -8694,7 +8742,69 @@ __host__ cudaError_t CUDARTAPI cudaGraphNodeGetDependencies(
 __host__ cudaError_t CUDARTAPI cudaUserObjectCreate(
     cudaUserObject_t *object_out, void *ptr, cudaHostFn_t destroy,
     unsigned int initialRefcount, unsigned int flags) {
-  cuda_error_not_impl;
+  if (g_debug_execution >= 3) announce_call(__my_func__);
+  if (!object_out) return g_last_cudaError = cudaErrorInvalidValue;
+  if (flags & ~cudaUserObjectNoDestructorSync)
+    return g_last_cudaError = cudaErrorInvalidValue;
+  UserObjectState *state = new UserObjectState();
+  state->ptr = ptr;
+  state->destroy = destroy;
+  state->refcount = initialRefcount;
+  state->flags = flags;
+  cudaUserObject_t handle = reinterpret_cast<cudaUserObject_t>(state);
+  user_object_registry()[handle] = state;
+  *object_out = handle;
+  if (initialRefcount == 0) {
+    // A zero initial count destroys the object immediately.
+    cudaError_t err = user_object_release_refs(state, 0);
+    if (err != cudaSuccess) return g_last_cudaError = err;
+  }
+  return g_last_cudaError = cudaSuccess;
+}
+
+__host__ cudaError_t CUDARTAPI cudaUserObjectRetain(cudaUserObject_t object,
+                                                    unsigned int count) {
+  if (g_debug_execution >= 3) announce_call(__my_func__);
+  UserObjectState *state = user_object_state(object);
+  if (!state) return g_last_cudaError = cudaErrorInvalidValue;
+  state->refcount += count;
+  return g_last_cudaError = cudaSuccess;
+}
+
+__host__ cudaError_t CUDARTAPI cudaUserObjectRelease(cudaUserObject_t object,
+                                                     unsigned int count) {
+  if (g_debug_execution >= 3) announce_call(__my_func__);
+  UserObjectState *state = user_object_state(object);
+  if (!state) return g_last_cudaError = cudaErrorInvalidValue;
+  return g_last_cudaError = user_object_release_refs(state, count);
+}
+
+__host__ cudaError_t CUDARTAPI cudaGraphRetainUserObject(
+    cudaGraph_t graph, cudaUserObject_t object, unsigned int count,
+    unsigned int flags) {
+  if (g_debug_execution >= 3) announce_call(__my_func__);
+  if (!graph) return g_last_cudaError = cudaErrorInvalidValue;
+  if (flags & ~cudaGraphUserObjectMove)
+    return g_last_cudaError = cudaErrorInvalidValue;
+  UserObjectState *state = user_object_state(object);
+  if (!state) return g_last_cudaError = cudaErrorInvalidValue;
+  if (!(flags & cudaGraphUserObjectMove)) state->refcount += count;
+  graph_user_object_refs()[{graph, object}] += count;
+  return g_last_cudaError = cudaSuccess;
+}
+
+__host__ cudaError_t CUDARTAPI cudaGraphReleaseUserObject(
+    cudaGraph_t graph, cudaUserObject_t object, unsigned int count) {
+  if (g_debug_execution >= 3) announce_call(__my_func__);
+  if (!graph) return g_last_cudaError = cudaErrorInvalidValue;
+  UserObjectState *state = user_object_state(object);
+  if (!state) return g_last_cudaError = cudaErrorInvalidValue;
+  auto it = graph_user_object_refs().find({graph, object});
+  if (it == graph_user_object_refs().end() || count > it->second)
+    return g_last_cudaError = cudaErrorInvalidValue;
+  it->second -= count;
+  if (it->second == 0) graph_user_object_refs().erase(it);
+  return g_last_cudaError = user_object_release_refs(state, count);
 }
 
 typedef void (CUDART_CB *cudaStreamCallback_t)(cudaStream_t stream, cudaError_t status, void *userData);
