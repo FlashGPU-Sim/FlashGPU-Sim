@@ -2597,6 +2597,12 @@ void call_impl(const ptx_instruction *pI, ptx_thread_info *thread) {
     target_func->gpgpu_ctx->device_runtime->gpgpusim_cuda_streamCreateWithFlags(
         pI, thread, target_func);
     return;
+  } else if (fname == "cudaGraphSetConditional") {
+    // Device-side conditional graph node control: an extern PTX function
+    // with no body, like the CDP runtime calls above.
+    target_func->gpgpu_ctx->device_runtime->gpgpusim_cuda_graphSetConditional(
+        pI, thread, target_func);
+    return;
   }
 #endif
 

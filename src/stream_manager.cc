@@ -31,6 +31,7 @@
 #include "cuda-sim/cuda-sim.h"
 #include "gpgpu-sim/gpu-sim.h"
 #include "gpgpusim_entrypoint.h"
+#include <vector>
 
 unsigned CUstream_st::sm_next_stream_uid = 0;
 
@@ -195,6 +196,35 @@ bool stream_operation::do_operation(gpgpu_sim *gpu) {
       m_event->update(gpu->gpu_tot_sim_cycle + gpu->gpu_sim_cycle, wallclock);
       m_stream->record_next_done();
     } break;
+    case stream_memset: {
+      if (g_debug_execution >= 3) printf("memset\n");
+      if (m_memset_element_size == 1) {
+        gpu->gpu_memset(m_device_address_dst, m_memset_value, m_cnt);
+      } else {
+        // Repeating 2/4-byte pattern (cudaGraph memset node elementSize).
+        std::vector<unsigned char> pattern(m_cnt);
+        for (size_t i = 0; i < m_cnt; i++)
+          pattern[i] = (unsigned char)(m_memset_value >>
+                                       (8 * (i % m_memset_element_size)));
+        if (m_cnt)
+          gpu->memcpy_to_gpu(m_device_address_dst, pattern.data(), m_cnt);
+      }
+      m_stream->record_next_done();
+    } break;
+    case stream_host_func: {
+      if (g_debug_execution >= 3) printf("host function\n");
+      // Runs on the simulation thread in stream order.  As with real CUDA,
+      // the callback must not call synchronizing CUDA APIs.
+      if (m_host_is_callback) {
+        typedef void (*callback_t)(struct CUstream_st *, int, void *);
+        ((callback_t)m_host_fn)(m_stream, 0 /*cudaSuccess*/,
+                                m_host_user_data);
+      } else {
+        typedef void (*host_fn_t)(void *);
+        ((host_fn_t)m_host_fn)(m_host_user_data);
+      }
+      m_stream->record_next_done();
+    } break;
     case stream_wait_event:
       // only allows next op to go if event is done
       // otherwise stays in the stream queue
@@ -237,6 +267,15 @@ void stream_operation::print(FILE *fp) const {
       break;
     case stream_memcpy_from_symbol:
       fprintf(fp, "memcpy from symbol");
+      break;
+    case stream_memset:
+      fprintf(fp, "memset");
+      break;
+    case stream_host_func:
+      fprintf(fp, "host function");
+      break;
+    case stream_wait_event:
+      fprintf(fp, "wait event");
       break;
     case stream_no_op:
       fprintf(fp, "no-op");
