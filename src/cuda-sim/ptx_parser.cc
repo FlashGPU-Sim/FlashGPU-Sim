@@ -668,8 +668,12 @@ void ptx_recognizer::add_scalar_type_spec(int type_spec) {
             (g_opcode == FMA_OP) ||
             (g_opcode == WGMMA_MMA_ASYNC_OP) ||
             (g_opcode == WGMMA_MMA_ASYNC_SP_OP) ||
-            (g_opcode == DP4A_OP) || (g_opcode == VMIN_OP) || (g_opcode == VMAX_OP),
-        "only cvt, set, slct, tex, mma, fma, wgmma, vmin, vmax and dp4a can have "
+            (g_opcode == DP4A_OP) || (g_opcode == VMIN_OP) || (g_opcode == VMAX_OP) ||
+            (g_opcode == VADD_OP) || (g_opcode == VSUB_OP) ||
+            (g_opcode == VABSDIFF_OP) || (g_opcode == VMAD_OP) ||
+            (g_opcode == VSET_OP) || (g_opcode == VSHL_OP) ||
+            (g_opcode == VSHR_OP),
+        "only cvt, set, slct, tex, mma, fma, wgmma, video ops and dp4a can have "
         "more than one type specifier.");
   }
   g_scalar_type_spec = type_spec;

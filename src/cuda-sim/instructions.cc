@@ -223,8 +223,17 @@ ptx_reg_t srcOperandModifiers(ptx_reg_t opData, operand_info opInfo,
                               operand_info dstInfo, unsigned type,
                               ptx_thread_info *thread);
 
-void video_mem_instruction(const ptx_instruction *pI, ptx_thread_info *thread,
-                           int op_code);
+static bool ptx_has_option(const ptx_instruction *pI, int option) {
+  for (int opt : pI->get_options())
+    if (opt == option) return true;
+  return false;
+}
+
+// .cc forms write the PTX condition-code carry; other forms leave it alone.
+static void ptx_write_carry_if_cc(const ptx_instruction *pI,
+                                  ptx_thread_info *thread, int carry) {
+  if (ptx_has_option(pI, EXTP_OPTION)) thread->set_carry_flag(carry != 0);
+}
 
 void sign_extend(ptx_reg_t &data, unsigned src_size, const operand_info &dst);
 
@@ -1228,7 +1237,8 @@ void add_impl(const ptx_instruction *pI, ptx_thread_info *thread) {
       carry = (data.u64 & 0x100000000) >> 32;
       break;
     case S64_TYPE:
-      data.s64 = src1_data.s64 + src2_data.s64;
+      data.u64 = src1_data.u64 + src2_data.u64;
+      carry = (data.u64 < src1_data.u64) ? 1 : 0;
       break;
     case U8_TYPE:
       data.u64 = (src1_data.u64 & 0xFF) + (src2_data.u64 & 0xFF);
@@ -1244,6 +1254,7 @@ void add_impl(const ptx_instruction *pI, ptx_thread_info *thread) {
       break;
     case U64_TYPE:
       data.u64 = src1_data.u64 + src2_data.u64;
+      carry = (data.u64 < src1_data.u64) ? 1 : 0;
       break;
     case F16_TYPE:
       data.f16 = src1_data.f16 + src2_data.f16;
@@ -1297,10 +1308,43 @@ void add_impl(const ptx_instruction *pI, ptx_thread_info *thread) {
   fesetround(orig_rm);
 
   thread->set_operand_value(dst, data, i_type, thread, pI, overflow, carry);
+  ptx_write_carry_if_cc(pI, thread, carry);
 }
 
 void addc_impl(const ptx_instruction *pI, ptx_thread_info *thread) {
-  inst_not_implemented(pI);
+  // addc{.cc}.type d, a, b;  d = a + b + carry_in
+  const operand_info &dst = pI->dst();
+  const operand_info &src1 = pI->src1();
+  const operand_info &src2 = pI->src2();
+  const unsigned i_type = pI->get_type();
+  const ptx_reg_t a = thread->get_operand_value(src1, dst, i_type, thread, 1);
+  const ptx_reg_t b = thread->get_operand_value(src2, dst, i_type, thread, 1);
+  const unsigned carry_in = thread->get_carry_flag() ? 1 : 0;
+  ptx_reg_t data;
+  data.u64 = 0;
+  int carry = 0;
+  switch (i_type) {
+    case S32_TYPE:
+    case U32_TYPE: {
+      const uint64_t sum =
+          (uint64_t)(uint32_t)a.u64 + (uint32_t)b.u64 + carry_in;
+      data.u64 = sum & 0xffffffffull;
+      carry = (sum >> 32) & 1;
+      break;
+    }
+    case S64_TYPE:
+    case U64_TYPE: {
+      data.u64 = a.u64 + b.u64 + carry_in;
+      carry = (__uint128_t)a.u64 + b.u64 + carry_in > (__uint128_t)~0ull;
+      break;
+    }
+    default:
+      fprintf(stderr, "GPGPU-Sim PTX: addc type %s not supported\n",
+              decode_token(i_type));
+      abort();
+  }
+  thread->set_operand_value(dst, data, i_type, thread, pI);
+  ptx_write_carry_if_cc(pI, thread, carry);
 }
 
 void and_impl(const ptx_instruction *pI, ptx_thread_info *thread) {
@@ -4573,14 +4617,19 @@ void mad_def(const ptx_instruction *pI, ptx_thread_info *thread,
   ptx_reg_t b = thread->get_operand_value(src2, dst, mul_type, thread, 1);
   ptx_reg_t c = thread->get_operand_value(src3, dst, i_type, thread, 1);
 
-  // take the carry bit, it should be the 4th operand
+  // Carry-in: legacy PTXPlus madp/madc carries an explicit predicate as a
+  // fifth operand; standard PTX madc reads the condition-code carry.
   ptx_reg_t carry_bit;
   carry_bit.u64 = 0;
   if (use_carry) {
-    const operand_info &carry = pI->operand_lookup(4);
-    carry_bit = thread->get_operand_value(carry, dst, PRED_TYPE, thread, 0);
-    carry_bit.pred &= 0x4;
-    carry_bit.pred >>= 2;
+    if (pI->get_num_operands() >= 5) {
+      const operand_info &carry = pI->operand_lookup(4);
+      carry_bit = thread->get_operand_value(carry, dst, PRED_TYPE, thread, 0);
+      carry_bit.pred &= 0x4;
+      carry_bit.pred >>= 2;
+    } else {
+      carry_bit.pred = thread->get_carry_flag() ? 1 : 0;
+    }
   }
 
   unsigned rounding_mode = pI->rounding_mode();
@@ -4599,25 +4648,34 @@ void mad_def(const ptx_instruction *pI, ptx_thread_info *thread,
       carry =
           ((long long int)(t.s32 + c.s32 + carry_bit.pred) & 0x100000000) >> 32;
       break;
-    case S32_TYPE:
-      t.s64 = a.s32 * b.s32;
-      if (pI->is_wide())
+    case S32_TYPE: {
+      t.s64 = (int64_t)a.s32 * b.s32;
+      if (pI->is_wide()) {
         d.s64 = t.s64 + c.s64 + carry_bit.pred;
-      else if (pI->is_hi())
-        d.s32 = (t.s64 >> 32) + c.s32 + carry_bit.pred;
-      else if (pI->is_lo())
-        d.s32 = t.s32 + c.s32 + carry_bit.pred;
-      else
+        carry = ((__int128)t.s64 + c.s64 + carry_bit.pred) > INT64_MAX ||
+                ((__int128)t.s64 + c.s64 + carry_bit.pred) < INT64_MIN;
+      } else if (pI->is_hi()) {
+        const uint64_t sum = (uint64_t)(uint32_t)(t.s64 >> 32) +
+                             (uint32_t)c.s32 + carry_bit.pred;
+        d.s32 = (int32_t)(uint32_t)sum;
+        carry = (sum >> 32) & 1;
+      } else if (pI->is_lo()) {
+        const uint64_t sum =
+            (uint64_t)(uint32_t)t.s64 + (uint32_t)c.s32 + carry_bit.pred;
+        d.s32 = (int32_t)(uint32_t)sum;
+        carry = (sum >> 32) & 1;
+      } else
         assert(0);
       break;
+    }
     case S64_TYPE:
-      t.s64 = a.s64 * b.s64;
+      t.u64 = a.u64 * b.u64;
       assert(!pI->is_wide());
       assert(!pI->is_hi());
-      assert(use_carry == false);
-      if (pI->is_lo())
-        d.s64 = t.s64 + c.s64 + carry_bit.pred;
-      else
+      if (pI->is_lo()) {
+        d.u64 = t.u64 + c.u64 + carry_bit.pred;
+        carry = (__uint128_t)t.u64 + c.u64 + carry_bit.pred > (__uint128_t)~0ull;
+      } else
         assert(0);
       break;
     case U16_TYPE:
@@ -4635,24 +4693,30 @@ void mad_def(const ptx_instruction *pI, ptx_thread_info *thread,
               32;
       break;
     case U32_TYPE:
-      t.u64 = a.u32 * b.u32;
-      if (pI->is_wide())
+      t.u64 = (uint64_t)a.u32 * b.u32;
+      if (pI->is_wide()) {
         d.u64 = t.u64 + c.u64 + carry_bit.pred;
-      else if (pI->is_hi())
-        d.u32 = (t.u64 + c.u32 + carry_bit.pred) >> 32;
-      else if (pI->is_lo())
-        d.u32 = t.u32 + c.u32 + carry_bit.pred;
-      else
+        carry = (__uint128_t)t.u64 + c.u64 + carry_bit.pred > (__uint128_t)~0ull;
+      } else if (pI->is_hi()) {
+        const uint64_t sum = (t.u64 >> 32) + c.u32 + carry_bit.pred;
+        d.u32 = (uint32_t)sum;
+        carry = (sum >> 32) & 1;
+      } else if (pI->is_lo()) {
+        const uint64_t sum =
+            (uint64_t)(uint32_t)t.u64 + c.u32 + carry_bit.pred;
+        d.u32 = (uint32_t)sum;
+        carry = (sum >> 32) & 1;
+      } else
         assert(0);
       break;
     case U64_TYPE:
       t.u64 = a.u64 * b.u64;
       assert(!pI->is_wide());
       assert(!pI->is_hi());
-      assert(use_carry == false);
-      if (pI->is_lo())
+      if (pI->is_lo()) {
         d.u64 = t.u64 + c.u64 + carry_bit.pred;
-      else
+        carry = (__uint128_t)t.u64 + c.u64 + carry_bit.pred > (__uint128_t)~0ull;
+      } else
         assert(0);
       break;
     case F16_TYPE: {
@@ -4768,6 +4832,7 @@ void mad_def(const ptx_instruction *pI, ptx_thread_info *thread,
       break;
   }
   thread->set_operand_value(dst, d, i_type, thread, pI, overflow, carry);
+  ptx_write_carry_if_cc(pI, thread, carry);
 }
 
 bool isNaN(float x) { return std::isnan(x); }
@@ -5402,7 +5467,9 @@ void orn_impl(const ptx_instruction *pI, ptx_thread_info *thread) {
 }
 
 void pmevent_impl(const ptx_instruction *pI, ptx_thread_info *thread) {
-  inst_not_implemented(pI);
+  // Performance-monitor event trigger: no functional effect.
+  (void)pI;
+  (void)thread;
 }
 void popc_impl(const ptx_instruction *pI, ptx_thread_info *thread) {
   ptx_reg_t src_data, data;
@@ -6106,15 +6173,31 @@ void setp_impl(const ptx_instruction *pI, ptx_thread_info *thread) {
     return;
   }
 
-  assert(pI->get_num_operands() <
-         4);  // or need to deal with "c" operand / boolOp
-
   unsigned type = pI->get_type();
   unsigned cmpop = pI->get_cmpop();
   a = thread->get_operand_value(src1, dst, type, thread, 1);
   b = thread->get_operand_value(src2, dst, type, thread, 1);
 
   t = CmpOp(type, a, b, cmpop);
+
+  if (pI->get_num_operands() >= 4) {
+    // setp.cmp.boolOp.type p, a, b, q;
+    const operand_info &src3 = pI->src3();
+    const ptx_reg_t q =
+        thread->get_operand_value(src3, dst, PRED_TYPE, thread, 1);
+    const bool q_value = !(q.pred & 0x0001) ^ src3.is_neg_pred();
+    if (ptx_has_option(pI, ATOMIC_AND))
+      t = (t != 0) && q_value;
+    else if (ptx_has_option(pI, ATOMIC_OR))
+      t = (t != 0) || q_value;
+    else if (ptx_has_option(pI, ATOMIC_XOR))
+      t = (t != 0) ^ q_value;
+    else {
+      fprintf(stderr, "GPGPU-Sim PTX: setp with predicate operand but no "
+                      ".and/.or/.xor\n");
+      abort();
+    }
+  }
 
   ptx_reg_t data;
 
@@ -6773,7 +6856,8 @@ void sub_impl(const ptx_instruction *pI, ptx_thread_info *thread) {
       carry = ((data.u64) >> 32) & 0x0001;
       break;
     case S64_TYPE:
-      data.s64 = src1_data.s64 - src2_data.s64;
+      data.u64 = src1_data.u64 - src2_data.u64;
+      carry = (src1_data.u64 >= src2_data.u64) ? 1 : 0;
       break;
     case B8_TYPE:
     case U8_TYPE:
@@ -6794,6 +6878,7 @@ void sub_impl(const ptx_instruction *pI, ptx_thread_info *thread) {
     case B64_TYPE:
     case U64_TYPE:
       data.u64 = src1_data.u64 - src2_data.u64;
+      carry = (src1_data.u64 >= src2_data.u64) ? 1 : 0;
       break;
     case F16_TYPE:
       data.f16 = src1_data.f16 - src2_data.f16;
@@ -6821,6 +6906,7 @@ void sub_impl(const ptx_instruction *pI, ptx_thread_info *thread) {
   }
 
   thread->set_operand_value(dst, data, i_type, thread, pI, overflow, carry);
+  ptx_write_carry_if_cc(pI, thread, carry);
 }
 
 void nop_impl(const ptx_instruction *pI, ptx_thread_info *thread) {
@@ -6828,7 +6914,38 @@ void nop_impl(const ptx_instruction *pI, ptx_thread_info *thread) {
 }
 
 void subc_impl(const ptx_instruction *pI, ptx_thread_info *thread) {
-  inst_not_implemented(pI);
+  // subc{.cc}.type d, a, b;  d = a - b - (1 - carry_in)
+  const operand_info &dst = pI->dst();
+  const operand_info &src1 = pI->src1();
+  const operand_info &src2 = pI->src2();
+  const unsigned i_type = pI->get_type();
+  const ptx_reg_t a = thread->get_operand_value(src1, dst, i_type, thread, 1);
+  const ptx_reg_t b = thread->get_operand_value(src2, dst, i_type, thread, 1);
+  const unsigned borrow = thread->get_carry_flag() ? 0 : 1;
+  ptx_reg_t data;
+  data.u64 = 0;
+  int carry = 0;
+  switch (i_type) {
+    case S32_TYPE:
+    case U32_TYPE: {
+      const uint64_t av = (uint32_t)a.u64;
+      const uint64_t bv = (uint32_t)b.u64 + borrow;
+      data.u64 = (av - bv) & 0xffffffffull;
+      carry = (av >= bv) ? 1 : 0;
+      break;
+    }
+    case S64_TYPE:
+    case U64_TYPE:
+      data.u64 = a.u64 - b.u64 - borrow;
+      carry = ((__uint128_t)a.u64 >= (__uint128_t)b.u64 + borrow) ? 1 : 0;
+      break;
+    default:
+      fprintf(stderr, "GPGPU-Sim PTX: subc type %s not supported\n",
+              decode_token(i_type));
+      abort();
+  }
+  thread->set_operand_value(dst, data, i_type, thread, pI);
+  ptx_write_carry_if_cc(pI, thread, carry);
 }
 void suld_impl(const ptx_instruction *pI, ptx_thread_info *thread) {
   inst_not_implemented(pI);
@@ -7284,36 +7401,174 @@ void txq_impl(const ptx_instruction *pI, ptx_thread_info *thread) {
 void trap_impl(const ptx_instruction *pI, ptx_thread_info *thread) {
   inst_not_implemented(pI);
 }
+// Scalar video instructions (PTX ISA 9.7.20.1), no-selector forms:
+//   vop.dtype.atype.btype{.sat}{.secop} d, a, b{, c};
+//   vset.cmp.dtype.atype{.sat}{.secop}  d, a, b{, c};
+//   vmad.dtype.atype.btype{.sat}        d, a, b, c;   (d = a*b + c)
+//   vshl/vshr.clamp.dtype.atype.btype   d, a, b;
+// Byte/half selectors (.b0/.h0), destination merge selectors and the SIMD
+// vop2/vop4 forms are not parsed and fail closed at parse time.
+enum video_op {
+  VIDEO_ADD,
+  VIDEO_SUB,
+  VIDEO_ABSDIFF,
+  VIDEO_MIN,
+  VIDEO_MAX,
+  VIDEO_MAD,
+  VIDEO_SET,
+  VIDEO_SHL,
+  VIDEO_SHR
+};
+
+static int64_t video_extend(uint32_t bits, unsigned type) {
+  return (type == S32_TYPE) ? (int64_t)(int32_t)bits : (int64_t)bits;
+}
+
+static void video_scalar_impl(const ptx_instruction *pI,
+                              ptx_thread_info *thread, video_op op) {
+  const operand_info &dst = pI->dst();
+  const std::list<int> types = pI->get_scalar_type();
+  if (types.size() < 2 || types.size() > 3) {
+    fprintf(stderr, "GPGPU-Sim PTX: video instruction with %zu types\n",
+            types.size());
+    abort();
+  }
+  auto type_it = types.begin();
+  const unsigned dtype = *type_it++;
+  const unsigned atype = *type_it++;
+  const unsigned btype = (types.size() == 3) ? *type_it : atype;
+  for (unsigned ty : {dtype, atype, btype}) {
+    if (ty != S32_TYPE && ty != U32_TYPE) {
+      fprintf(stderr, "GPGPU-Sim PTX: video type %s not supported\n",
+              decode_token(ty));
+      abort();
+    }
+  }
+  const ptx_reg_t a_reg =
+      thread->get_operand_value(pI->src1(), dst, U32_TYPE, thread, 1);
+  const ptx_reg_t b_reg =
+      thread->get_operand_value(pI->src2(), dst, U32_TYPE, thread, 1);
+  const int64_t a = video_extend(a_reg.u32, atype);
+  const int64_t b = video_extend(b_reg.u32, btype);
+
+  __int128 result = 0;
+  switch (op) {
+    case VIDEO_ADD: result = (__int128)a + b; break;
+    case VIDEO_SUB: result = (__int128)a - b; break;
+    case VIDEO_ABSDIFF: result = a >= b ? (__int128)a - b : (__int128)b - a; break;
+    case VIDEO_MIN: result = a < b ? a : b; break;
+    case VIDEO_MAX: result = a > b ? a : b; break;
+    case VIDEO_MAD: result = (__int128)a * b; break;
+    case VIDEO_SET: {
+      ptx_reg_t av, bv;
+      av.u64 = a_reg.u32;
+      bv.u64 = b_reg.u32;
+      result = CmpOp((int)atype, av, bv, pI->get_cmpop()) ? 1 : 0;
+      break;
+    }
+    case VIDEO_SHL: {
+      int64_t shift = b;
+      if (ptx_has_option(pI, CLAMP_OPTION)) {
+        if (shift < 0) shift = 0;
+        if (shift > 32) shift = 32;
+      } else {
+        shift &= 31;
+      }
+      result = (shift >= 32) ? 0 : (__int128)(uint32_t)a_reg.u32 << shift;
+      if (dtype == S32_TYPE && shift < 32)
+        result = (__int128)(int32_t)((uint32_t)a_reg.u32 << shift);
+      break;
+    }
+    case VIDEO_SHR: {
+      int64_t shift = b;
+      if (ptx_has_option(pI, CLAMP_OPTION)) {
+        if (shift < 0) shift = 0;
+        if (shift > 32) shift = 32;
+      } else {
+        shift &= 31;
+      }
+      if (atype == S32_TYPE)
+        result = (shift >= 32) ? (a < 0 ? -1 : 0) : (a >> shift);
+      else
+        result = (shift >= 32) ? 0 : (int64_t)(a_reg.u32 >> shift);
+      break;
+    }
+  }
+
+  if (pI->saturation_mode()) {
+    const __int128 lo = (dtype == S32_TYPE) ? (__int128)INT32_MIN : 0;
+    const __int128 hi =
+        (dtype == S32_TYPE) ? (__int128)INT32_MAX : (__int128)UINT32_MAX;
+    if (result < lo) result = lo;
+    if (result > hi) result = hi;
+  }
+
+  const bool has_c = pI->get_num_operands() >= 4;
+  const bool secop_add = ptx_has_option(pI, ATOMIC_ADD);
+  const bool secop_min = ptx_has_option(pI, ATOMIC_MIN);
+  const bool secop_max = ptx_has_option(pI, ATOMIC_MAX);
+  if (has_c) {
+    const ptx_reg_t c_reg =
+        thread->get_operand_value(pI->src3(), dst, U32_TYPE, thread, 1);
+    const int64_t c = video_extend(c_reg.u32, dtype);
+    if (op == VIDEO_MAD && !secop_add && !secop_min && !secop_max) {
+      result += c;
+      if (pI->saturation_mode()) {
+        const __int128 lo = (dtype == S32_TYPE) ? (__int128)INT32_MIN : 0;
+        const __int128 hi =
+            (dtype == S32_TYPE) ? (__int128)INT32_MAX : (__int128)UINT32_MAX;
+        if (result < lo) result = lo;
+        if (result > hi) result = hi;
+      }
+    } else if (secop_add) {
+      result += c;
+    } else if (secop_min) {
+      if (c < result) result = c;
+    } else if (secop_max) {
+      if (c > result) result = c;
+    } else {
+      // Merge form without a destination selector: do not guess.
+      fprintf(stderr,
+              "GPGPU-Sim PTX: video instruction with c operand but no "
+              "secondary operation\n");
+      abort();
+    }
+  } else if (op == VIDEO_MAD) {
+    fprintf(stderr, "GPGPU-Sim PTX: vmad requires a c operand\n");
+    abort();
+  }
+
+  ptx_reg_t data;
+  data.u64 = (uint64_t)(uint32_t)result;
+  thread->set_operand_value(dst, data, U32_TYPE, thread, pI);
+}
+
 void vabsdiff_impl(const ptx_instruction *pI, ptx_thread_info *thread) {
-  inst_not_implemented(pI);
+  video_scalar_impl(pI, thread, VIDEO_ABSDIFF);
 }
 void vadd_impl(const ptx_instruction *pI, ptx_thread_info *thread) {
-  inst_not_implemented(pI);
+  video_scalar_impl(pI, thread, VIDEO_ADD);
 }
 void vmad_impl(const ptx_instruction *pI, ptx_thread_info *thread) {
-  inst_not_implemented(pI);
+  video_scalar_impl(pI, thread, VIDEO_MAD);
 }
-
-#define VMAX 0
-#define VMIN 1
-
 void vmax_impl(const ptx_instruction *pI, ptx_thread_info *thread) {
-  video_mem_instruction(pI, thread, VMAX);
+  video_scalar_impl(pI, thread, VIDEO_MAX);
 }
 void vmin_impl(const ptx_instruction *pI, ptx_thread_info *thread) {
-  video_mem_instruction(pI, thread, VMIN);
+  video_scalar_impl(pI, thread, VIDEO_MIN);
 }
 void vset_impl(const ptx_instruction *pI, ptx_thread_info *thread) {
-  inst_not_implemented(pI);
+  video_scalar_impl(pI, thread, VIDEO_SET);
 }
 void vshl_impl(const ptx_instruction *pI, ptx_thread_info *thread) {
-  inst_not_implemented(pI);
+  video_scalar_impl(pI, thread, VIDEO_SHL);
 }
 void vshr_impl(const ptx_instruction *pI, ptx_thread_info *thread) {
-  inst_not_implemented(pI);
+  video_scalar_impl(pI, thread, VIDEO_SHR);
 }
 void vsub_impl(const ptx_instruction *pI, ptx_thread_info *thread) {
-  inst_not_implemented(pI);
+  video_scalar_impl(pI, thread, VIDEO_SUB);
 }
 
 void vote_impl(const ptx_instruction *pI, ptx_thread_info *thread) {
@@ -7381,7 +7636,9 @@ void vote_impl(const ptx_instruction *pI, ptx_thread_info *thread) {
           pred_value = and_all;
           break;
         case ptx_instruction::vote_uni:
-          pred_value = (or_all ^ and_all);
+          // .uni is true when the predicate is the same in every
+          // participating thread.
+          pred_value = !(or_all ^ and_all);
           break;
         default:
           abort();
@@ -7485,75 +7742,4 @@ ptx_reg_t srcOperandModifiers(ptx_reg_t opData, operand_info opInfo,
   }
 
   return result;
-}
-
-void video_mem_instruction(const ptx_instruction *pI, ptx_thread_info *thread,
-                           int op_code) {
-  const operand_info &dst = pI->dst();    // d
-  const operand_info &src1 = pI->src1();  // a
-  const operand_info &src2 = pI->src2();  // b
-  const operand_info &src3 = pI->src3();  // c
-
-  const unsigned i_type = pI->get_type();
-
-  std::list<int> scalar_type;
-  std::list<int> options;
-
-  ptx_reg_t a, b, ta, tb, c, data;
-
-  a = thread->get_operand_value(src1, dst, i_type, thread, 1);
-  b = thread->get_operand_value(src2, dst, i_type, thread, 1);
-  c = thread->get_operand_value(src3, dst, i_type, thread, 1);
-
-  // TODO: implement this
-  ta = a;
-  tb = b;
-
-  options = pI->get_options();
-  assert(options.size() == 1);
-
-  auto option = options.begin();
-  assert(*option == ATOMIC_MAX || *option == ATOMIC_MIN);
-
-  switch (i_type) {
-    case S32_TYPE: {
-      // assert all operands are S32_TYPE:
-      scalar_type = pI->get_scalar_type();
-      for (std::list<int>::iterator scalar = scalar_type.begin();
-           scalar != scalar_type.end(); scalar++) {
-        assert(*scalar == S32_TYPE);
-      }
-      assert(scalar_type.size() == 3);
-      scalar_type.clear();
-
-      switch (op_code) {
-        case VMAX:
-          data.s32 = MY_MAX_I(ta.s32, tb.s32);
-          break;
-        case VMIN:
-          data.s32 = MY_MIN_I(ta.s32, tb.s32);
-          break;
-        default:
-          assert(0);
-      }
-
-      switch (*option) {
-        case ATOMIC_MAX:
-          data.s32 = MY_MAX_I(data.s32, c.s32);
-          break;
-        case ATOMIC_MIN:
-          data.s32 = MY_MIN_I(data.s32, c.s32);
-          break;
-        default:
-          assert(0);  // not yet implemented
-      }
-      break;
-    }
-    default:
-      assert(0);  // not yet implemented
-  }
-
-  thread->set_operand_value(dst, data, i_type, thread, pI);
-
-  return;
 }
