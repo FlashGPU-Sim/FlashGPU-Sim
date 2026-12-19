@@ -327,6 +327,124 @@ static void tcgen05_check_disable_output_lane_zero(const operand_info &op,
   }
 }
 
+
+static flash_gpgpu_sim::tcgen05_mma_kind_t
+tcgen05_mma_kind(const ptx_instruction *pI) {
+  if (tcgen05_has_option(pI, TCGEN05_KIND_F16_OPTION))
+    return flash_gpgpu_sim::TCGEN05_MMA_KIND_F16;
+  if (tcgen05_has_option(pI, TCGEN05_KIND_F8F6F4_OPTION))
+    return flash_gpgpu_sim::TCGEN05_MMA_KIND_F8F6F4;
+  if (tcgen05_has_option(pI, TCGEN05_KIND_I8_OPTION))
+    return flash_gpgpu_sim::TCGEN05_MMA_KIND_I8;
+  if (tcgen05_has_option(pI, TCGEN05_KIND_MXF8F6F4_OPTION))
+    return flash_gpgpu_sim::TCGEN05_MMA_KIND_MXF8F6F4;
+  if (tcgen05_has_option(pI, TCGEN05_KIND_MXF4NVF4_OPTION))
+    return flash_gpgpu_sim::TCGEN05_MMA_KIND_MXF4NVF4;
+  if (tcgen05_has_option(pI, TCGEN05_KIND_MXF4_OPTION))
+    return flash_gpgpu_sim::TCGEN05_MMA_KIND_MXF4;
+  assert(false &&
+         "TCGen05 MMA kind is missing or unsupported (tf32/sparse/.ws)");
+  return flash_gpgpu_sim::TCGEN05_MMA_KIND_F16;
+}
+
+static bool tcgen05_is_block_scaled(flash_gpgpu_sim::tcgen05_mma_kind_t kind) {
+  return kind == flash_gpgpu_sim::TCGEN05_MMA_KIND_MXF8F6F4 ||
+         kind == flash_gpgpu_sim::TCGEN05_MMA_KIND_MXF4 ||
+         kind == flash_gpgpu_sim::TCGEN05_MMA_KIND_MXF4NVF4;
+}
+
+// Number of scale factors per operand row from the qualifiers.
+// .block16 is the .scale_vec::4X form at K=64 and .block32 is
+// .scale_vec::1X at K=32 / .scale_vec::2X at K=64; the descriptor
+// decode validates the combination against kind and scale type.
+static uint32_t tcgen05_scale_vec(const ptx_instruction *pI,
+                                  flash_gpgpu_sim::tcgen05_mma_kind_t kind) {
+  if (tcgen05_has_option(pI, TCGEN05_SCALE_VEC_1X_OPTION))
+    return 1;
+  if (tcgen05_has_option(pI, TCGEN05_SCALE_VEC_2X_OPTION))
+    return 2;
+  if (tcgen05_has_option(pI, TCGEN05_SCALE_VEC_4X_OPTION))
+    return 4;
+  if (tcgen05_has_option(pI, TCGEN05_BLOCK16_OPTION))
+    return 4;
+  if (tcgen05_has_option(pI, TCGEN05_BLOCK32_OPTION))
+    return kind == flash_gpgpu_sim::TCGEN05_MMA_KIND_MXF8F6F4 ? 1 : 2;
+  assert(false && "TCGen05 block-scaled MMA requires .scale_vec/.block16/"
+                  ".block32 qualifier");
+  return 0;
+}
+
+// Gather one K-major narrow operand from shared memory into logical
+// row-major element order (rows x k).  Element packing follows PTX:
+// 8-bit formats are one byte per element; 6/4-bit formats in
+// f8f6f4/mxf8f6f4 occupy padded containers (16 elements per 16B for
+// f4, 16 elements per 32B pair of chunks for f6), while mxf4 kinds
+// pack two E2M1 elements per byte, low nibble first.
+static std::vector<uint32_t> tcgen05_read_shared_narrow_k_major(
+    const flash_gpgpu_sim::tcgen05_shared_descriptor_t &desc,
+    flash_gpgpu_sim::tcgen05_mma_kind_t kind, uint8_t format, uint32_t rows,
+    uint32_t k, ptx_thread_info *thread) {
+  const bool mxf4 = kind == flash_gpgpu_sim::TCGEN05_MMA_KIND_MXF4 ||
+                    kind == flash_gpgpu_sim::TCGEN05_MMA_KIND_MXF4NVF4;
+  const uint32_t bits =
+      mxf4 ? 4 : (kind == flash_gpgpu_sim::TCGEN05_MMA_KIND_I8
+                      ? 8
+                      : flash_gpgpu_sim::tcgen05_narrow_format_bits(format));
+  // Packed bytes per row in the descriptor's K extent.
+  uint32_t row_bytes;
+  if (mxf4)
+    row_bytes = k / 2;
+  else if (bits == 8)
+    row_bytes = k;
+  else if (bits == 4)
+    row_bytes = k; // padded: one byte container per element group slot
+  else
+    row_bytes = k * 2; // f6 padded containers
+
+  std::vector<uint32_t> values(rows * k, 0);
+  for (uint32_t row = 0; row < rows; ++row) {
+    for (uint32_t kk = 0; kk < k; ++kk) {
+      uint32_t byte_offset;
+      uint32_t bit_offset;
+      if (mxf4) {
+        byte_offset = kk / 2;
+        bit_offset = (kk % 2) * 4;
+      } else if (bits == 8) {
+        byte_offset = kk;
+        bit_offset = 0;
+      } else if (bits == 4) {
+        // 16 elements padded to 16 bytes: element kk sits in byte
+        // (kk/16)*16 + (kk%16)/2 with its nibble in the low half of
+        // the container pair slot; containers are 1 byte per pair.
+        byte_offset = (kk / 16) * 16 + (kk % 16) / 2;
+        bit_offset = ((kk % 16) % 2) * 4;
+      } else {
+        byte_offset = (kk / 16) * 32 + ((kk % 16) * 6) / 8;
+        bit_offset = ((kk % 16) * 6) % 8;
+      }
+      const uint32_t chunk_byte = (byte_offset / 16) * 16;
+      const uint32_t chunk_addr =
+          flash_gpgpu_sim::tcgen05_shared_k_major_chunk_address(
+              desc, row, chunk_byte, row_bytes);
+      uint8_t byte = 0;
+      thread->m_shared_mem->read(chunk_addr + (byte_offset % 16), 1, &byte);
+      uint32_t element = byte >> bit_offset;
+      if (bits == 6 && bit_offset > 2) {
+        uint8_t next = 0;
+        const uint32_t next_offset = byte_offset + 1;
+        const uint32_t next_chunk = (next_offset / 16) * 16;
+        const uint32_t next_addr =
+            flash_gpgpu_sim::tcgen05_shared_k_major_chunk_address(
+                desc, row, next_chunk, row_bytes);
+        thread->m_shared_mem->read(next_addr + (next_offset % 16), 1, &next);
+        element |= static_cast<uint32_t>(next) << (8 - bit_offset);
+      }
+      values[row * k + kk] = element & ((1u << bits) - 1);
+    }
+  }
+  return values;
+}
+
 void handle_tcgen05_alloc_inst(const ptx_instruction *pI,
                                ptx_thread_info *thread) {
   if (!tcgen05_is_warp_leader(thread))
@@ -390,12 +508,24 @@ void handle_tcgen05_mma_inst(const ptx_instruction *pI,
     return;
   tcgen05_assert_cta_group1(pI);
   assert(pI->get_num_operands() >= 5);
-  assert(tcgen05_has_option(pI, TCGEN05_KIND_F16_OPTION));
+  const flash_gpgpu_sim::tcgen05_mma_kind_t kind = tcgen05_mma_kind(pI);
+  const bool block_scaled = tcgen05_is_block_scaled(kind);
+  if (block_scaled) {
+    assert(tcgen05_has_option(pI, TCGEN05_BLOCK_SCALE_OPTION) &&
+           "TCGen05 mx kinds require the .block_scale qualifier");
+  } else {
+    assert(!tcgen05_has_option(pI, TCGEN05_BLOCK_SCALE_OPTION) &&
+           "TCGen05 .block_scale requires an mx kind");
+  }
 
   const operand_info &d_tmem = pI->operand_lookup(0);
   const operand_info &a_desc_op = pI->operand_lookup(1);
   unsigned enable_input_d_operand = 4;
-  if (pI->operand_lookup(4).is_vector()) {
+  if (block_scaled) {
+    // [d], a, b, idesc, [scale-A], [scale-B], enable-input-d
+    assert(pI->get_num_operands() >= 7);
+    enable_input_d_operand = 6;
+  } else if (pI->operand_lookup(4).is_vector()) {
     assert(pI->get_num_operands() >= 6);
     tcgen05_check_disable_output_lane_zero(pI->operand_lookup(4), thread);
     enable_input_d_operand = 5;
@@ -414,15 +544,29 @@ void handle_tcgen05_mma_inst(const ptx_instruction *pI,
   if (GPTRACE_CORE(TCGEN05, thread->get_hw_sid())) {
     GPPRINTF_GPU_CORE(thread->get_gpu(), thread->get_hw_sid(), TCGEN05,
                       "mma line=%u tid=%u lane=%u scope=(%u,%u,%u) "
-                      "d=%u a_mem=%u\n",
+                      "d=%u a_mem=%u kind=%u\n",
                       pI->source_line(), thread->get_tid().x,
                       thread->get_laneid(), scope.sm_id, scope.cta_id,
                       scope.cta_group, d_address,
-                      a_desc_op.is_memory_operand() ? 1 : 0);
+                      a_desc_op.is_memory_operand() ? 1 : 0,
+                      static_cast<unsigned>(kind));
   }
-  flash_gpgpu_sim::tcgen05_mma_descriptor_t mma_desc =
-      flash_gpgpu_sim::tcgen05_decode_f16_mma_descriptor(
-          tcgen05_read_operand(pI, thread, 3).u32, tcgen05_cta_group(pI));
+  const uint32_t idesc = tcgen05_read_operand(pI, thread, 3).u32;
+  uint32_t scale_vec = 0;
+  flash_gpgpu_sim::tcgen05_mma_descriptor_t mma_desc;
+  if (kind == flash_gpgpu_sim::TCGEN05_MMA_KIND_F16) {
+    mma_desc = flash_gpgpu_sim::tcgen05_decode_f16_mma_descriptor(
+        idesc, tcgen05_cta_group(pI));
+  } else if (block_scaled) {
+    scale_vec = tcgen05_scale_vec(pI, kind);
+    mma_desc = flash_gpgpu_sim::tcgen05_decode_block_scaled_mma_descriptor(
+        idesc, tcgen05_cta_group(pI), kind, scale_vec);
+  } else {
+    mma_desc = flash_gpgpu_sim::tcgen05_decode_narrow_mma_descriptor(
+        idesc, tcgen05_cta_group(pI), kind);
+  }
+  assert((!mma_desc.transpose_a && !mma_desc.transpose_b) ||
+         kind == flash_gpgpu_sim::TCGEN05_MMA_KIND_F16);
   inst_t::tcgen05_dyn_info_t perf_info;
   perf_info.mma_work = 2ULL * mma_desc.m * mma_desc.n * mma_desc.k;
   const_cast<ptx_instruction *>(pI)->set_tcgen05_dyn_info(thread->get_laneid(),
@@ -438,25 +582,11 @@ void handle_tcgen05_mma_inst(const ptx_instruction *pI,
         "mma_desc line=%u a=0x%016llx a_tmem=%u "
         "b=0x%016llx idesc=0x%08x\n",
         pI->source_line(), static_cast<unsigned long long>(a_desc_value),
-        a_tmem_address, static_cast<unsigned long long>(b_desc_value),
-        tcgen05_read_operand(pI, thread, 3).u32);
+        a_tmem_address, static_cast<unsigned long long>(b_desc_value), idesc);
   }
   flash_gpgpu_sim::tcgen05_shared_descriptor_t b_desc =
       flash_gpgpu_sim::tcgen05_decode_shared_descriptor(b_desc_value);
   bool enable_input_d = tcgen05_read_enable_input_d(enable_input_d_op, thread);
-
-  std::vector<uint16_t> a_values;
-  if (a_desc_op.is_memory_operand()) {
-    a_values = manager.read_matrix_packed_u16(scope, a_tmem_address, mma_desc.m,
-                                              mma_desc.k);
-  } else {
-    flash_gpgpu_sim::tcgen05_shared_descriptor_t a_desc =
-        flash_gpgpu_sim::tcgen05_decode_shared_descriptor(a_desc_value);
-    a_values = tcgen05_read_shared_f16_linearized(
-        a_desc, mma_desc.m * mma_desc.k, thread);
-  }
-  std::vector<uint16_t> b_values = tcgen05_read_shared_f16_linearized(
-      b_desc, mma_desc.k * mma_desc.n, thread);
 
   std::vector<uint32_t> input_d;
   if (enable_input_d) {
@@ -464,8 +594,68 @@ void handle_tcgen05_mma_inst(const ptx_instruction *pI,
         manager.read_matrix_words(scope, d_address, mma_desc.m, mma_desc.n);
   }
 
-  std::vector<uint32_t> output = flash_gpgpu_sim::tcgen05_mma_f16_compute_words(
-      mma_desc, a_values, b_values, input_d, enable_input_d);
+  std::vector<uint32_t> output;
+  if (kind == flash_gpgpu_sim::TCGEN05_MMA_KIND_F16) {
+    std::vector<uint16_t> a_values;
+    if (a_desc_op.is_memory_operand()) {
+      a_values = manager.read_matrix_packed_u16(scope, a_tmem_address,
+                                                mma_desc.m, mma_desc.k);
+    } else {
+      flash_gpgpu_sim::tcgen05_shared_descriptor_t a_desc =
+          flash_gpgpu_sim::tcgen05_decode_shared_descriptor(a_desc_value);
+      a_values = tcgen05_read_shared_f16_linearized(
+          a_desc, mma_desc.m * mma_desc.k, thread);
+    }
+    std::vector<uint16_t> b_values = tcgen05_read_shared_f16_linearized(
+        b_desc, mma_desc.k * mma_desc.n, thread);
+    output = flash_gpgpu_sim::tcgen05_mma_f16_compute_words(
+        mma_desc, a_values, b_values, input_d, enable_input_d);
+  } else {
+    assert(!a_desc_op.is_memory_operand() &&
+           "TCGen05 narrow MMA with A in TMEM is not implemented");
+    assert(!mma_desc.transpose_a && !mma_desc.transpose_b &&
+           "TCGen05 narrow MMA transpose (MN-major) is not implemented; "
+           "operands must be K-major");
+    flash_gpgpu_sim::tcgen05_shared_descriptor_t a_desc =
+        flash_gpgpu_sim::tcgen05_decode_shared_descriptor(a_desc_value);
+    std::vector<uint32_t> a_values = tcgen05_read_shared_narrow_k_major(
+        a_desc, kind, mma_desc.a_type, mma_desc.m, mma_desc.k, thread);
+    std::vector<uint32_t> b_values = tcgen05_read_shared_narrow_k_major(
+        b_desc, kind, mma_desc.b_type, mma_desc.n, mma_desc.k, thread);
+    // B was gathered as n rows of k; compute expects k x n logical.
+    std::vector<uint32_t> b_logical(mma_desc.k * mma_desc.n, 0);
+    for (uint32_t col = 0; col < mma_desc.n; ++col)
+      for (uint32_t kk = 0; kk < mma_desc.k; ++kk)
+        b_logical[kk * mma_desc.n + col] = b_values[col * mma_desc.k + kk];
+
+    if (kind == flash_gpgpu_sim::TCGEN05_MMA_KIND_F8F6F4) {
+      output = flash_gpgpu_sim::tcgen05_mma_f8f6f4_compute_words(
+          mma_desc, a_values, b_logical, input_d, enable_input_d);
+    } else if (kind == flash_gpgpu_sim::TCGEN05_MMA_KIND_I8) {
+      output = flash_gpgpu_sim::tcgen05_mma_i8_compute_words(
+          mma_desc, a_values, b_logical, input_d, enable_input_d);
+    } else {
+      const uint32_t scale_a_address =
+          tcgen05_eval_address(pI->operand_lookup(4), thread);
+      const uint32_t scale_b_address =
+          tcgen05_eval_address(pI->operand_lookup(5), thread);
+      std::vector<uint8_t> scale_a = manager.read_scale_matrix(
+          scope, scale_a_address, mma_desc.m, scale_vec,
+          mma_desc.a_scale_factor_id);
+      std::vector<uint8_t> scale_b_rows = manager.read_scale_matrix(
+          scope, scale_b_address, mma_desc.n, scale_vec,
+          mma_desc.b_scale_factor_id);
+      // Compute expects scale_b as scale_vec x n.
+      std::vector<uint8_t> scale_b(scale_vec * mma_desc.n, 0);
+      for (uint32_t col = 0; col < mma_desc.n; ++col)
+        for (uint32_t chunk = 0; chunk < scale_vec; ++chunk)
+          scale_b[chunk * mma_desc.n + col] =
+              scale_b_rows[col * scale_vec + chunk];
+      output = flash_gpgpu_sim::tcgen05_mma_block_scaled_compute_words(
+          mma_desc, scale_vec, a_values, b_logical, scale_a, scale_b,
+          input_d, enable_input_d);
+    }
+  }
   manager.write_matrix_words(scope, d_address, output, mma_desc.m, mma_desc.n);
 }
 
