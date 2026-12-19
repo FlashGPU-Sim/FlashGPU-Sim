@@ -169,7 +169,7 @@ class PtxSchedulerGuidedTest : public ::testing::Test {
 
 TEST_F(PtxSchedulerGuidedTest, WideTmemOperandsKeepTailDependencies) {
   ctx->ptx_reorder_enabled = false;
-  for (unsigned width : {16u, 32u}) {
+  for (unsigned width : {8u, 16u, 32u, 64u, 128u}) {
     std::string operands;
     for (unsigned i = 0; i < width; ++i) {
       if (i) operands += ",";
@@ -178,7 +178,7 @@ TEST_F(PtxSchedulerGuidedTest, WideTmemOperandsKeepTailDependencies) {
     const std::string tail = "%v" + std::to_string(width - 1);
     auto insts = fusion(
         "wide_tmem_dependencies_" + std::to_string(width),
-        ".reg .b32 %v<32>, %addr, %sink;\n"
+        ".reg .b32 %v<128>, %addr, %sink;\n"
         "tcgen05.ld.sync.aligned.32x32b.x" + std::to_string(width) +
         ".b32 {" + operands + "}, [%addr];\n"
         "add.u32 %sink, " + tail + ", 1;\n"
