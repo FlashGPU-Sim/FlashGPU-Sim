@@ -227,11 +227,26 @@ struct _cuda_device_id *gpgpu_context::GPGPUSim_Init() {
     gpgpu_sim *the_gpu = gpgpu_ptx_sim_init_perf();
 
     cudaDeviceProp *prop = (cudaDeviceProp *)calloc(sizeof(cudaDeviceProp), 1);
+    const gpgpu_sim_config &config = the_gpu->get_config();
+    const char *device_name = config.device_name();
     snprintf(prop->name, sizeof(prop->name), "%s",
-             g_gpgpusim_version_string);
+             (device_name && device_name[0]) ? device_name
+                                             : g_gpgpusim_version_string);
     prop->major = the_gpu->compute_capability_major();
     prop->minor = the_gpu->compute_capability_minor();
-    prop->totalGlobalMem = 0x80000000 /* 2 GB */;
+    // Nominal product capacity from the config (e.g. 80 GiB H100 SXM);
+    // legacy configs without the knob keep the historical 2 GiB.
+    prop->totalGlobalMem = config.device_total_global_mem_bytes()
+                               ? (size_t)config.device_total_global_mem_bytes()
+                               : (size_t)0x80000000 /* 2 GiB */;
+    prop->l2CacheSize = (int)config.device_l2_cache_size_bytes();
+#if (CUDART_VERSION < 13000)
+    prop->memoryClockRate = the_gpu->device_memory_clock_khz();
+    prop->memoryBusWidth = (int)config.device_memory_bus_width_bits();
+#endif
+#if (CUDART_VERSION >= 11000)
+    prop->maxBlocksPerMultiProcessor = the_gpu->max_blocks_per_sm();
+#endif
     prop->memPitch = 0;
     if (prop->major >= 2) {
       prop->maxThreadsPerBlock = 1024;
@@ -247,7 +262,7 @@ struct _cuda_device_id *gpgpu_context::GPGPUSim_Init() {
     prop->maxGridSize[0] = 0x40000000;
     prop->maxGridSize[1] = 0x40000000;
     prop->maxGridSize[2] = 0x40000000;
-    prop->totalConstMem = 0x40000000;
+    prop->totalConstMem = 65536;  // 64 KiB constant memory (all CC >= 2.0)
     prop->textureAlignment = 0;
     //        * TODO: Update the .config and xml files of all GPU config files
     //        with new value of sharedMemPerBlock and regsPerBlock
@@ -263,7 +278,9 @@ struct _cuda_device_id *gpgpu_context::GPGPUSim_Init() {
     prop->regsPerBlock = the_gpu->num_registers_per_block();
     prop->warpSize = the_gpu->wrp_size();
 #if (CUDART_VERSION < 13000)
-    prop->clockRate = the_gpu->shader_clock();
+    // clockRate is the product boost clock, not the modeled core clock
+    // (e.g. H100 SXM reports 1980 MHz while timing runs at 1500 MHz).
+    prop->clockRate = the_gpu->device_boost_clock_khz();
 #endif
 #if (CUDART_VERSION >= 2010)
     prop->multiProcessorCount = the_gpu->get_config().num_shader();
@@ -2169,12 +2186,8 @@ cudaDeviceGetAttributeInternal(int *value, enum cudaDeviceAttr attr, int device,
       case 12:
         *value = prop->regsPerBlock;
         break;
-      case 13:
-#if (CUDART_VERSION >= 13000)
-        *value = dev->get_gpgpu()->shader_clock();
-#else
-        *value = prop->clockRate;
-#endif
+      case 13:  // cudaDevAttrClockRate (boost, kHz)
+        *value = dev->get_gpgpu()->device_boost_clock_khz();
         printf("GPGPU-Sim: cudaDevAttrClockRate returning %d kHz (%.0f MHz)\n",
                *value, *value / 1000.0);
         break;
@@ -2256,14 +2269,15 @@ cudaDeviceGetAttributeInternal(int *value, enum cudaDeviceAttr attr, int device,
       case 35:
         *value = 0;
         break;
-      case 36:
-        *value = 1250000;  // CK value for 1080ti
+      case 36:  // cudaDevAttrMemoryClockRate (kHz)
+        *value = dev->get_gpgpu()->device_memory_clock_khz();
         break;
-      case 37:
-        *value = 352;  // value for 1080ti
+      case 37:  // cudaDevAttrGlobalMemoryBusWidth (bits)
+        *value =
+            (int)dev->get_gpgpu()->get_config().device_memory_bus_width_bits();
         break;
-      case 38:
-        *value = 3000000;  // value for 1080ti
+      case 38:  // cudaDevAttrL2CacheSize (bytes)
+        *value = prop->l2CacheSize;
         break;
       case 39:
         *value = dev->get_gpgpu()->threads_per_core();
@@ -2349,7 +2363,7 @@ cudaDeviceGetAttributeInternal(int *value, enum cudaDeviceAttr attr, int device,
         *value = 0;
         break;
       case 106:  // cudaDevAttrMaxBlocksPerMultiprocessor
-        *value = 32;  // Reasonable default for modern GPUs
+        *value = dev->get_gpgpu()->max_blocks_per_sm();
         break;
       case 107:  // Unassigned
         *value = 0;
@@ -3127,9 +3141,12 @@ __host__ cudaError_t CUDARTAPI cudaMemGetInfo(size_t *free, size_t *total) {
   if (g_debug_execution >= 3) {
     announce_call(__my_func__);
   }
-  // placeholder; should interact with cudaMalloc and cudaFree?
-  *free = 10000000000;
-  *total = 10000000000;
+  // Total is the configured product capacity. Free is not tracked against
+  // live allocations yet, so report total as an upper bound.
+  const struct cudaDeviceProp *prop =
+      GPGPU_Context()->GPGPUSim_Init()->get_prop();
+  *total = prop->totalGlobalMem;
+  *free = prop->totalGlobalMem;
 
   return g_last_cudaError = cudaSuccess;
 }
@@ -5500,8 +5517,9 @@ CUresult CUDAAPI cuDeviceGetName(char *name, int len, CUdevice dev) {
   if (g_debug_execution >= 3) {
     announce_call(__my_func__);
   }
-  assert(len >= 10);
-  strcpy(name, "GPGPU-Sim");
+  const struct cudaDeviceProp *prop =
+      GPGPU_Context()->GPGPUSim_Init()->get_prop();
+  snprintf(name, len, "%s", prop->name);
   return CUDA_SUCCESS;
 }
 
@@ -5510,7 +5528,7 @@ CUresult CUDAAPI cuDeviceTotalMem(size_t *bytes, CUdevice dev) {
   if (g_debug_execution >= 3) {
     announce_call(__my_func__);
   }
-  *bytes = 20000000000;  // dummy value
+  *bytes = GPGPU_Context()->GPGPUSim_Init()->get_prop()->totalGlobalMem;
   return CUDA_SUCCESS;
 }
 #endif /* CUDART_VERSION >= 3020 */

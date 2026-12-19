@@ -16,6 +16,22 @@ __global__ void event_clock_span(unsigned long long *span) {
 __global__ void event_empty_kernel(unsigned long long *span) {
   span[blockIdx.x] = clock64();
 }
+
+// Simulator cycles advance at the modeled core clock, which can differ
+// from the reported product boost clock (cudaDevAttrClockRate, e.g.
+// 1980 MHz reported vs 1500 MHz modeled on SM90_H100). Convert event
+// milliseconds to cycles with the modeled clock from the active config,
+// falling back to the reported clock when no config is present.
+int modeled_clock_khz() {
+  const auto topo = flash_test::read_gpgpusim_topology();
+  if (topo.core_clock_mhz > 0) {
+    return static_cast<int>(topo.core_clock_mhz * 1000);
+  }
+  int clock_rate_khz = 0;
+  EXPECT_EQ(cudaDeviceGetAttribute(&clock_rate_khz, cudaDevAttrClockRate, 0),
+            cudaSuccess);
+  return clock_rate_khz;
+}
 }  // namespace
 
 TEST(CudaEventTiming, RepeatedSmallLaunchRetainsConfiguredDelay) {
@@ -24,8 +40,8 @@ TEST(CudaEventTiming, RepeatedSmallLaunchRetainsConfiguredDelay) {
     SKIP_WITH_REASON("Set the simulator launch-delay expectation");
   const unsigned latency = std::strtoul(expected, nullptr, 10);
   ASSERT_GT(latency, 0u);
-  int clock_rate_khz = 0;
-  ASSERT_EQ(cudaDeviceGetAttribute(&clock_rate_khz, cudaDevAttrClockRate, 0), cudaSuccess);
+  const int clock_rate_khz = modeled_clock_khz();
+  ASSERT_GT(clock_rate_khz, 0);
   unsigned long long *span = nullptr;
   ASSERT_EQ(cudaMalloc(&span, 4 * sizeof(*span)), cudaSuccess);
   cudaEvent_t begin, end;
@@ -53,8 +69,7 @@ TEST(CudaEventTiming, RepeatedSmallLaunchRetainsConfiguredDelay) {
 }
 
 TEST(CudaEventTiming, DeviceCyclesAndRerecord) {
-  int clock_rate_khz = 0;
-  ASSERT_EQ(cudaDeviceGetAttribute(&clock_rate_khz, cudaDevAttrClockRate, 0), cudaSuccess);
+  const int clock_rate_khz = modeled_clock_khz();
   ASSERT_GT(clock_rate_khz, 0);
   unsigned long long *device_span = nullptr;
   ASSERT_EQ(cudaMalloc(&device_span, sizeof(*device_span)), cudaSuccess);

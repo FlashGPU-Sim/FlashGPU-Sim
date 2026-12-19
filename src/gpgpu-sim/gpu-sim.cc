@@ -1607,6 +1607,42 @@ void gpgpu_sim_config::reg_options(option_parser_t opp) {
   option_parser_register(opp, "-gpgpu_compute_capability_minor", OPT_UINT32,
                          &gpgpu_compute_capability_minor,
                          "Minor compute capability version number", "0");
+  // Reported device identity/capacity for cudaDeviceProp and friends.
+  // These do not drive timing; modeled clocks/geometry stay in
+  // -gpgpu_clock_domains, -gpgpu_n_mem, -gpgpu_cache:dl2, etc.
+  option_parser_register(opp, "-gpgpu_device_name", OPT_CSTR,
+                         &gpgpu_device_name,
+                         "Reported device name (empty = simulator version)",
+                         "");
+  option_parser_register(
+      opp, "-gpgpu_device_total_global_mem_bytes", OPT_UINT64,
+      &gpgpu_device_total_global_mem_bytes,
+      "Reported totalGlobalMem in bytes, nominal product capacity "
+      "(0 = legacy 2 GiB)",
+      "0");
+  option_parser_register(opp, "-gpgpu_device_l2_cache_size_bytes", OPT_UINT64,
+                         &gpgpu_device_l2_cache_size_bytes,
+                         "Reported l2CacheSize in bytes; may differ from "
+                         "modeled L2 slice geometry (0 = unset)",
+                         "0");
+  option_parser_register(opp, "-gpgpu_device_memory_bus_width_bits",
+                         OPT_UINT32, &gpgpu_device_memory_bus_width_bits,
+                         "Reported memoryBusWidth in bits (0 = unset)", "0");
+  option_parser_register(opp, "-gpgpu_device_memory_clock_khz", OPT_UINT32,
+                         &gpgpu_device_memory_clock_khz,
+                         "Reported memoryClockRate in kHz "
+                         "(0 = modeled DRAM clock)",
+                         "0");
+  option_parser_register(opp, "-gpgpu_device_boost_clock_khz", OPT_UINT32,
+                         &gpgpu_device_boost_clock_khz,
+                         "Reported clockRate (boost) in kHz "
+                         "(0 = modeled core clock)",
+                         "0");
+  option_parser_register(opp, "-gpgpu_device_max_blocks_per_sm", OPT_UINT32,
+                         &gpgpu_device_max_blocks_per_sm,
+                         "Reported maxBlocksPerMultiProcessor "
+                         "(0 = -gpgpu_shader_cta)",
+                         "0");
   option_parser_register(opp, "-gpgpu_flush_l1_cache", OPT_BOOL,
                          &gpgpu_flush_l1_cache,
                          "Flush L1 cache at the end of each kernel call", "0");
@@ -2123,6 +2159,22 @@ int gpgpu_sim::num_registers_per_block() const {
 int gpgpu_sim::wrp_size() const { return m_shader_config->warp_size; }
 
 int gpgpu_sim::shader_clock() const { return m_config.core_freq / 1000; }
+
+int gpgpu_sim::device_boost_clock_khz() const {
+  const unsigned boost = m_config.device_boost_clock_khz();
+  return boost ? (int)boost : shader_clock();
+}
+
+int gpgpu_sim::device_memory_clock_khz() const {
+  const unsigned mem = m_config.device_memory_clock_khz();
+  // dram_freq is in Hz (MHz * MhZ); report kHz.
+  return mem ? (int)mem : (int)(m_config.dram_freq / 1000);
+}
+
+int gpgpu_sim::max_blocks_per_sm() const {
+  const unsigned reported = m_config.device_max_blocks_per_sm();
+  return reported ? (int)reported : max_cta_per_core();
+}
 
 int gpgpu_sim::max_cta_per_core() const {
   return m_shader_config->max_cta_per_core;

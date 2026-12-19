@@ -35,6 +35,10 @@ struct GpgpuSimTopology {
   bool dsm_enable = false;
   bool hetero_gpc = false;
   bool found_config = false;
+  // Modeled core clock from -gpgpu_clock_domains (MHz). This is the rate
+  // simulator cycles (clock64, event elapsed time) advance at; it can
+  // differ from the reported product boost clock (cudaDevAttrClockRate).
+  double core_clock_mhz = 0;
 };
 
 // Parse -gpgpu_n_clusters / -gpgpu_n_cores_per_cluster from gpgpusim.config.
@@ -68,6 +72,12 @@ inline GpgpuSimTopology read_gpgpusim_topology(
       unsigned v = 0;
       if (iss >> v) {
         topo.n_cores_per_cluster = v;
+      }
+    } else if (key == "-gpgpu_clock_domains") {
+      double core_mhz = 0;
+      char sep = 0;
+      if (iss >> core_mhz >> sep && sep == ':') {
+        topo.core_clock_mhz = core_mhz;
       }
     } else if (key == "-gpgpu_dsm_enable") {
       unsigned v = 0;
