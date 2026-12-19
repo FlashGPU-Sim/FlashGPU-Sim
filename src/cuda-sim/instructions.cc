@@ -2155,8 +2155,11 @@ void bfind_impl(const ptx_instruction *pI, ptx_thread_info *thread) {
   assert(i_type == U32_TYPE || i_type == S32_TYPE || i_type == U64_TYPE ||
          i_type == S64_TYPE);
   const uint64_t value = bits == 32 ? src1_data.u32 : src1_data.u64;
+  bool shift_amount = false;
+  for (int option : pI->get_options())
+    shift_amount |= option == SHIFTAMT_OPTION;
   const uint32_t d_data = flash_gpgpu_sim::find_non_sign_bit(
-      value, bits, i_type == S32_TYPE || i_type == S64_TYPE, false);
+      value, bits, i_type == S32_TYPE || i_type == S64_TYPE, shift_amount);
 
   // store d
   thread->set_operand_value(dst, d_data, U32_TYPE, thread, pI);
@@ -3044,23 +3047,23 @@ ptx_reg_t s2f(ptx_reg_t x, unsigned from_width, unsigned to_width, int to_sign,
       case 32:
         switch (rounding_mode) {
           case RZ_OPTION:
-            y.f32 = cuda_math::__ll2float_rz(y.s64);
+            y.f32 = cuda_math::__ll2float_rz(x.s64);
             break;
           case RN_OPTION:
-            y.f32 = cuda_math::__ll2float_rn(y.s64);
+            y.f32 = cuda_math::__ll2float_rn(x.s64);
             break;
           case RM_OPTION:
-            y.f32 = cuda_math::__ll2float_rd(y.s64);
+            y.f32 = cuda_math::__ll2float_rd(x.s64);
             break;
           case RP_OPTION:
-            y.f32 = cuda_math::__ll2float_ru(y.s64);
+            y.f32 = cuda_math::__ll2float_ru(x.s64);
             break;
           default:
             break;
         }
         break;
       case 64:
-        y.f64 = y.s64;
+        y.f64 = (double)x.s64;
         break;  // no internal implementation found
       default:
         assert(0);
@@ -3116,23 +3119,23 @@ ptx_reg_t u2f(ptx_reg_t x, unsigned from_width, unsigned to_width, int to_sign,
       case 32:
         switch (rounding_mode) {
           case RZ_OPTION:
-            y.f32 = cuda_math::__ull2float_rn(y.u64);
+            y.f32 = cuda_math::__ull2float_rz(x.u64);
             break;
           case RN_OPTION:
-            y.f32 = cuda_math::__ull2float_rn(y.u64);
+            y.f32 = cuda_math::__ull2float_rn(x.u64);
             break;
           case RM_OPTION:
-            y.f32 = cuda_math::__ull2float_rn(y.u64);
+            y.f32 = cuda_math::__ull2float_rd(x.u64);
             break;
           case RP_OPTION:
-            y.f32 = cuda_math::__ull2float_rn(y.u64);
+            y.f32 = cuda_math::__ull2float_ru(x.u64);
             break;
           default:
             break;
         }
         break;
       case 64:
-        y.f64 = y.u64;
+        y.f64 = (double)x.u64;
         break;  // no internal implementation found
       default:
         assert(0);
@@ -5631,27 +5634,22 @@ void rsqrt_impl(const ptx_instruction *pI, ptx_thread_info *thread) {
 
   switch (i_type) {
     case F32_TYPE:
-      if (a.f32 < 0) {
-        d.u64 = 0;
-        d.u64 = 0x7fc00000;  // NaN
+      // PTX ISA rsqrt.approx: NaN or negative input -> canonical qNaN;
+      // +/-0 -> -/+Inf following the sign bit.
+      if (isnan(a.f32) || a.f32 < 0) {
+        d.u64 = 0x7fc00000ULL;  // canonical qNaN
       } else if (a.f32 == 0) {
-        d.u64 = 0;
-        d.u32 = 0x7f800000;  // Inf
+        d.u64 = signbit(a.f32) ? 0xff800000ULL : 0x7f800000ULL;
       } else
         d.f32 = cuda_math::__internal_accurate_fdividef(1.0f, sqrtf(a.f32));
       break;
     case F64_TYPE:
     case FF64_TYPE:
-      if (a.f32 < 0) {
-        d.u64 = 0;
-        d.u32 = 0x7fc00000;  // NaN
-        float x = d.f32;
-        d.f64 = (double)x;
-      } else if (a.f32 == 0) {
-        d.u64 = 0;
-        d.u32 = 0x7f800000;  // Inf
-        float x = d.f32;
-        d.f64 = (double)x;
+      if (isnan(a.f64) || a.f64 < 0) {
+        d.u64 = 0x7ff8000000000000ULL;  // canonical qNaN
+      } else if (a.f64 == 0) {
+        d.u64 = signbit(a.f64) ? 0xfff0000000000000ULL
+                               : 0x7ff0000000000000ULL;
       } else
         d.f64 = 1.0 / sqrt(a.f64);
       break;
