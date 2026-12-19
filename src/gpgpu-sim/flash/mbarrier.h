@@ -78,6 +78,10 @@ private:
     // This is for TMA interaction. It may change every phase.
     int m_tx_count;
     int m_phase;
+    // Set by arrive.noComplete when it drains the pending arrivals:
+    // the phase must not complete until a completing operation
+    // (arrive / complete_tx) runs.
+    bool m_completion_held = false;
     std::set<int> m_waiting_warps;
     std::vector<remote_waiter_t> m_remote_waiters;
   };
@@ -140,7 +144,8 @@ public:
    * @return the set of warp ids that are released due to this arrive.
    */
   std::set<int> arrive(gpgpu_sim *gpu, const thread_index_t &thread_index,
-                       uint64_t addr, int arrival_count);
+                       uint64_t addr, int arrival_count,
+                       bool no_complete = false, bool drop = false);
 
   // The default form reserves one pending arrival; .noinc only validates it.
   void prepare_async_arrival(gpgpu_sim *gpu, const thread_index_t &thread_index,
@@ -212,7 +217,8 @@ private:
    * @return the set of warp ids that are released.
    */
   std::set<int> try_advance(gpgpu_sim *gpu, const thread_index_t &thread_index,
-                            mbarrier_t *mbarrier);
+                            mbarrier_t *mbarrier,
+                            bool allow_complete = true);
 };
 } // namespace flash_gpgpu_sim
 
