@@ -4894,7 +4894,15 @@ bool ldst_unit::memory_cycle(warp_inst_t &inst,
       const mem_access_t &access = inst.accessq_back();
       const unsigned data_sectors =
           memory_transport_data_sectors(READ_REQUEST, access.get_size());
-      if (m_config->gpgpu_ldst_response_sectors_per_cycle != 0 &&
+      // Zero-output atomic loads (red, atom with "_" dest) have no
+      // pending-write register to count responses against, so they use
+      // the response-retirement queue in legacy width mode too; that is
+      // what makes warp_inst_complete fire exactly once, on the final
+      // response, instead of at dispatch (or once per response).
+      const bool zero_output_atomic =
+          inst.isatomic() && inst.outcount == 0;
+      if ((m_config->gpgpu_ldst_response_sectors_per_cycle != 0 ||
+           zero_output_atomic) &&
           inst.is_load() &&
           !m_global_response_retirement.has_pending_responses(
               inst.get_uid())) {
@@ -5669,6 +5677,14 @@ void ldst_unit::writeback() {
           }
         }
       }
+      if (!insn_completed && m_next_wb.is_load() &&
+          m_next_wb.outcount == 0 && !m_next_wb.m_is_ldgsts &&
+          m_next_wb.space.get_type() == shared_space) {
+        // Shared red (or atom with "_" dest): no output register ever
+        // releases, so completion is this writeback, exactly once. (An
+        // all-inactive warp never sets isatomic, hence no isatomic test.)
+        insn_completed = true;
+      }
       if (insn_completed) {
         m_core->warp_inst_complete(m_next_wb);
         if (m_next_wb.m_is_ldgsts && m_next_wb.active_count() > 0) {
@@ -5841,7 +5857,9 @@ void ldst_unit::cycle() {
                      m_core->get_gpu()->gpu_sim_cycle +
                          m_core->get_gpu()->gpu_tot_sim_cycle);
       m_response_fifo.pop_front();
-      if (response_width == 0) {
+      if (response_width == 0 &&
+          !m_global_response_retirement.has_pending_responses(
+              mf->get_inst().get_uid())) {
         assert(m_next_global == NULL);
         m_next_global = mf;
       } else {
@@ -5940,6 +5958,13 @@ void ldst_unit::cycle() {
       } else {
 
         bool pending_requests = false;
+        if (pipe_reg.isatomic() && pipe_reg.outcount == 0 &&
+            pipe_reg.active_count() > 0) {
+          // Global red: completion comes from the response-retirement
+          // queue at writeback, not from dispatch. Completing here too
+          // double-counted it (and recorded dispatch latency).
+          pending_requests = true;
+        }
         for (unsigned r = 0; r < MAX_OUTPUT_VALUES; r++) {
           unsigned reg_id = pipe_reg.out[r];
           if (reg_id > 0) {
