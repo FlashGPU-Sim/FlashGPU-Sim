@@ -386,6 +386,7 @@ SASS_UNIT_TEST_OBJECTS := $(patsubst $(TEST_SRC_DIR)/%.cc,$(OBJ_DIR)/sm120/%.cc.
   $(wildcard $(TEST_SRC_DIR)/unit/sass/*/*_test.cc))
 
 $(SASS_UNIT_TEST_OBJECTS): \
+$(SRC_DIR)/gpgpu-sim/flash/functional_effects.h \
 $(SRC_DIR)/gpgpu-sim/flash/async_proxy_timing.h \
 $(SRC_DIR)/gpgpu-sim/flash/cta_barrier_timing.h \
 $(SRC_DIR)/gpgpu-sim/flash/instruction_dependency_tracker.h \
@@ -507,3 +508,7 @@ $(OBJ_DIR)/sm120/core/ptx_mad_test.cc.o: \
   ../src/kernel_info.h ../src/cuda-sim/ptx_sim.h ../src/cuda-sim/ptx_ir.h \
   ../src/gpgpu-sim/flash/frontend/launch_types.h \
   ../src/gpgpusim_entrypoint.h ../src/abstract_hardware_model.h $(UNIT_MK)
+
+$(OBJ_DIR)/sm120/support/sass_functional_common.cc.o: \
+  $(SRC_DIR)/gpgpu-sim/flash/functional_effects.h \
+  $(SRC_DIR)/gpgpu-sim/flash/panic.h

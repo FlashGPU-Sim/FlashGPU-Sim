@@ -33,6 +33,8 @@
 #ifndef SHADER_H
 #define SHADER_H
 
+#include "flash/functional_effects.h"
+
 #include <assert.h>
 #include <math.h>
 #include <stdint.h>
@@ -4007,6 +4009,7 @@ class exec_shader_core_ctx : public shader_core_ctx {
 };
 
 class simt_core_cluster {
+  flash_gpgpu_sim::functional_effect_queue m_functional_effects;
  public:
   simt_core_cluster(class gpgpu_sim *gpu, unsigned cluster_id,
                     const shader_core_config *config,
@@ -4014,6 +4017,7 @@ class simt_core_cluster {
                     memory_stats_manager_t *mstats);
 
   void core_cycle();
+  void commit_functional_effects() { m_functional_effects.commit(); }
   void icnt_cycle();
   // Advance intra-GPC DSM fabric. Call after core_cycle.
   void dsm_cycle();

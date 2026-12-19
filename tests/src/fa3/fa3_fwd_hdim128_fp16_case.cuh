@@ -162,12 +162,25 @@ struct Fa3RunResult {
   float output0 = 0.0f;
   float lse0 = 0.0f;
   bool reference_checked = false;
+  uint64_t output_digest = 0;
+  uint64_t lse_digest = 0;
   Fa3TensorComparison output_comparison;
   Fa3TensorComparison lse_comparison;
   Fa3TensorComparison dq_comparison;
   Fa3TensorComparison dk_comparison;
   Fa3TensorComparison dv_comparison;
 };
+
+// Hash the complete returned tensors, before tolerance-based comparison.
+// Used only to require bitwise stability between simulator host-thread counts.
+template <typename T>
+uint64_t fa3_tensor_digest(const std::vector<T> &values) {
+  const auto *bytes = reinterpret_cast<const unsigned char *>(values.data());
+  uint64_t digest = 14695981039346656037ull;
+  for (size_t i = 0; i < values.size() * sizeof(T); ++i)
+    digest = (digest ^ bytes[i]) * 1099511628211ull;
+  return digest;
+}
 
 #if defined(FLASH_FWD_ENABLE_PROFILE_CLOCK)
 struct Fa3SingleTileProfileResult {
@@ -796,6 +809,8 @@ inline Fa3RunResult run_fa3_prefill_fp16_typed(
         compute_fa3_forward_reference<HeadDim, IsCausal>(
             h_q, h_k, h_v, B, M, N, H);
     result.reference_checked = true;
+    result.output_digest = fa3_tensor_digest(h_o);
+    result.lse_digest = fa3_tensor_digest(h_lse);
     result.output_comparison = compare_fa3_tensor(
         h_o, reference.output, kFa3OutputAbsTolerance,
         kFa3OutputRelTolerance);
