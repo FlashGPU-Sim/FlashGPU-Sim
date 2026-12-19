@@ -239,6 +239,14 @@ struct timing_cta_state {
       context.cta = &cta;
       context.warp_id = local_warp;
       context.virtual_smid = virtual_smid;
+      context.cluster_launch_control =
+          [&launch](bool /*broadcast*/, std::array<uint32_t, 3> &first_ctaid) {
+            dim3 first;
+            if (!launch.try_cancel_next_cluster(&first))
+              return false;
+            first_ctaid = {first.x, first.y, first.z};
+            return true;
+          };
       context.cta_id_x = cta_id.x;
       context.cta_id_y = cta_id.y;
       context.cta_id_z = cta_id.z;

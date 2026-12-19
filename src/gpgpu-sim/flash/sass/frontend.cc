@@ -343,6 +343,7 @@ void execution_context::clear_instruction_effects() {
   mbarrier_effects.fill({});
   imported_mbarriers.clear();
   named_barrier_effect = {};
+  clc_effect = {};
 }
 
 bool execution_context::decode_local_memory_offset(unsigned lane,

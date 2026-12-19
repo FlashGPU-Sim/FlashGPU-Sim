@@ -197,6 +197,17 @@ struct functional_mbarrier_effect {
   bool parity = false;
 };
 
+// Cluster Launch Control (UGETNEXTWORKID) effect: one claim attempt, its
+// outcome, and the shared response/mbarrier it completed.
+struct functional_clc_effect {
+  bool valid = false;
+  bool broadcast = false;
+  bool canceled = false;
+  uint32_t response_address = UINT32_MAX;
+  uint32_t mbarrier_address = UINT32_MAX;
+  std::array<uint32_t, 3> first_ctaid{};
+};
+
 struct functional_named_barrier_effect {
   bool valid = false;
   uint32_t id = UINT32_MAX;
@@ -312,6 +323,16 @@ struct execution_context {
   std::array<functional_mbarrier_effect, kWarpLanes> mbarrier_effects{};
   std::vector<functional_mbarrier_effect> imported_mbarriers;
   functional_named_barrier_effect named_barrier_effect;
+  functional_clc_effect clc_effect;
+  // Launch-cursor claim for UGETNEXTWORKID, installed by the runtime
+  // adapter that owns the launch.  Returns true and the canceled
+  // cluster's first CTA id when a cluster was claimed; false when the
+  // grid is exhausted or the next cluster is partially issued.  The
+  // broadcast flag distinguishes .BROADCAST from .SELFCAST for adapters
+  // that can replicate the response to cluster peers.  Absent callback
+  // means CLC is unsupported in this execution context (fail closed).
+  std::function<bool(bool broadcast, std::array<uint32_t, 3> &first_ctaid)>
+      cluster_launch_control;
 
   void clear_instruction_effects();
   bool decode_local_memory_offset(unsigned lane, uint64_t address,
