@@ -89,6 +89,7 @@ sources = [
   "integration/cluster_real_shaped_test.cu",
   "integration/cluster_sreg_test.cu",
   "integration/cuda_event_timing_test.cu",
+  "integration/cuda_ipc_stream_attach_test.cu",
   "integration/dsm_test.cu",
   "integration/mbarrier_cluster_test.cu",
   "integration/tma_cluster_multicast_test.cu",

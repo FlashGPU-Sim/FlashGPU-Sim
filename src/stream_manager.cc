@@ -206,6 +206,11 @@ bool stream_operation::do_operation(gpgpu_sim *gpu) {
         return false;
       }
       break;
+    case stream_attach_mem:
+      if (g_debug_execution >= 3) printf("stream attach memory\n");
+      if (attach_callback()) attach_callback()();
+      m_stream->record_next_done();
+      break;
     default:
       abort();
   }
@@ -237,6 +242,12 @@ void stream_operation::print(FILE *fp) const {
       break;
     case stream_memcpy_from_symbol:
       fprintf(fp, "memcpy from symbol");
+      break;
+    case stream_attach_mem:
+      fprintf(fp, "attach memory");
+      break;
+    case stream_wait_event:
+      fprintf(fp, "wait event");
       break;
     case stream_no_op:
       fprintf(fp, "no-op");
