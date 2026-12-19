@@ -26,6 +26,45 @@ swizzles, tensor-map updates and bulk-group synchronization. Support for a
 particular descriptor or instruction variant is bounded by the implemented
 validation and the tested cases.
 
+## Layout Corners: Interleave, Im2col, Swizzle Atomicity, Sub-Byte
+
+The segment plan in `tma_packed_layout.h` is shared by the functional
+transfer and the timing AGU, so both cover exactly the same bytes and
+the mbarrier complete-tx count is the shared-tile size.
+
+- **Interleaved layouts** (16B/32B, rank >= 3): dimension 0 is the
+  channel dimension.  The dimension-0 traversal stride selects which
+  channels of each slice are loaded (`ceil(boxDim[0]/elementStrides[0])`
+  channels, compacted in shared memory), matching the driver contract.
+  32B interleave requires 32B swizzle and 32B-aligned address/strides.
+- **Im2col** (`.im2col`, `.im2col::w`, `.im2col::w::128` loads;
+  `.im2col_no_offs`, `.im2col_no_offs::w` stores): pixel-major rows of
+  loaded channels over the descriptor's pixel-box window, with halo
+  rows for the `::w` modes.  Interleaved im2col compacts the strided
+  channel selection into each pixel row; interleave is rejected for
+  the `::w` modes, as PTX requires.  `cuTensorMapEncodeIm2col` is
+  implemented (corner arrays are outermost-first `{D, H, W}`);
+  `cuTensorMapEncodeIm2colWide` is not.
+- **Swizzle**: none/32/64/96/128B plus the 128B atomicity sub-modes
+  (atom32, atom32+8B flip load-only, atom64), with the destination
+  tile's base phase included in the permutation.  96B is encodable
+  only through `tensormap.replace.tile.swizzle_mode` value 4 and
+  requires no interleave and a <=96B inner extent.  The SASS host-ABI
+  descriptor decode carries all of these modes plus interleave and
+  element strides; the raw compact SM120 descriptor has only two
+  swizzle bits, so 96B/atomicity raw encodings are not invented and
+  unknown control bits fail closed.
+- **Sub-byte packed types**: `.b4x16` (copied as-is), `.b4x16_p64`
+  (load-only, 8B packed + 8B padding per 16 lanes), `.b6x16_p32`
+  (12B + 4B padding) and `.b6p2x16` stores (one 6-bit lane per shared
+  byte, packed LSB-first).  Padding is zero-filled deterministically
+  (uninitialized on hardware).  Reduction, OOB-NaN fill, interleaved
+  layout, and the SASS frontend reject sub-byte types with precise
+  errors; the newer 48B-box `.b6p2x16` variant is not implemented.
+- Descriptor validation is fail-closed with a precise reason at both
+  encode time and transfer time.  A global dimension of exactly 2^32
+  is rejected rather than truncated to the internal 32-bit field.
+
 ## Tensor Reduction Stores
 
 The functional `.tile` path reduces each shared-memory element into its

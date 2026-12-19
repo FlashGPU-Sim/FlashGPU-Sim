@@ -338,14 +338,21 @@ uint32_t backend_tensor_dtype(const functional_tensor_map_view &view) {
   panic("unsupported SASS tensor-map element type");
 }
 
-uint32_t backend_tensor_swizzle(uint32_t bytes) {
-  switch (bytes) {
+uint32_t backend_tensor_swizzle(const functional_tensor_map_view &view) {
+  if (view.swizzle_mode != 0) {
+    if (view.swizzle_mode > TMA_SWIZZLE_128B_ATOM_64B)
+      panic("unsupported SASS tensor-map swizzle mode");
+    return view.swizzle_mode;
+  }
+  switch (view.swizzle_bytes) {
   case 0:
     return TMA_SWIZZLE_NONE;
   case 32:
     return TMA_SWIZZLE_32B;
   case 64:
     return TMA_SWIZZLE_64B;
+  case 96:
+    return TMA_SWIZZLE_96B;
   case 128:
     return TMA_SWIZZLE_128B;
   default:
@@ -375,17 +382,24 @@ inst_t::tma_dyn_info_t backend_tma_effect(const functional_tma_effect &effect) {
   descriptor.fields.globalAddress = view.global_address;
   descriptor.fields.tensorRank = view.rank - 1;
   for (unsigned dimension = 0; dimension < view.rank; ++dimension) {
-    descriptor.fields.boxDim[dimension] = view.box_dim[dimension];
+    const uint32_t stride = view.element_stride[dimension] == 0
+                                ? 1
+                                : view.element_stride[dimension];
+    descriptor.fields.boxDim[dimension] =
+        view.box_dim[dimension] == 0
+            ? 0
+            : (view.box_dim[dimension] - 1) * stride + 1;
     descriptor.fields.globalDim[dimension] = view.global_dim[dimension];
-    descriptor.fields.elementStrides[dimension] =
-        view.element_stride[dimension];
+    descriptor.fields.elementStrides[dimension] = stride;
     if (dimension != 0)
       descriptor.fields.globalStrides[dimension - 1] =
           view.global_stride_bytes[dimension];
   }
-  descriptor.fields.tensorDataType = backend_tensor_dtype(view);
-  descriptor.fields.interleave = TMA_INTERLEAVE_NONE;
-  descriptor.fields.swizzle = backend_tensor_swizzle(view.swizzle_bytes);
+  descriptor.fields.tensorDataType =
+      view.tensor_data_type != 0 ? view.tensor_data_type
+                                 : backend_tensor_dtype(view);
+  descriptor.fields.interleave = view.interleave;
+  descriptor.fields.swizzle = backend_tensor_swizzle(view);
   descriptor.fields.oobFill = view.oob_zero ? TMA_OOB_ZERO : TMA_OOB_NAN;
   static_assert(sizeof(result.tensormap_descriptor) ==
                     sizeof(descriptor.raw_bytes),

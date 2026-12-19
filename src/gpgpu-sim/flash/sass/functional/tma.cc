@@ -1,5 +1,6 @@
 #include "internal.h"
 
+#include "../../tma_packed_layout.h"
 #include "../../tensormap.h"
 #include "../../tma_reduction.h"
 #include "../runtime/tensor_map.h"
@@ -48,6 +49,9 @@ functional_tensor_map_view load_view(const functional_tensor_map_2d &descriptor,
   result.element_stride[0] = descriptor.element_stride[0];
   result.element_stride[1] = descriptor.element_stride[1];
   result.swizzle_bytes = descriptor.swizzle_bytes;
+  result.swizzle_mode = descriptor.swizzle_mode;
+  result.interleave = descriptor.interleave;
+  result.tensor_data_type = descriptor.tensor_data_type;
   result.oob_zero = descriptor.oob_zero;
   return result;
 }
@@ -71,8 +75,67 @@ load_view(const functional_tensor_map_nd<Rank> &descriptor) {
   std::copy(descriptor.element_stride.begin(), descriptor.element_stride.end(),
             result.element_stride.begin());
   result.swizzle_bytes = descriptor.swizzle_bytes;
+  result.swizzle_mode = descriptor.swizzle_mode;
+  result.interleave = descriptor.interleave;
+  result.tensor_data_type = descriptor.tensor_data_type;
   result.oob_zero = descriptor.oob_zero;
   return result;
+}
+
+// Effective internal swizzle mode.  Registered maps may only carry
+// swizzle_bytes (plain modes); decoded maps carry swizzle_mode,
+// including 96B and the atomicity sub-modes.
+uint32_t effective_swizzle_mode(const functional_tensor_map_view &tensor_map) {
+  if (tensor_map.swizzle_mode != 0)
+    return tensor_map.swizzle_mode;
+  switch (tensor_map.swizzle_bytes) {
+  case 32:
+    return TMA_SWIZZLE_32B;
+  case 64:
+    return TMA_SWIZZLE_64B;
+  case 96:
+    return TMA_SWIZZLE_96B;
+  case 128:
+    return TMA_SWIZZLE_128B;
+  default:
+    return TMA_SWIZZLE_NONE;
+  }
+}
+
+bool swizzle_view_supported(const functional_tensor_map_view &tensor_map,
+                            bool is_load, std::string &detail) {
+  const uint32_t mode = effective_swizzle_mode(tensor_map);
+  if (!tma_swizzle_mode_valid(mode)) {
+    detail = "unsupported shared-memory TMA swizzle mode";
+    return false;
+  }
+  if (tensor_map.tensor_data_type >= TMA_DTYPE_B4X16) {
+    detail = "SASS TMA sub-byte packed element type is not supported";
+    return false;
+  }
+  if (mode == TMA_SWIZZLE_128B_ATOM_32B_FLIP_8B && !is_load) {
+    detail = "128-byte swizzle with 32-byte atomicity and 8-byte flip is "
+             "load-only";
+    return false;
+  }
+  if (mode == TMA_SWIZZLE_96B &&
+      tensor_map.interleave != TMA_INTERLEAVE_NONE) {
+    detail = "96-byte swizzle requires no interleave layout";
+    return false;
+  }
+  if (tensor_map.interleave == TMA_INTERLEAVE_32B &&
+      mode != TMA_SWIZZLE_32B) {
+    detail = "32-byte interleave requires 32-byte swizzle";
+    return false;
+  }
+  const uint64_t row_bytes =
+      uint64_t{tensor_map.box_dim[0]} * tensor_map.element_bytes;
+  if (mode != TMA_SWIZZLE_NONE && tensor_map.interleave == TMA_INTERLEAVE_NONE &&
+      row_bytes > tma_swizzle_inner_limit_bytes(mode)) {
+    detail = "TMA box inner dimension exceeds the swizzle size";
+    return false;
+  }
+  return true;
 }
 
 step_result execute_utmapf(const instruction &inst, warp_state &state,
@@ -245,9 +308,11 @@ step_result execute_utmaldg(const instruction &inst, warp_state &state,
       tensor_map = load_view(decoded.descriptor, rank);
     }
   }
-  if (tensor_map.swizzle_bytes != 0 && tensor_map.swizzle_bytes != 32 &&
-      tensor_map.swizzle_bytes != 64 && tensor_map.swizzle_bytes != 128)
-    return unsupported(inst, "unsupported shared-memory TMA swizzle");
+  {
+    std::string detail;
+    if (!swizzle_view_supported(tensor_map, /*is_load=*/true, detail))
+      return unsupported(inst, detail);
+  }
 
   uint64_t box_elements = 1;
   for (unsigned dimension = 0; dimension < rank; ++dimension) {
@@ -331,20 +396,14 @@ step_result execute_utmaldg(const instruction &inst, warp_state &state,
 
   std::vector<uint8_t> shared_tile;
   const uint8_t *shared_data = tile.data();
-  if (tensor_map.swizzle_bytes != 0) {
+  const uint32_t swizzle_mode = effective_swizzle_mode(tensor_map);
+  if (swizzle_mode != TMA_SWIZZLE_NONE) {
     shared_tile.resize(tile.size(), 0);
-    const uint64_t mask = tensor_map.swizzle_bytes == 128  ? 0x7
-                          : tensor_map.swizzle_bytes == 64 ? 0x3
-                                                           : 0x1;
-    constexpr size_t kSwizzleGranularity = 16;
-    for (size_t offset = 0; offset < tile.size();
-         offset += kSwizzleGranularity) {
-      const size_t bytes = std::min(kSwizzleGranularity, tile.size() - offset);
-      const uint64_t swizzled_offset =
-          offset ^
-          ((((static_cast<uint64_t>(offset) >> 7) + (shared_address >> 7)) &
-            mask)
-           << 4);
+    // 8-byte pieces: the flip sub-mode swaps chunk halves.
+    for (size_t offset = 0; offset < tile.size(); offset += 8) {
+      const size_t bytes = std::min<size_t>(8, tile.size() - offset);
+      const uint64_t swizzled_offset = tma_swizzled_offset(
+          offset, static_cast<uint32_t>(shared_address), swizzle_mode);
       if (swizzled_offset > tile.size() ||
           bytes > tile.size() - swizzled_offset)
         return unsupported(inst, "TMA swizzle escapes the shared tile");
@@ -488,9 +547,11 @@ step_result execute_utmastg(const instruction &inst, warp_state &state,
       tensor_map = load_view(decoded.descriptor, rank);
     }
   }
-  if (tensor_map.swizzle_bytes != 0 && tensor_map.swizzle_bytes != 32 &&
-      tensor_map.swizzle_bytes != 64 && tensor_map.swizzle_bytes != 128)
-    return unsupported(inst, "unsupported shared-memory TMA swizzle");
+  {
+    std::string detail;
+    if (!swizzle_view_supported(tensor_map, /*is_load=*/false, detail))
+      return unsupported(inst, detail);
+  }
   if (reduce_add &&
       (tensor_map.element_bytes != sizeof(float) ||
        (tensor_map.element_type != tensor_map_element_type::kFloat32 &&
@@ -522,21 +583,14 @@ step_result execute_utmastg(const instruction &inst, warp_state &state,
     return memory_fault(inst, memory_space::kShared, shared_address,
                         shared_tile.size());
   std::vector<uint8_t> tile(tile_bytes);
-  if (tensor_map.swizzle_bytes == 0) {
+  const uint32_t swizzle_mode = effective_swizzle_mode(tensor_map);
+  if (swizzle_mode == TMA_SWIZZLE_NONE) {
     tile = shared_tile;
   } else {
-    const uint64_t mask = tensor_map.swizzle_bytes == 128  ? 0x7
-                          : tensor_map.swizzle_bytes == 64 ? 0x3
-                                                           : 0x1;
-    constexpr size_t kSwizzleGranularity = 16;
-    for (size_t offset = 0; offset < tile.size();
-         offset += kSwizzleGranularity) {
-      const size_t bytes = std::min(kSwizzleGranularity, tile.size() - offset);
-      const uint64_t swizzled_offset =
-          offset ^
-          ((((static_cast<uint64_t>(offset) >> 7) + (shared_address >> 7)) &
-            mask)
-           << 4);
+    for (size_t offset = 0; offset < tile.size(); offset += 8) {
+      const size_t bytes = std::min<size_t>(8, tile.size() - offset);
+      const uint64_t swizzled_offset = tma_swizzled_offset(
+          offset, static_cast<uint32_t>(shared_address), swizzle_mode);
       if (swizzled_offset > shared_tile.size() ||
           bytes > shared_tile.size() - swizzled_offset)
         return unsupported(inst, "TMA swizzle escapes the shared tile");

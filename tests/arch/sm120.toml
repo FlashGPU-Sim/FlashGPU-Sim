@@ -62,6 +62,7 @@ sources = [
   "unit/smem_service_test.cc",
   "unit/tb_cluster_test.cc",
   "unit/tensormap_test.cc",
+  "unit/tma_packed_layout_test.cc",
   "unit/transport_test.cc",
 
   # Portable integration tests.
@@ -110,6 +111,7 @@ sources = [
   "tma/tma_multidim_test.cu",
   "tma/tma_edge_cases_test.cu",
   "tma/tma_tensor_reduce_test.cu",
+  "tma/tma_remaining_layout_test.cu",
   "mma/mma_f16_test.cu",
   "mma/mma_bf16_test.cu",
   "mma/mma_tf32_test.cu",
