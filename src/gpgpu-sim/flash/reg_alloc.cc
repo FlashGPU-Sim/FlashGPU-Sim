@@ -90,6 +90,12 @@ void collect_operand_liveness_regs(const operand_info &op,
     return;
   }
 
+  if (op.get_double_operand_type() != 0) {
+    add_liveness_reg(regs, op.vec_symbol_or_null(0));
+    add_liveness_reg(regs, op.vec_symbol_or_null(1));
+    return;
+  }
+
   if (op.is_reg() || op.get_type() == address_t || op.is_memory_operand()) {
     add_liveness_reg(regs, op.get_symbol());
   }

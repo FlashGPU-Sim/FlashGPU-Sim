@@ -258,6 +258,20 @@ class ptx_recognizer;
 %token	DIM_5D_OPTION;
 %token	REPLACE_OPTION;
 %token	TILE_OPTION;
+%token	IM2COL_OPTION;
+%token	IM2COL_W_OPTION;
+%token	IM2COL_W128_OPTION;
+%token	IM2COL_NO_OFFS_OPTION;
+%token	IM2COL_NO_OFFS_W_OPTION;
+%token	FRACTIONAL_OPTION;
+%token	RANGE_OPTION;
+%token	RANGE_FABRIC_OPTION;
+%token	FABRIC_OPTION;
+%token	CVT_OPTION;
+%token	EVICT_LAST_OPTION;
+%token	EVICT_NORMAL_OPTION;
+%token	EVICT_FIRST_OPTION;
+%token	EVICT_UNCHANGED_OPTION;
 %token	GLOBAL_ADDRESS_OPTION;
 %token	RANK_OPTION;
 %token	BOX_DIM_OPTION;
@@ -709,6 +723,20 @@ option: type_spec
 	| RIGHT_OPTION { recognizer->add_option(RIGHT_OPTION); }
 	| REPLACE_OPTION { recognizer->add_option(REPLACE_OPTION); }
 	| TILE_OPTION { recognizer->add_option(TILE_OPTION); }
+	| IM2COL_OPTION { recognizer->add_option(IM2COL_OPTION); }
+	| IM2COL_W_OPTION { recognizer->add_option(IM2COL_W_OPTION); }
+	| IM2COL_W128_OPTION { recognizer->add_option(IM2COL_W128_OPTION); }
+	| IM2COL_NO_OFFS_OPTION { recognizer->add_option(IM2COL_NO_OFFS_OPTION); }
+	| IM2COL_NO_OFFS_W_OPTION { recognizer->add_option(IM2COL_NO_OFFS_W_OPTION); }
+	| FRACTIONAL_OPTION { recognizer->add_option(FRACTIONAL_OPTION); }
+	| RANGE_OPTION { recognizer->add_option(RANGE_OPTION); }
+	| RANGE_FABRIC_OPTION { recognizer->add_option(RANGE_OPTION); recognizer->add_option(FABRIC_OPTION); }
+	| FABRIC_OPTION { recognizer->add_option(FABRIC_OPTION); }
+	| CVT_OPTION { recognizer->add_option(CVT_OPTION); }
+	| EVICT_LAST_OPTION { recognizer->add_option(EVICT_LAST_OPTION); }
+	| EVICT_NORMAL_OPTION { recognizer->add_option(EVICT_NORMAL_OPTION); }
+	| EVICT_FIRST_OPTION { recognizer->add_option(EVICT_FIRST_OPTION); }
+	| EVICT_UNCHANGED_OPTION { recognizer->add_option(EVICT_UNCHANGED_OPTION); }
 	| GLOBAL_ADDRESS_OPTION { recognizer->add_option(GLOBAL_ADDRESS_OPTION); }
 	| RANK_OPTION { recognizer->add_option(RANK_OPTION); }
 	| BOX_DIM_OPTION { recognizer->add_option(BOX_DIM_OPTION); }
@@ -898,6 +926,7 @@ builtin_operand: SPECIAL_REGISTER DIMENSION_MODIFIER { recognizer->add_builtin_o
 	;
 
 memory_operand : LEFT_SQUARE_BRACKET address_expression RIGHT_SQUARE_BRACKET { recognizer->add_memory_operand(); }
+	| LEFT_SQUARE_BRACKET IDENTIFIER COMMA IDENTIFIER RIGHT_SQUARE_BRACKET { recognizer->add_double_operand($2,$4); recognizer->change_double_operand_type(4); recognizer->add_memory_operand(); }
 	| IDENTIFIER LEFT_SQUARE_BRACKET address_expression RIGHT_SQUARE_BRACKET { recognizer->add_memory_operand(); recognizer->change_memory_addr_space($1); }
 	| IDENTIFIER LEFT_SQUARE_BRACKET literal_operand RIGHT_SQUARE_BRACKET { recognizer->change_memory_addr_space($1); }
 	| IDENTIFIER LEFT_SQUARE_BRACKET twin_operand RIGHT_SQUARE_BRACKET { recognizer->change_memory_addr_space($1); recognizer->add_memory_operand();}

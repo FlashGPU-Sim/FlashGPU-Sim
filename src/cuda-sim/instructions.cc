@@ -3692,9 +3692,162 @@ void div_impl(const ptx_instruction *pI, ptx_thread_info *thread) {
   thread->set_operand_value(dst, data, i_type, thread, pI);
 }
 
+// createpolicy.{fractional,range,range.fabric,cvt}...b64 policy, ...;
+//
+// The policy is an opaque 64-bit cache-eviction hint consumed by
+// .L2::cache_hint memory operations, whose eviction behavior the simulator
+// does not model.  Produce a deterministic structured encoding so distinct
+// policies stay distinguishable in traces and stored values, and so tests
+// can decode the form and priorities without claiming hardware bit
+// compatibility:
+//   [63:60] form: 1=fractional, 2=range, 3=range.fabric
+//   [59:56] primary eviction priority code (see evict_code below)
+//   [55:52] secondary eviction priority code (evict_unchanged if absent)
+//   [51:0]  form payload: fraction f32 bits in [51:20] for .fractional;
+//           a 52-bit mix of the address/fabric pair and the primary/total
+//           sizes for the range forms (the full range cannot fit alongside
+//           the header, and no consumer interprets these bits).
+// .cvt passes its opaque CUDA access property through unchanged, matching
+// the PTX contract that the converted policy represents the same property.
+void createpolicy_impl(const ptx_instruction *pI, ptx_thread_info *thread) {
+  const operand_info &dst = pI->dst();
+  assert(pI->get_type() == B64_TYPE);
+  const unsigned num_operands = pI->get_num_operands();
+  assert(num_operands >= 1 && num_operands <= 4);
+
+  bool fractional = false, range = false, fabric = false, cvt = false;
+  unsigned evict_codes[2] = {0, 0};
+  unsigned evict_count = 0;
+  auto evict_code = [](int option) -> unsigned {
+    switch (option) {
+      case EVICT_UNCHANGED_OPTION: return 1;
+      case EVICT_FIRST_OPTION: return 2;
+      case EVICT_NORMAL_OPTION: return 3;
+      case EVICT_LAST_OPTION: return 4;
+      default: return 0;
+    }
+  };
+  for (int option : pI->get_options()) {
+    if (option == FRACTIONAL_OPTION) fractional = true;
+    if (option == RANGE_OPTION) range = true;
+    if (option == FABRIC_OPTION) fabric = true;
+    if (option == CVT_OPTION) cvt = true;
+    if (unsigned code = evict_code(option)) {
+      assert(evict_count < 2 && "createpolicy takes at most two priorities");
+      evict_codes[evict_count++] = code;
+    }
+  }
+  assert((fractional ? 1 : 0) + (range ? 1 : 0) + (cvt ? 1 : 0) == 1);
+  assert(!fabric || range);
+
+  ptx_reg_t data;
+  data.u64 = 0;
+  if (cvt) {
+    assert(num_operands == 2);
+    data = thread->get_operand_value(pI->src1(), dst, B64_TYPE, thread, 1);
+    thread->set_operand_value(dst, data, B64_TYPE, thread, pI);
+    return;
+  }
+
+  // Secondary priority defaults to .L2::evict_unchanged (code 1).
+  const unsigned primary = evict_count > 0 ? evict_codes[0] : 1;
+  const unsigned secondary = evict_count > 1 ? evict_codes[1] : 1;
+  const uint64_t form = fractional ? 1 : (fabric ? 3 : 2);
+  uint64_t policy = (form << 60) | (uint64_t{primary} << 56) |
+                    (uint64_t{secondary} << 52);
+
+  if (fractional) {
+    // Operand is an optional f32 fraction in (0, 1]; default 1.0.
+    uint32_t fraction_bits = 0x3f800000u;  // 1.0f
+    if (num_operands == 2) {
+      const operand_info &op = pI->src1();
+      if (op.is_literal()) {
+        const float fraction =
+            op.get_type() == double_op_t
+                ? static_cast<float>(op.get_literal_value().f64)
+                : op.get_literal_value().f32;
+        memcpy(&fraction_bits, &fraction, sizeof(fraction_bits));
+      } else {
+        fraction_bits =
+            thread->get_operand_value(op, dst, F32_TYPE, thread, 1).u32;
+      }
+    } else {
+      assert(num_operands == 1);
+    }
+    policy |= uint64_t{fraction_bits} << 20;
+  } else {
+    // range:      policy, [a], primary-size, total-size
+    // range.fabric: policy, [aLe, aOff], primary-size, total-size
+    assert(num_operands == 4);
+    uint64_t mix = 0x9e3779b97f4a7c15ULL;
+    auto mix_in = [&mix](uint64_t value) {
+      mix ^= value + 0x9e3779b97f4a7c15ULL + (mix << 6) + (mix >> 2);
+    };
+    const operand_info &base = pI->src1();
+    if (fabric) {
+      // [aLe, aOff] parses as a double operand (type 4): a fabric logical
+      // endpoint id and a 64-bit offset within the fabric handle.  Neither
+      // is dereferenced; both identify the primary range.
+      assert(base.get_double_operand_type() == 4 &&
+             "createpolicy.range.fabric expects [aLe, aOff]");
+      mix_in(thread->get_reg(base.vec_symbol(0)).u64);
+      mix_in(thread->get_reg(base.vec_symbol(1)).u64);
+    } else {
+      // get_operand_value returns the address itself for a [reg]/[symbol]
+      // operand; it does not dereference it.
+      mix_in(thread->get_operand_value(base, dst, B64_TYPE, thread, 1).u64);
+    }
+    uint32_t sizes[2] = {0, 0};
+    for (unsigned i = 0; i < 2; ++i) {
+      const operand_info &op = pI->operand_lookup(2 + i);
+      sizes[i] = op.is_literal()
+                     ? static_cast<uint32_t>(op.get_literal_value().u64)
+                     : thread->get_operand_value(op, dst, U32_TYPE, thread, 1)
+                           .u32;
+      mix_in(sizes[i]);
+    }
+    assert(sizes[0] <= sizes[1] &&
+           "createpolicy primary-size must not exceed total-size");
+    policy |= mix & ((uint64_t{1} << 52) - 1);
+  }
+  data.u64 = policy;
+  thread->set_operand_value(dst, data, B64_TYPE, thread, pI);
+}
+
+// dp4a.atype.btype d, a, b, c;
+// d = c + sum over the four packed bytes of a and b, each byte interpreted
+// signed or unsigned according to atype/btype respectively.  The result
+// wraps modulo 2^32, matching the integer arithmetic of the instruction.
 void dp4a_impl(const ptx_instruction *pI, ptx_thread_info *thread) {
-  printf("DP4A instruction not implemented yet");
-  assert(0);
+  const operand_info &dst = pI->dst();
+  const std::list<int> types = pI->get_scalar_type();
+  assert(types.size() == 2 && "dp4a carries exactly two type specifiers");
+  auto type_it = types.begin();
+  const int a_type = *type_it++;
+  const int b_type = *type_it;
+  assert((a_type == S32_TYPE || a_type == U32_TYPE) &&
+         (b_type == S32_TYPE || b_type == U32_TYPE));
+
+  const uint32_t a =
+      thread->get_operand_value(pI->src1(), dst, U32_TYPE, thread, 1).u32;
+  const uint32_t b =
+      thread->get_operand_value(pI->src2(), dst, U32_TYPE, thread, 1).u32;
+  int64_t sum = static_cast<int32_t>(
+      thread->get_operand_value(pI->src3(), dst, U32_TYPE, thread, 1).u32);
+  for (unsigned byte = 0; byte < 4; ++byte) {
+    const uint32_t a_byte = (a >> (8 * byte)) & 0xffu;
+    const uint32_t b_byte = (b >> (8 * byte)) & 0xffu;
+    const int64_t a_value = a_type == S32_TYPE
+                                ? static_cast<int8_t>(a_byte)
+                                : static_cast<int64_t>(a_byte);
+    const int64_t b_value = b_type == S32_TYPE
+                                ? static_cast<int8_t>(b_byte)
+                                : static_cast<int64_t>(b_byte);
+    sum += a_value * b_value;
+  }
+  ptx_reg_t data;
+  data.u32 = static_cast<uint32_t>(sum);
+  thread->set_operand_value(dst, data, U32_TYPE, thread, pI);
 }
 
 void ex2_impl(const ptx_instruction *pI, ptx_thread_info *thread) {
