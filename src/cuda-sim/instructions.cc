@@ -223,9 +223,6 @@ ptx_reg_t srcOperandModifiers(ptx_reg_t opData, operand_info opInfo,
                               operand_info dstInfo, unsigned type,
                               ptx_thread_info *thread);
 
-void video_mem_instruction(const ptx_instruction *pI, ptx_thread_info *thread,
-                           int op_code);
-
 void sign_extend(ptx_reg_t &data, unsigned src_size, const operand_info &dst);
 
 static inline float f32_from_bits(uint32_t bits) {
@@ -7284,36 +7281,554 @@ void txq_impl(const ptx_instruction *pI, ptx_thread_info *thread) {
 void trap_impl(const ptx_instruction *pI, ptx_thread_info *thread) {
   inst_not_implemented(pI);
 }
+// ---------------------------------------------------------------------------
+// Video instructions (PTX ISA "Video Instructions"): scalar vop, vmad, and
+// SIMD vop2/vop4 forms, including byte/half selectors, destination merge,
+// saturation, secondary operations, and SIMD mask/accumulate forms.
+//
+// Semantics follow the PTX ISA specification: source elements are sign- or
+// zero-extended according to atype/btype, the primary operation is evaluated
+// in a wide signed intermediate, optional saturation clamps to the
+// destination element width, and only then is the secondary operation or
+// merge with the c operand applied.
+// ---------------------------------------------------------------------------
+
+static void video_fail(const ptx_instruction *pI, const char *message) {
+  fprintf(stderr, "GPGPU-Sim PTX: ERROR ** %s: %s\n", pI->get_opcode_cstr(),
+          message);
+  fflush(stderr);
+  abort();
+}
+
+static bool video_has_option(const ptx_instruction *pI, int option) {
+  for (int opt : pI->get_options()) {
+    if (opt == option) return true;
+  }
+  return false;
+}
+
+static std::vector<int> video_types(const ptx_instruction *pI, unsigned count) {
+  std::list<int> types = pI->get_scalar_type();
+  if (types.size() != count)
+    video_fail(pI, "unexpected number of type specifiers");
+  std::vector<int> result(types.begin(), types.end());
+  for (int type : result) {
+    if (type != U32_TYPE && type != S32_TYPE)
+      video_fail(pI, "video types must be .u32 or .s32");
+  }
+  return result;
+}
+
+// Reads the raw 32 bits of a register or integer-literal operand. Negation
+// and selectors are applied by the caller; .lo/.hi are not video modifiers.
+static uint32_t video_raw_bits(const ptx_instruction *pI,
+                               ptx_thread_info *thread, const operand_info &op,
+                               bool reg_only) {
+  if (op.get_operand_lohi() != 0)
+    video_fail(pI, ".lo/.hi are not video operand modifiers");
+  if (op.is_reg()) {
+    int reg_type = op.get_symbol()->type()->get_key().scalar_type();
+    if (reg_type == B64_TYPE || reg_type == S64_TYPE || reg_type == U64_TYPE ||
+        reg_type == F64_TYPE || reg_type == PRED_TYPE)
+      video_fail(pI, "operand must be a 32-bit register");
+    return thread->get_operand_value(op, pI->dst(), U32_TYPE, thread, 0).u32;
+  }
+  if (!reg_only && op.is_literal() &&
+      (op.get_type() == int_t || op.get_type() == unsigned_t)) {
+    return thread->get_operand_value(op, pI->dst(), U32_TYPE, thread, 0).u32;
+  }
+  video_fail(pI, "operand must be a 32-bit register");
+  return 0;
+}
+
+static void video_check_dst(const ptx_instruction *pI) {
+  const operand_info &dst = pI->dst();
+  int reg_type =
+      dst.is_reg() ? dst.get_symbol()->type()->get_key().scalar_type() : 0;
+  if (!dst.is_reg() || dst.get_operand_neg() || dst.get_operand_lohi() != 0 ||
+      reg_type == B64_TYPE || reg_type == S64_TYPE || reg_type == U64_TYPE ||
+      reg_type == F64_TYPE || reg_type == PRED_TYPE)
+    video_fail(pI, "destination must be a plain 32-bit register");
+}
+
+static void video_write(const ptx_instruction *pI, ptx_thread_info *thread,
+                        uint32_t value) {
+  ptx_reg_t data;
+  data.u64 = 0;
+  data.u32 = value;
+  thread->set_operand_value(pI->dst(), data, U32_TYPE, thread, pI);
+}
+
+// Sign- or zero-extends the selected byte/half/word element.
+static int64_t video_extract(uint32_t bits, int selector, bool signed_type) {
+  int width = 32;
+  int shift = 0;
+  if (selector >= 0) {
+    if (video_selector_is_half(selector)) {
+      width = 16;
+      shift = video_selector_digit(selector, 0) * 16;
+    } else {
+      width = 8;
+      shift = video_selector_digit(selector, 0) * 8;
+    }
+  }
+  uint32_t mask = width == 32 ? 0xFFFFFFFFu : ((1u << width) - 1u);
+  uint32_t element = (bits >> shift) & mask;
+  if (signed_type && width < 32 && (element & (1u << (width - 1))))
+    return (int64_t)element - (int64_t)(1u << width);
+  if (signed_type && width == 32) return (int64_t)(int32_t)element;
+  return (int64_t)element;
+}
+
+static __int128 video_clamp(__int128 value, bool signed_dst, int width) {
+  __int128 low = signed_dst ? -((__int128)1 << (width - 1)) : 0;
+  __int128 high = signed_dst ? (((__int128)1 << (width - 1)) - 1)
+                             : (((__int128)1 << width) - 1);
+  if (value < low) return low;
+  if (value > high) return high;
+  return value;
+}
+
+static int video_secop(const ptx_instruction *pI, bool allow_min_max) {
+  int secop = 0;
+  for (int opt : pI->get_options()) {
+    if (opt == ATOMIC_ADD || opt == ATOMIC_MIN || opt == ATOMIC_MAX) {
+      if (!allow_min_max && opt != ATOMIC_ADD)
+        video_fail(pI, "illegal secondary operation");
+      if (secop != 0 && secop != opt)
+        video_fail(pI, "multiple secondary operations");
+      secop = opt;
+    }
+  }
+  return secop;
+}
+
+static int video_cmpop(const ptx_instruction *pI, bool required) {
+  int cmpop = 0;
+  for (int opt : pI->get_options()) {
+    if (opt == EQ_OPTION || opt == NE_OPTION || opt == LT_OPTION ||
+        opt == LE_OPTION || opt == GT_OPTION || opt == GE_OPTION) {
+      if (!required) video_fail(pI, "comparison modifier not allowed");
+      if (cmpop != 0 && cmpop != opt)
+        video_fail(pI, "multiple comparison modifiers");
+      cmpop = opt;
+    }
+  }
+  if (required && cmpop == 0) video_fail(pI, "comparison modifier required");
+  return cmpop;
+}
+
+static bool video_compare(int cmpop, int64_t a, int64_t b) {
+  switch (cmpop) {
+    case EQ_OPTION:
+      return a == b;
+    case NE_OPTION:
+      return a != b;
+    case LT_OPTION:
+      return a < b;
+    case LE_OPTION:
+      return a <= b;
+    case GT_OPTION:
+      return a > b;
+    case GE_OPTION:
+      return a >= b;
+    default:
+      return false;
+  }
+}
+
+// Rejects options that no video form accepts; each form additionally checks
+// the options it does accept.
+static void video_check_options(const ptx_instruction *pI, bool allow_sat,
+                                bool allow_clamp_wrap, bool allow_po_scale) {
+  for (int opt : pI->get_options()) {
+    switch (opt) {
+      case SAT_OPTION:
+        if (!allow_sat) video_fail(pI, "illegal .sat modifier");
+        break;
+      case CLAMP_OPTION:
+      case WRAP_OPTION:
+        if (!allow_clamp_wrap) video_fail(pI, "illegal .clamp/.wrap modifier");
+        break;
+      case PO_OPTION:
+      case SHR7_OPTION:
+      case SHR15_OPTION:
+        if (!allow_po_scale) video_fail(pI, "illegal .po/.shr modifier");
+        break;
+      case ATOMIC_ADD:
+      case ATOMIC_MIN:
+      case ATOMIC_MAX:
+      case EQ_OPTION:
+      case NE_OPTION:
+      case LT_OPTION:
+      case LE_OPTION:
+      case GT_OPTION:
+      case GE_OPTION:
+        break;  // validated by video_secop / video_cmpop
+      default:
+        video_fail(pI, "unsupported modifier");
+    }
+  }
+}
+
+static void video_scalar_impl(const ptx_instruction *pI,
+                              ptx_thread_info *thread) {
+  const int opcode = pI->get_opcode();
+  const bool is_vset = opcode == VSET_OP;
+  const bool is_shift = opcode == VSHL_OP || opcode == VSHR_OP;
+  video_check_options(pI, !is_vset, is_shift, false);
+  const int secop = video_secop(pI, true);
+  const int cmpop = video_cmpop(pI, is_vset);
+
+  std::vector<int> types = video_types(pI, is_vset ? 2 : 3);
+  const int dtype = is_vset ? U32_TYPE : types[0];
+  const int atype = is_vset ? types[0] : types[1];
+  const int btype = is_vset ? types[1] : types[2];
+  if (is_shift && btype != U32_TYPE)
+    video_fail(pI, "shift amount type must be .u32");
+
+  unsigned operands = pI->get_num_operands();
+  if (operands != 3 && operands != 4)
+    video_fail(pI, "expected three or four operands");
+  video_check_dst(pI);
+  const int dsel = pI->dst().get_video_selector();
+  if (dsel >= 0 && operands != 4)
+    video_fail(pI, "destination selector requires the c operand");
+  if (dsel >= 0 && secop != 0)
+    video_fail(pI, "destination selector cannot combine with secondary op");
+  if (secop != 0 && operands != 4)
+    video_fail(pI, "secondary operation requires the c operand");
+
+  bool clamp = video_has_option(pI, CLAMP_OPTION);
+  bool wrap = video_has_option(pI, WRAP_OPTION);
+  if (is_shift && clamp == wrap)
+    video_fail(pI, "exactly one of .clamp/.wrap is required");
+
+  const operand_info &a_op = pI->src1();
+  const operand_info &b_op = pI->src2();
+  if (a_op.get_operand_neg() || b_op.get_operand_neg())
+    video_fail(pI, "operand negation is only allowed for vmad");
+  int64_t ta = video_extract(video_raw_bits(pI, thread, a_op, false),
+                             a_op.get_video_selector(), atype == S32_TYPE);
+  int64_t tb = video_extract(video_raw_bits(pI, thread, b_op, false),
+                             b_op.get_video_selector(), btype == S32_TYPE);
+
+  __int128 tmp = 0;
+  switch (opcode) {
+    case VADD_OP:
+      tmp = (__int128)ta + tb;
+      break;
+    case VSUB_OP:
+      tmp = (__int128)ta - tb;
+      break;
+    case VABSDIFF_OP:
+      tmp = ta >= tb ? (__int128)ta - tb : (__int128)tb - ta;
+      break;
+    case VMIN_OP:
+      tmp = ta < tb ? ta : tb;
+      break;
+    case VMAX_OP:
+      tmp = ta > tb ? ta : tb;
+      break;
+    case VSET_OP:
+      tmp = video_compare(cmpop, ta, tb) ? 1 : 0;
+      break;
+    case VSHL_OP:
+    case VSHR_OP: {
+      // tb is an unsigned extraction, so it is never negative.
+      int64_t shift = clamp ? (tb > 32 ? 32 : tb) : (tb & 31);
+      tmp = opcode == VSHL_OP ? (__int128)ta << shift : (__int128)(ta >> shift);
+      break;
+    }
+    default:
+      video_fail(pI, "not a scalar video instruction");
+  }
+
+  if (video_has_option(pI, SAT_OPTION)) {
+    int width = dsel < 0 ? 32 : (video_selector_is_half(dsel) ? 16 : 8);
+    tmp = video_clamp(tmp, dtype == S32_TYPE, width);
+  }
+
+  uint32_t result;
+  if (dsel >= 0) {
+    const operand_info &c_op = pI->src3();
+    if (c_op.get_operand_neg() || c_op.get_video_selector() >= 0)
+      video_fail(pI, "invalid c operand");
+    uint32_t c_bits = video_raw_bits(pI, thread, c_op, false);
+    int width = video_selector_is_half(dsel) ? 16 : 8;
+    int shift = video_selector_digit(dsel, 0) * width;
+    uint32_t mask = ((1u << width) - 1u) << shift;
+    result = (c_bits & ~mask) | (((uint32_t)tmp << shift) & mask);
+  } else if (secop != 0) {
+    const operand_info &c_op = pI->src3();
+    if (c_op.get_operand_neg() || c_op.get_video_selector() >= 0)
+      video_fail(pI, "invalid c operand");
+    uint32_t c_bits = video_raw_bits(pI, thread, c_op, false);
+    int64_t c = dtype == S32_TYPE ? (int64_t)(int32_t)c_bits : (int64_t)c_bits;
+    if (secop == ATOMIC_ADD)
+      tmp += c;
+    else if (secop == ATOMIC_MIN)
+      tmp = tmp < c ? tmp : c;
+    else
+      tmp = tmp > c ? tmp : c;
+    result = (uint32_t)tmp;
+  } else {
+    // A fourth operand without a secondary op or destination selector is
+    // accepted by ptxas; the primary result replaces it entirely.
+    result = (uint32_t)tmp;
+  }
+  video_write(pI, thread, result);
+}
+
+static void video_vmad_impl(const ptx_instruction *pI,
+                            ptx_thread_info *thread) {
+  video_check_options(pI, true, false, true);
+  if (video_secop(pI, true) != 0)
+    video_fail(pI, "vmad has no secondary operation");
+  video_cmpop(pI, false);
+  std::vector<int> types = video_types(pI, 3);
+  const int atype = types[1];
+  const int btype = types[2];
+  if (pI->get_num_operands() != 4) video_fail(pI, "expected four operands");
+  video_check_dst(pI);
+  if (pI->dst().get_video_selector() >= 0)
+    video_fail(pI, "vmad has no destination selector");
+
+  const bool po = video_has_option(pI, PO_OPTION);
+  const bool shr7 = video_has_option(pI, SHR7_OPTION);
+  const bool shr15 = video_has_option(pI, SHR15_OPTION);
+  if (shr7 && shr15) video_fail(pI, "multiple shift-right modifiers");
+
+  const operand_info &a_op = pI->src1();
+  const operand_info &b_op = pI->src2();
+  const operand_info &c_op = pI->src3();
+  if (c_op.get_video_selector() >= 0) video_fail(pI, "invalid c operand");
+  const bool a_neg = a_op.get_operand_neg();
+  const bool b_neg = b_op.get_operand_neg();
+  const bool c_neg = c_op.get_operand_neg();
+  if (po && (a_neg || b_neg || c_neg))
+    video_fail(pI, ".po cannot combine with operand negation");
+  const bool product_neg = a_neg != b_neg;
+  if (product_neg && c_neg)
+    video_fail(pI, "negation limited to either (a xor b) or c");
+
+  int64_t ta = video_extract(video_raw_bits(pI, thread, a_op, false),
+                             a_op.get_video_selector(), atype == S32_TYPE);
+  int64_t tb = video_extract(video_raw_bits(pI, thread, b_op, false),
+                             b_op.get_video_selector(), btype == S32_TYPE);
+  uint32_t c_bits = video_raw_bits(pI, thread, c_op, false);
+
+  const bool signed_final =
+      atype == S32_TYPE || btype == S32_TYPE || product_neg || c_neg;
+  __int128 tmp = (__int128)ta * tb;
+  if (product_neg) tmp = -tmp;
+  int64_t c = signed_final ? (int64_t)(int32_t)c_bits : (int64_t)c_bits;
+  if (c_neg) c = -c;
+  tmp += c + (po ? 1 : 0);
+  if (shr7) tmp >>= 7;
+  if (shr15) tmp >>= 15;
+  if (video_has_option(pI, SAT_OPTION))
+    tmp = video_clamp(tmp, signed_final, 32);
+  video_write(pI, thread, (uint32_t)tmp);
+}
+
+static void video_simd_impl(const ptx_instruction *pI,
+                            ptx_thread_info *thread) {
+  const int opcode = pI->get_opcode();
+  const bool simd2 = opcode == VADD2_OP || opcode == VSUB2_OP ||
+                     opcode == VAVRG2_OP || opcode == VABSDIFF2_OP ||
+                     opcode == VMIN2_OP || opcode == VMAX2_OP ||
+                     opcode == VSET2_OP;
+  const bool is_vset = opcode == VSET2_OP || opcode == VSET4_OP;
+  const int lanes = simd2 ? 2 : 4;
+  const int width = simd2 ? 16 : 8;
+  video_check_options(pI, !is_vset, false, false);
+  const int secop = video_secop(pI, false);
+  const int cmpop = video_cmpop(pI, is_vset);
+  const bool sat = video_has_option(pI, SAT_OPTION);
+  if (sat && secop != 0)
+    video_fail(pI, ".sat cannot combine with the .add accumulate form");
+
+  std::vector<int> types = video_types(pI, is_vset ? 2 : 3);
+  const int dtype = is_vset ? U32_TYPE : types[0];
+  const int atype = is_vset ? types[0] : types[1];
+  const int btype = is_vset ? types[1] : types[2];
+
+  if (pI->get_num_operands() != 4) video_fail(pI, "expected four operands");
+  video_check_dst(pI);
+  const operand_info &a_op = pI->src1();
+  const operand_info &b_op = pI->src2();
+  const operand_info &c_op = pI->src3();
+  if (a_op.get_operand_neg() || b_op.get_operand_neg() ||
+      c_op.get_operand_neg() || c_op.get_video_selector() >= 0)
+    video_fail(pI, "invalid operand modifier");
+  // SIMD a, b and c are registers; immediates have no selector form.
+  uint32_t a_bits = video_raw_bits(pI, thread, a_op, true);
+  uint32_t b_bits = video_raw_bits(pI, thread, b_op, true);
+  uint32_t c_bits = video_raw_bits(pI, thread, c_op, true);
+
+  // Destination mask positions; default is every lane.
+  bool masked[4] = {true, true, true, true};
+  int mask_selector = pI->dst().get_video_selector();
+  if (mask_selector >= 0) {
+    for (int i = 0; i < 4; ++i) masked[i] = false;
+    for (int i = 0; i < video_selector_digit_count(mask_selector); ++i)
+      masked[video_selector_digit(mask_selector, i)] = true;
+  }
+  // Source selectors list element indices high lane first, over the
+  // combined a (indices 0..lanes-1) and b (lanes..2*lanes-1) elements.
+  int a_index[4], b_index[4];
+  for (int pos = 0; pos < lanes; ++pos) {
+    a_index[pos] = pos;
+    b_index[pos] = lanes + pos;
+  }
+  int a_selector = a_op.get_video_selector();
+  int b_selector = b_op.get_video_selector();
+  for (int pos = 0; pos < lanes; ++pos) {
+    int digit = lanes - 1 - pos;
+    if (a_selector >= 0) a_index[pos] = video_selector_digit(a_selector, digit);
+    if (b_selector >= 0) b_index[pos] = video_selector_digit(b_selector, digit);
+  }
+
+  auto element = [&](int index, bool signed_type) -> int64_t {
+    uint32_t bits = index < lanes ? a_bits : b_bits;
+    int shift = (index % lanes) * width;
+    uint32_t mask = (1u << width) - 1u;
+    uint32_t value = (bits >> shift) & mask;
+    if (signed_type && (value & (1u << (width - 1))))
+      return (int64_t)value - (int64_t)(1u << width);
+    return (int64_t)value;
+  };
+
+  int64_t lane_result[4] = {0, 0, 0, 0};
+  for (int pos = 0; pos < lanes; ++pos) {
+    int64_t va = element(a_index[pos], atype == S32_TYPE);
+    int64_t vb = element(b_index[pos], btype == S32_TYPE);
+    int64_t t = 0;
+    switch (opcode) {
+      case VADD2_OP:
+      case VADD4_OP:
+        t = va + vb;
+        break;
+      case VSUB2_OP:
+      case VSUB4_OP:
+        t = va - vb;
+        break;
+      case VAVRG2_OP:
+      case VAVRG4_OP: {
+        int64_t sum = va + vb;
+        t = sum >= 0 ? (sum + 1) >> 1 : sum >> 1;
+        break;
+      }
+      case VABSDIFF2_OP:
+      case VABSDIFF4_OP:
+        t = va >= vb ? va - vb : vb - va;
+        break;
+      case VMIN2_OP:
+      case VMIN4_OP:
+        t = va < vb ? va : vb;
+        break;
+      case VMAX2_OP:
+      case VMAX4_OP:
+        t = va > vb ? va : vb;
+        break;
+      case VSET2_OP:
+      case VSET4_OP:
+        t = video_compare(cmpop, va, vb) ? 1 : 0;
+        break;
+      default:
+        video_fail(pI, "not a SIMD video instruction");
+    }
+    if (sat) t = (int64_t)video_clamp(t, dtype == S32_TYPE, width);
+    lane_result[pos] = t;
+  }
+
+  uint32_t result;
+  if (secop != 0) {
+    int64_t accumulated = (int64_t)c_bits;
+    for (int pos = 0; pos < lanes; ++pos)
+      if (masked[pos]) accumulated += lane_result[pos];
+    result = (uint32_t)accumulated;
+  } else {
+    result = c_bits;
+    for (int pos = 0; pos < lanes; ++pos) {
+      if (!masked[pos]) continue;
+      uint32_t mask = ((1u << width) - 1u) << (pos * width);
+      result = (result & ~mask) |
+               (((uint32_t)lane_result[pos] << (pos * width)) & mask);
+    }
+  }
+  video_write(pI, thread, result);
+}
+
 void vabsdiff_impl(const ptx_instruction *pI, ptx_thread_info *thread) {
-  inst_not_implemented(pI);
+  video_scalar_impl(pI, thread);
 }
 void vadd_impl(const ptx_instruction *pI, ptx_thread_info *thread) {
-  inst_not_implemented(pI);
+  video_scalar_impl(pI, thread);
 }
 void vmad_impl(const ptx_instruction *pI, ptx_thread_info *thread) {
-  inst_not_implemented(pI);
+  video_vmad_impl(pI, thread);
 }
-
-#define VMAX 0
-#define VMIN 1
-
 void vmax_impl(const ptx_instruction *pI, ptx_thread_info *thread) {
-  video_mem_instruction(pI, thread, VMAX);
+  video_scalar_impl(pI, thread);
 }
 void vmin_impl(const ptx_instruction *pI, ptx_thread_info *thread) {
-  video_mem_instruction(pI, thread, VMIN);
+  video_scalar_impl(pI, thread);
 }
 void vset_impl(const ptx_instruction *pI, ptx_thread_info *thread) {
-  inst_not_implemented(pI);
+  video_scalar_impl(pI, thread);
 }
 void vshl_impl(const ptx_instruction *pI, ptx_thread_info *thread) {
-  inst_not_implemented(pI);
+  video_scalar_impl(pI, thread);
 }
 void vshr_impl(const ptx_instruction *pI, ptx_thread_info *thread) {
-  inst_not_implemented(pI);
+  video_scalar_impl(pI, thread);
 }
 void vsub_impl(const ptx_instruction *pI, ptx_thread_info *thread) {
-  inst_not_implemented(pI);
+  video_scalar_impl(pI, thread);
+}
+void vadd2_impl(const ptx_instruction *pI, ptx_thread_info *thread) {
+  video_simd_impl(pI, thread);
+}
+void vsub2_impl(const ptx_instruction *pI, ptx_thread_info *thread) {
+  video_simd_impl(pI, thread);
+}
+void vavrg2_impl(const ptx_instruction *pI, ptx_thread_info *thread) {
+  video_simd_impl(pI, thread);
+}
+void vabsdiff2_impl(const ptx_instruction *pI, ptx_thread_info *thread) {
+  video_simd_impl(pI, thread);
+}
+void vmin2_impl(const ptx_instruction *pI, ptx_thread_info *thread) {
+  video_simd_impl(pI, thread);
+}
+void vmax2_impl(const ptx_instruction *pI, ptx_thread_info *thread) {
+  video_simd_impl(pI, thread);
+}
+void vset2_impl(const ptx_instruction *pI, ptx_thread_info *thread) {
+  video_simd_impl(pI, thread);
+}
+void vadd4_impl(const ptx_instruction *pI, ptx_thread_info *thread) {
+  video_simd_impl(pI, thread);
+}
+void vsub4_impl(const ptx_instruction *pI, ptx_thread_info *thread) {
+  video_simd_impl(pI, thread);
+}
+void vavrg4_impl(const ptx_instruction *pI, ptx_thread_info *thread) {
+  video_simd_impl(pI, thread);
+}
+void vabsdiff4_impl(const ptx_instruction *pI, ptx_thread_info *thread) {
+  video_simd_impl(pI, thread);
+}
+void vmin4_impl(const ptx_instruction *pI, ptx_thread_info *thread) {
+  video_simd_impl(pI, thread);
+}
+void vmax4_impl(const ptx_instruction *pI, ptx_thread_info *thread) {
+  video_simd_impl(pI, thread);
+}
+void vset4_impl(const ptx_instruction *pI, ptx_thread_info *thread) {
+  video_simd_impl(pI, thread);
 }
 
 void vote_impl(const ptx_instruction *pI, ptx_thread_info *thread) {
@@ -7485,75 +8000,4 @@ ptx_reg_t srcOperandModifiers(ptx_reg_t opData, operand_info opInfo,
   }
 
   return result;
-}
-
-void video_mem_instruction(const ptx_instruction *pI, ptx_thread_info *thread,
-                           int op_code) {
-  const operand_info &dst = pI->dst();    // d
-  const operand_info &src1 = pI->src1();  // a
-  const operand_info &src2 = pI->src2();  // b
-  const operand_info &src3 = pI->src3();  // c
-
-  const unsigned i_type = pI->get_type();
-
-  std::list<int> scalar_type;
-  std::list<int> options;
-
-  ptx_reg_t a, b, ta, tb, c, data;
-
-  a = thread->get_operand_value(src1, dst, i_type, thread, 1);
-  b = thread->get_operand_value(src2, dst, i_type, thread, 1);
-  c = thread->get_operand_value(src3, dst, i_type, thread, 1);
-
-  // TODO: implement this
-  ta = a;
-  tb = b;
-
-  options = pI->get_options();
-  assert(options.size() == 1);
-
-  auto option = options.begin();
-  assert(*option == ATOMIC_MAX || *option == ATOMIC_MIN);
-
-  switch (i_type) {
-    case S32_TYPE: {
-      // assert all operands are S32_TYPE:
-      scalar_type = pI->get_scalar_type();
-      for (std::list<int>::iterator scalar = scalar_type.begin();
-           scalar != scalar_type.end(); scalar++) {
-        assert(*scalar == S32_TYPE);
-      }
-      assert(scalar_type.size() == 3);
-      scalar_type.clear();
-
-      switch (op_code) {
-        case VMAX:
-          data.s32 = MY_MAX_I(ta.s32, tb.s32);
-          break;
-        case VMIN:
-          data.s32 = MY_MIN_I(ta.s32, tb.s32);
-          break;
-        default:
-          assert(0);
-      }
-
-      switch (*option) {
-        case ATOMIC_MAX:
-          data.s32 = MY_MAX_I(data.s32, c.s32);
-          break;
-        case ATOMIC_MIN:
-          data.s32 = MY_MIN_I(data.s32, c.s32);
-          break;
-        default:
-          assert(0);  // not yet implemented
-      }
-      break;
-    }
-    default:
-      assert(0);  // not yet implemented
-  }
-
-  thread->set_operand_value(dst, data, i_type, thread, pI);
-
-  return;
 }

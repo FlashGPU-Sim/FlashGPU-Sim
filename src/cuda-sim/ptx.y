@@ -248,6 +248,10 @@ class ptx_recognizer;
 %token	PRMT_ECR_MODE;
 %token	WRAP_OPTION;
 %token	CLAMP_OPTION;
+%token	PO_OPTION;
+%token	SHR7_OPTION;
+%token	SHR15_OPTION;
+%token <int_value> VIDEO_SELECTOR;
 %token	LEFT_OPTION;
 %token	RIGHT_OPTION;
 %token	TENSOR_OPTION;
@@ -705,6 +709,9 @@ option: type_spec
 	| IDX_OPTION { recognizer->add_option(IDX_OPTION); }
 	| WRAP_OPTION { recognizer->add_option(WRAP_OPTION); }
 	| CLAMP_OPTION { recognizer->add_option(CLAMP_OPTION); }
+	| PO_OPTION { recognizer->add_option(PO_OPTION); }
+	| SHR7_OPTION { recognizer->add_option(SHR7_OPTION); }
+	| SHR15_OPTION { recognizer->add_option(SHR15_OPTION); }
 	| LEFT_OPTION { recognizer->add_option(LEFT_OPTION); }
 	| RIGHT_OPTION { recognizer->add_option(RIGHT_OPTION); }
 	| REPLACE_OPTION { recognizer->add_option(REPLACE_OPTION); }
@@ -862,6 +869,11 @@ operand: IDENTIFIER  { recognizer->add_scalar_operand( $1 ); }
 	| MINUS IDENTIFIER LO_OPTION { recognizer->add_scalar_operand( $2 ); recognizer->change_operand_lohi(1); recognizer->change_operand_neg();}
 	| IDENTIFIER HI_OPTION { recognizer->add_scalar_operand( $1 ); recognizer->change_operand_lohi(2);}
 	| MINUS IDENTIFIER HI_OPTION { recognizer->add_scalar_operand( $2 ); recognizer->change_operand_lohi(2); recognizer->change_operand_neg();}
+	| IDENTIFIER VIDEO_SELECTOR { recognizer->add_scalar_operand( $1 ); recognizer->change_operand_video_selector($2); }
+	| MINUS IDENTIFIER VIDEO_SELECTOR { recognizer->add_scalar_operand( $2 ); recognizer->change_operand_video_selector($3); recognizer->change_operand_neg(); }
+	| IDENTIFIER B32_TYPE { recognizer->add_scalar_operand( $1 ); recognizer->change_operand_video_selector(encode_video_selector(".b32")); }
+	| IDENTIFIER B1_TYPE { recognizer->add_scalar_operand( $1 ); recognizer->change_operand_video_selector(encode_video_selector(".b1")); }
+	| MINUS IDENTIFIER B1_TYPE { recognizer->add_scalar_operand( $2 ); recognizer->change_operand_video_selector(encode_video_selector(".b1")); recognizer->change_operand_neg(); }
 	| IDENTIFIER PIPE IDENTIFIER { recognizer->add_2vector_operand($1,$3); recognizer->change_double_operand_type(-1);}
 	| IDENTIFIER PIPE IDENTIFIER LO_OPTION { recognizer->add_2vector_operand($1,$3); recognizer->change_double_operand_type(-1); recognizer->change_operand_lohi(1);}
 	| IDENTIFIER PIPE IDENTIFIER HI_OPTION { recognizer->add_2vector_operand($1,$3); recognizer->change_double_operand_type(-1); recognizer->change_operand_lohi(2);}

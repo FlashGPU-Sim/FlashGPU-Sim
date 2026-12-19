@@ -1463,6 +1463,29 @@ inst_class_t classify_inst(const ptx_instruction *inst) {
   case SHL_OP:
   case SHR_OP:
   case SUBC_OP:
+  case VABSDIFF_OP:
+  case VADD_OP:
+  case VMAD_OP:
+  case VMAX_OP:
+  case VMIN_OP:
+  case VSET_OP:
+  case VSHL_OP:
+  case VSHR_OP:
+  case VSUB_OP:
+  case VADD2_OP:
+  case VSUB2_OP:
+  case VAVRG2_OP:
+  case VABSDIFF2_OP:
+  case VMIN2_OP:
+  case VMAX2_OP:
+  case VSET2_OP:
+  case VADD4_OP:
+  case VSUB4_OP:
+  case VAVRG4_OP:
+  case VABSDIFF4_OP:
+  case VMIN4_OP:
+  case VMAX4_OP:
+  case VSET4_OP:
   case VOTE_OP:
   case ACTIVEMASK_OP:
   case XOR_OP:

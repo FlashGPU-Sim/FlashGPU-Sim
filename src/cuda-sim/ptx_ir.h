@@ -54,6 +54,35 @@ using flash_gpgpu_sim::mma_shape_type;
 class gpgpu_context;
 class function_info;
 
+// Video instruction operand selectors (.b0, .h1, .h10, .b3210, ...).
+// Encoded as: bit 16 = half-word selector ('h'), bit 15 = invalid (digit
+// above 7 or more than four digits), bits 14:12 = digit count, bits 11:0 =
+// up to four digits, three bits each, first digit most significant. -1
+// means no selector was written.
+inline int encode_video_selector(const char *text) {
+  // text is ".b<digits>" or ".h<digits>".
+  int code = (text[1] == 'h') ? (1 << 16) : 0;
+  int count = 0;
+  int digits = 0;
+  for (const char *p = text + 2; *p >= '0' && *p <= '9'; ++p) {
+    int digit = *p - '0';
+    if (digit > 7 || count >= 4) code |= (1 << 15);
+    if (count < 4) digits = (digits << 3) | (digit > 7 ? 7 : digit);
+    if (count < 7) ++count;
+  }
+  return code | (count << 12) | digits;
+}
+inline bool video_selector_is_invalid(int code) {
+  return (code & (1 << 15)) != 0;
+}
+inline bool video_selector_is_half(int code) { return (code & (1 << 16)) != 0; }
+inline int video_selector_digit_count(int code) { return (code >> 12) & 0x7; }
+inline int video_selector_digit(int code, int index) {
+  // index 0 is the first (leftmost) digit as written.
+  int count = video_selector_digit_count(code);
+  return (code >> (3 * (count - 1 - index))) & 0x7;
+}
+
 namespace flash_gpgpu_sim {
 void run_ptx_register_allocation(function_info *func);
 void run_ptx_reorder(function_info *func);
@@ -742,6 +771,7 @@ class operand_info {
     m_double_operand_type = 0;
     m_operand_neg = false;
     m_const_mem_offset = (unsigned)-1;
+    m_video_selector = -1;
     m_value.m_int = 0;
     m_value.m_unsigned = (unsigned)-1;
     m_value.m_float = 0;
@@ -983,6 +1013,8 @@ class operand_info {
   enum _memory_space_t get_addr_space() const { return m_addr_space; }
   void set_operand_lohi(int set_value) { m_operand_lohi = set_value; }
   int get_operand_lohi() const { return m_operand_lohi; }
+  void set_video_selector(int set_value) { m_video_selector = set_value; }
+  int get_video_selector() const { return m_video_selector; }
   void set_double_operand_type(int set_value) {
     m_double_operand_type = set_value;
   }
@@ -1005,6 +1037,7 @@ class operand_info {
   bool m_immediate_address;
   enum _memory_space_t m_addr_space;
   int m_operand_lohi;
+  int m_video_selector;
   int m_double_operand_type;
   bool m_operand_neg;
   addr_t m_const_mem_offset;

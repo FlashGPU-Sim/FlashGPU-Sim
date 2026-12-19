@@ -665,11 +665,21 @@ void ptx_recognizer::add_scalar_type_spec(int type_spec) {
         (g_opcode == -1) || (g_opcode == CVT_OP) || (g_opcode == SET_OP) ||
             (g_opcode == SLCT_OP) || (g_opcode == TEX_OP) ||
             (g_opcode == MMA_OP) || (g_opcode == TENSOR_MMA_OP) ||
-            (g_opcode == FMA_OP) ||
-            (g_opcode == WGMMA_MMA_ASYNC_OP) ||
-            (g_opcode == WGMMA_MMA_ASYNC_SP_OP) ||
-            (g_opcode == DP4A_OP) || (g_opcode == VMIN_OP) || (g_opcode == VMAX_OP),
-        "only cvt, set, slct, tex, mma, fma, wgmma, vmin, vmax and dp4a can have "
+            (g_opcode == FMA_OP) || (g_opcode == WGMMA_MMA_ASYNC_OP) ||
+            (g_opcode == WGMMA_MMA_ASYNC_SP_OP) || (g_opcode == DP4A_OP) ||
+            (g_opcode == VABSDIFF_OP) || (g_opcode == VADD_OP) ||
+            (g_opcode == VMAD_OP) || (g_opcode == VMAX_OP) ||
+            (g_opcode == VMIN_OP) || (g_opcode == VSET_OP) ||
+            (g_opcode == VSHL_OP) || (g_opcode == VSHR_OP) ||
+            (g_opcode == VSUB_OP) || (g_opcode == VADD2_OP) ||
+            (g_opcode == VSUB2_OP) || (g_opcode == VAVRG2_OP) ||
+            (g_opcode == VABSDIFF2_OP) || (g_opcode == VMIN2_OP) ||
+            (g_opcode == VMAX2_OP) || (g_opcode == VSET2_OP) ||
+            (g_opcode == VADD4_OP) || (g_opcode == VSUB4_OP) ||
+            (g_opcode == VAVRG4_OP) || (g_opcode == VABSDIFF4_OP) ||
+            (g_opcode == VMIN4_OP) || (g_opcode == VMAX4_OP) ||
+            (g_opcode == VSET4_OP),
+        "only cvt, set, slct, tex, mma, fma, wgmma, video and dp4a can have "
         "more than one type specifier.");
   }
   g_scalar_type_spec = type_spec;
@@ -1162,6 +1172,68 @@ void ptx_recognizer::change_double_operand_type(int operand_type) {
   } else {
     g_operands.back().set_double_operand_type(operand_type);
   }
+}
+
+void ptx_recognizer::change_operand_video_selector(int selector) {
+  PTX_PARSE_GPPRINTF("change_operand_video_selector");
+  assert(!g_operands.empty());
+
+  const bool scalar =
+      g_opcode == VABSDIFF_OP || g_opcode == VADD_OP || g_opcode == VMAD_OP ||
+      g_opcode == VMAX_OP || g_opcode == VMIN_OP || g_opcode == VSET_OP ||
+      g_opcode == VSHL_OP || g_opcode == VSHR_OP || g_opcode == VSUB_OP;
+  const bool simd2 = g_opcode == VADD2_OP || g_opcode == VSUB2_OP ||
+                     g_opcode == VAVRG2_OP || g_opcode == VABSDIFF2_OP ||
+                     g_opcode == VMIN2_OP || g_opcode == VMAX2_OP ||
+                     g_opcode == VSET2_OP;
+  const bool simd4 = g_opcode == VADD4_OP || g_opcode == VSUB4_OP ||
+                     g_opcode == VAVRG4_OP || g_opcode == VABSDIFF4_OP ||
+                     g_opcode == VMIN4_OP || g_opcode == VMAX4_OP ||
+                     g_opcode == VSET4_OP;
+  parse_assert(scalar || simd2 || simd4,
+               "Error: video selector on non-video instruction.");
+
+  parse_assert(!video_selector_is_invalid(selector),
+               "Error: unknown video selector.");
+  const unsigned index = g_operands.size() - 1;
+  const bool half = video_selector_is_half(selector);
+  const int count = video_selector_digit_count(selector);
+  bool valid = false;
+  if (scalar) {
+    // Destination merge / source extraction: .b0-.b3 or .h0-.h1. vmad has
+    // no destination selector; the c operand never carries a selector.
+    valid = index <= 2 && !(g_opcode == VMAD_OP && index == 0) && count == 1 &&
+            ((half && video_selector_digit(selector, 0) <= 1) ||
+             (!half && video_selector_digit(selector, 0) <= 3));
+  } else if (simd2) {
+    if (index == 0) {
+      // Destination mask: .h0, .h1 or .h10.
+      valid = half && ((count == 1 && video_selector_digit(selector, 0) <= 1) ||
+                       (count == 2 && video_selector_digit(selector, 0) == 1 &&
+                        video_selector_digit(selector, 1) == 0));
+    } else if (index <= 2) {
+      // Source selector .hxy over the four half-words of a and b.
+      valid = half && count == 2 && video_selector_digit(selector, 0) <= 3 &&
+              video_selector_digit(selector, 1) <= 3;
+    }
+  } else {
+    if (index == 0) {
+      // Destination mask: any nonempty descending subset of .b3210.
+      valid = !half && count >= 1 && count <= 4;
+      for (int i = 0; valid && i < count; ++i) {
+        valid = video_selector_digit(selector, i) <= 3 &&
+                (i == 0 || video_selector_digit(selector, i) <
+                               video_selector_digit(selector, i - 1));
+      }
+    } else if (index <= 2) {
+      // Source selector .bxyzw over the eight bytes of a and b.
+      valid = !half && count == 4;
+      for (int i = 0; valid && i < 4; ++i)
+        valid = video_selector_digit(selector, i) <= 7;
+    }
+  }
+  parse_assert(valid, "Error: incorrect video selector for operand.");
+  g_operands.back().set_video_selector(selector);
 }
 
 void ptx_recognizer::change_operand_neg() {
