@@ -1412,7 +1412,7 @@ class ptx_instruction : public warp_inst_t {
   unsigned m_barrier_op;
   bool m_parity_op = false;
   unsigned m_shfl_op;
-  unsigned m_prmt_op;
+  unsigned m_prmt_op = 0;
 
   std::list<int> m_scalar_type;
   memory_space_t m_space_spec;
