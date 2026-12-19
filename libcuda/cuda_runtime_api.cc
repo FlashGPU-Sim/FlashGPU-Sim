@@ -4244,8 +4244,11 @@ __host__ cudaError_t CUDARTAPI cudaMallocPitch(void **devPtr, size_t *pitch,
 
 __host__ cudaError_t CUDARTAPI cudaMallocArray(
     struct cudaArray **array, const struct cudaChannelFormatDesc *desc,
-    size_t width, size_t height __dv(1)) {
-  return cudaMallocArrayInternal(array, desc, width, height);
+    size_t width, size_t height __dv(0), unsigned int flags __dv(0)) {
+  cudaError_t err = cudaMallocArrayInternal(array, desc, width,
+                                            height ? height : 1);
+  if (err == cudaSuccess && *array) (*array)->flags = flags;
+  return err;
 }
 
 __host__ cudaError_t CUDARTAPI cudaFree(void *devPtr) {

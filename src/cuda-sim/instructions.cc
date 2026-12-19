@@ -7616,21 +7616,14 @@ void tex_impl(const ptx_instruction *pI, ptx_thread_info *thread) {
     }
     bool linear = obj->filter_mode == 1 && !int_coords;
     if (linear && geom != GEOM_MODIFIER_3D) {
-      ts_sample_linear(thread, v, su, geom == GEOM_MODIFIER_1D ||
-                                            geom == GEOM_MODIFIER_A1D
-                                        ? 0.5
-                                        : sw,
-                       slayer, flt);
+      double sample_w =
+          geom == GEOM_MODIFIER_1D || geom == GEOM_MODIFIER_A1D ? 0.5 : sw;
+      ts_sample_linear(thread, v, su, sample_w, slayer, flt);
       // Raw values are not meaningful under filtering; mirror the
       // nearest texel for integer destinations.
+      double nearest[4];
       ts_sample_point(thread, v, (int)floor(su), (int)floor(sw), slayer,
-                      raw, flt /* overwritten below */);
-      ts_sample_linear(thread, v, su,
-                       geom == GEOM_MODIFIER_1D ||
-                               geom == GEOM_MODIFIER_A1D
-                           ? 0.5
-                           : sw,
-                       slayer, flt);
+                      raw, nearest);
     } else if (linear && geom == GEOM_MODIFIER_3D) {
       double fz = sz - 0.5;
       int z0 = (int)floor(fz);

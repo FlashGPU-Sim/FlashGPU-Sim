@@ -2709,7 +2709,11 @@ static unsigned get_tex_datasize(const ptx_instruction *pI,
   // legacy named references use the kernel's texinfo snapshot when
   // one exists.  Either way the timing model only needs a data
   // granularity, so fall back to a full texel.
-  const operand_info &src1 = pI->src1();
+  // sust/sured carry the surface as operand 0; the rest as operand 1.
+  const operand_info &src1 =
+      (pI->get_opcode() == SUST_OP || pI->get_opcode() == SURED_OP)
+          ? pI->dst()
+          : pI->src1();
   gpgpu_t *gpu = thread->get_gpu();
   const tex_surf_object *obj = NULL;
   if (src1.is_reg()) {
