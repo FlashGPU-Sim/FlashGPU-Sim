@@ -129,6 +129,12 @@ void tensormap_descriptor_t::print() const {
       return "TMA_SWIZZLE_128B";
     case TMA_SWIZZLE_96B:
       return "TMA_SWIZZLE_96B";
+    case TMA_SWIZZLE_128B_ATOM_32B:
+      return "TMA_SWIZZLE_128B_ATOM_32B";
+    case TMA_SWIZZLE_128B_ATOM_32B_FLIP_8B:
+      return "TMA_SWIZZLE_128B_ATOM_32B_FLIP_8B";
+    case TMA_SWIZZLE_128B_ATOM_64B:
+      return "TMA_SWIZZLE_128B_ATOM_64B";
     default:
       return "TMA_SWIZZLE_UNKNOWN";
     }
@@ -326,8 +332,24 @@ void handle_tensormap_inst(const ptx_instruction *pI, ptx_thread_info *thread) {
 
     } else if (is_elemtype) {
       // tensormap.replace.tile.elemtype [dst], value
+      // PTX elemtype numbering differs from the internal/driver
+      // numbering for the float types; map it explicitly.  Values
+      // 13-15 are the sub-byte packed types.
       uint32_t value = get_operand_u32(thread, pI->src1());
-      desc.fields.tensorDataType = value;
+      static const uint32_t kPtxElemtypeToInternal[] = {
+          TMA_DTYPE_U8,       TMA_DTYPE_U16,    TMA_DTYPE_U32,
+          TMA_DTYPE_S32,      TMA_DTYPE_U64,    TMA_DTYPE_S64,
+          TMA_DTYPE_F16,      TMA_DTYPE_F32,    TMA_DTYPE_F32_FTZ,
+          TMA_DTYPE_F64,      TMA_DTYPE_BF16,   TMA_DTYPE_TF32,
+          TMA_DTYPE_TF32_FTZ, TMA_DTYPE_B4X16,  TMA_DTYPE_B4X16_P64,
+          TMA_DTYPE_B6X16,
+      };
+      if (value >= sizeof(kPtxElemtypeToInternal) /
+                       sizeof(kPtxElemtypeToInternal[0])) {
+        printf("TMA ERROR: invalid tensormap.replace elemtype %u\n", value);
+        abort();
+      }
+      desc.fields.tensorDataType = kPtxElemtypeToInternal[value];
       GPPRINTF_INST_EXEC(TMA, "tensormap.replace.tile.elemtype [0x%x] = %u\n",
                          tensormap_addr, value);
 
@@ -338,12 +360,21 @@ void handle_tensormap_inst(const ptx_instruction *pI, ptx_thread_info *thread) {
       GPPRINTF_INST_EXEC(
           TMA, "tensormap.replace.tile.interleave_layout [0x%x] = %u\n",
           tensormap_addr, value);
-      assert(value == 0 &&
-             "Only TMA_INTERLEAVE_NONE (0) is currently supported");
+      if (value > TMA_INTERLEAVE_32B) {
+        printf("TMA ERROR: invalid tensormap.replace interleave_layout "
+               "%u\n",
+               value);
+        abort();
+      }
 
     } else if (is_swizzle_mode) {
       // tensormap.replace.tile.swizzle_mode [dst], value
       uint32_t value = get_operand_u32(thread, pI->src1());
+      if (value > TMA_SWIZZLE_96B) {
+        printf("TMA ERROR: invalid tensormap.replace swizzle_mode %u\n",
+               value);
+        abort();
+      }
       desc.fields.swizzle = value;
       GPPRINTF_INST_EXEC(TMA,
                          "tensormap.replace.tile.swizzle_mode [0x%x] = %u\n",
@@ -351,16 +382,47 @@ void handle_tensormap_inst(const ptx_instruction *pI, ptx_thread_info *thread) {
 
     } else if (is_swizzle_atomicity) {
       // tensormap.replace.tile.swizzle_atomicity [dst], value
+      // 0=16B, 1=32B, 2=32B+8B flip, 3=64B.  Atomicity other than
+      // 16B is only valid with 128-byte swizzle; it selects the
+      // internal atomicity sub-mode encoding.  Setting 16B on an
+      // atomicity sub-mode returns it to plain 128-byte swizzle.
       uint32_t value = get_operand_u32(thread, pI->src1());
-      assert(value == 0 &&
-             "Only 16B swizzle atomicity (0x0) is currently supported");
+      if (value > 3) {
+        printf("TMA ERROR: invalid tensormap.replace swizzle_atomicity "
+               "%u\n",
+               value);
+        abort();
+      }
+      const bool is_128_family =
+          desc.fields.swizzle == TMA_SWIZZLE_128B ||
+          desc.fields.swizzle == TMA_SWIZZLE_128B_ATOM_32B ||
+          desc.fields.swizzle == TMA_SWIZZLE_128B_ATOM_32B_FLIP_8B ||
+          desc.fields.swizzle == TMA_SWIZZLE_128B_ATOM_64B;
+      if (value != 0 && !is_128_family) {
+        printf("TMA ERROR: swizzle_atomicity %u requires 128-byte "
+               "swizzle mode\n",
+               value);
+        abort();
+      }
+      if (is_128_family) {
+        desc.fields.swizzle = value == 0   ? TMA_SWIZZLE_128B
+                              : value == 1 ? TMA_SWIZZLE_128B_ATOM_32B
+                              : value == 2
+                                  ? TMA_SWIZZLE_128B_ATOM_32B_FLIP_8B
+                                  : TMA_SWIZZLE_128B_ATOM_64B;
+      }
       GPPRINTF_INST_EXEC(
-          TMA, "tensormap.replace.tile.swizzle_atomicity [0x%x] = %u (16B)\n",
+          TMA, "tensormap.replace.tile.swizzle_atomicity [0x%x] = %u\n",
           tensormap_addr, value);
 
     } else if (is_fill_mode) {
       // tensormap.replace.tile.fill_mode [dst], value
       uint32_t value = get_operand_u32(thread, pI->src1());
+      if (value > TMA_OOB_NAN) {
+        printf("TMA ERROR: invalid tensormap.replace fill_mode %u\n",
+               value);
+        abort();
+      }
       desc.fields.oobFill = value;
       GPPRINTF_INST_EXEC(TMA, "tensormap.replace.tile.fill_mode [0x%x] = %u\n",
                          tensormap_addr, value);

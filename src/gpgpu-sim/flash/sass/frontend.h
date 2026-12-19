@@ -161,6 +161,14 @@ struct functional_tensor_map_2d {
   uint64_t row_stride_bytes = 0;
   std::array<uint32_t, 2> element_stride{{1, 1}};
   uint32_t swizzle_bytes = 0;
+  // Internal tensormap swizzle encoding (tensormap.h TMA_SWIZZLE_*):
+  // 0 none, 1 32B, 2 64B, 3 128B, 4 96B, 5 128B atom32,
+  // 6 128B atom32 flip8, 7 128B atom64.  swizzle_bytes is the inner
+  // extent limit (96 for 96B, 128 for the atomicity sub-modes).
+  // Registered maps that only set swizzle_bytes keep the plain modes.
+  uint32_t swizzle_mode = 0;
+  uint32_t interleave = 0;        // TMA_INTERLEAVE_*
+  uint32_t tensor_data_type = 0;  // TMA_DTYPE_*
   bool oob_zero = true;
 };
 
@@ -177,6 +185,9 @@ struct functional_tensor_map_view {
   std::array<uint64_t, 5> global_stride_bytes{};
   std::array<uint32_t, 5> element_stride{{1, 1, 1, 1, 1}};
   uint32_t swizzle_bytes = 0;
+  uint32_t swizzle_mode = 0;  // internal TMA_SWIZZLE_* encoding
+  uint32_t interleave = 0;    // TMA_INTERLEAVE_*
+  uint32_t tensor_data_type = 0;  // TMA_DTYPE_*
   bool oob_zero = true;
 };
 

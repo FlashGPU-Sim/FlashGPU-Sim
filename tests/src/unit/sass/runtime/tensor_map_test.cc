@@ -295,4 +295,103 @@ TEST(SassTensorMapTest, DecodesFlashGpuHostOneDimensionalF32Form) {
   EXPECT_FALSE(decode_flashgpu_host_tensor_map_1d(words).supported);
 }
 
+
+TEST(SassTensorMapTest, HostFourDimensionalSwizzleModesAndInterleave) {
+  std::array<uint64_t, 16> words{};
+  words[0] = 0x0000000c00000000ull;
+  words[1] = 0x0000004000000003ull;
+  words[2] = 0x0000000200000080ull;
+  words[3] = 1;
+  words[4] = 0x0000100000000080ull;
+  words[5] = 0x0000000200000010ull;
+  words[6] = 0x0000008000000000ull;
+  words[7] = 0x0000020000000000ull;
+  words[8] = 0x0000400000000000ull;
+  words[11] = 0x0000000100000000ull;
+  words[12] = 0x0000000100000001ull;
+  words[13] = 0x0000000000000001ull;
+  words[14] = TMA_DTYPE_F16;
+
+  // 96B and the atomicity sub-modes decode with their inner limits.
+  for (const auto [mode, bytes] :
+       {std::pair<uint64_t, uint32_t>{TMA_SWIZZLE_96B, 96},
+        {TMA_SWIZZLE_128B_ATOM_32B, 128},
+        {TMA_SWIZZLE_128B_ATOM_32B_FLIP_8B, 128},
+        {TMA_SWIZZLE_128B_ATOM_64B, 128}}) {
+    words[15] = mode;
+    const auto decoded = decode_flashgpu_host_tensor_map_4d(words);
+    ASSERT_TRUE(decoded.supported) << decoded.detail;
+    EXPECT_EQ(decoded.descriptor.swizzle_mode, mode);
+    EXPECT_EQ(decoded.descriptor.swizzle_bytes, bytes);
+    EXPECT_EQ(decoded.descriptor.tensor_data_type, TMA_DTYPE_F16);
+  }
+  words[15] = 8;
+  auto decoded = decode_flashgpu_host_tensor_map_4d(words);
+  EXPECT_FALSE(decoded.supported);
+  EXPECT_NE(decoded.detail.find("invalid swizzle"), std::string::npos);
+
+  // Interleaved layout with a dimension-0 traversal stride: the box
+  // span compacts to ceil(span / stride) loaded channels.
+  words[14] = TMA_DTYPE_F16 | (uint64_t{TMA_INTERLEAVE_16B} << 32);
+  words[15] = TMA_SWIZZLE_32B;
+  words[11] = uint64_t{2} << 32;  // elementStrides[0] = 2
+  decoded = decode_flashgpu_host_tensor_map_4d(words);
+  ASSERT_TRUE(decoded.supported) << decoded.detail;
+  EXPECT_EQ(decoded.descriptor.interleave, TMA_INTERLEAVE_16B);
+  EXPECT_EQ(decoded.descriptor.element_stride[0], 2u);
+  EXPECT_EQ(decoded.descriptor.box_dim[0], 32u);  // ceil(64 / 2)
+
+  // 32B interleave requires 32B swizzle; 96B forbids interleave.
+  words[14] = TMA_DTYPE_F16 | (uint64_t{TMA_INTERLEAVE_32B} << 32);
+  words[15] = TMA_SWIZZLE_128B;
+  decoded = decode_flashgpu_host_tensor_map_4d(words);
+  EXPECT_FALSE(decoded.supported);
+  EXPECT_NE(decoded.detail.find("32-byte interleave"), std::string::npos);
+  words[14] = TMA_DTYPE_F16 | (uint64_t{TMA_INTERLEAVE_16B} << 32);
+  words[15] = TMA_SWIZZLE_96B;
+  decoded = decode_flashgpu_host_tensor_map_4d(words);
+  EXPECT_FALSE(decoded.supported);
+  EXPECT_NE(decoded.detail.find("96-byte"), std::string::npos);
+
+  // Sub-byte packed types fail closed with a precise reason.
+  words[14] = TMA_DTYPE_B6X16;
+  words[15] = TMA_SWIZZLE_NONE;
+  decoded = decode_flashgpu_host_tensor_map_4d(words);
+  EXPECT_FALSE(decoded.supported);
+  EXPECT_NE(decoded.detail.find("sub-byte"), std::string::npos);
+}
+
+TEST(SassTensorMapTest, RawCompactSwizzleBitsAndUnknownControlFailClosed) {
+  std::array<uint64_t, 8> words{{
+      0x000001000a400000ull,
+      0x0000020000206310ull,  // 128B swizzle bits set
+      0,
+      0,
+      0x0000007f00000fffull,
+      0,
+      0x3f00000000000000ull,
+      0x3full,
+  }};
+  auto decoded = decode_sm120_tensor_map_2d(words);
+  ASSERT_TRUE(decoded.supported) << decoded.detail;
+  EXPECT_EQ(decoded.descriptor.swizzle_mode, TMA_SWIZZLE_128B);
+  EXPECT_EQ(decoded.descriptor.swizzle_bytes, 128u);
+
+  // 32B / 64B bit patterns.
+  words[1] = (words[1] & ~uint64_t{0x6000}) | 0x2000;
+  decoded = decode_sm120_tensor_map_2d(words);
+  ASSERT_TRUE(decoded.supported) << decoded.detail;
+  EXPECT_EQ(decoded.descriptor.swizzle_mode, TMA_SWIZZLE_32B);
+  words[1] = (words[1] & ~uint64_t{0x6000}) | 0x4000;
+  decoded = decode_sm120_tensor_map_2d(words);
+  ASSERT_TRUE(decoded.supported) << decoded.detail;
+  EXPECT_EQ(decoded.descriptor.swizzle_mode, TMA_SWIZZLE_64B);
+
+  // No raw encoding for 96B/atomicity is invented: unknown control
+  // bits outside the two swizzle bits fail closed.
+  words[1] |= 0x8000;
+  decoded = decode_sm120_tensor_map_2d(words);
+  EXPECT_FALSE(decoded.supported);
+}
+
 }  // namespace

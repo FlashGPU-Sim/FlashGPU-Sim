@@ -258,6 +258,11 @@ class ptx_recognizer;
 %token	DIM_5D_OPTION;
 %token	REPLACE_OPTION;
 %token	TILE_OPTION;
+%token	IM2COL_OPTION;
+%token	IM2COL_W_OPTION;
+%token	IM2COL_W128_OPTION;
+%token	IM2COL_NO_OFFS_OPTION;
+%token	IM2COL_NO_OFFS_W_OPTION;
 %token	GLOBAL_ADDRESS_OPTION;
 %token	RANK_OPTION;
 %token	BOX_DIM_OPTION;
@@ -709,6 +714,11 @@ option: type_spec
 	| RIGHT_OPTION { recognizer->add_option(RIGHT_OPTION); }
 	| REPLACE_OPTION { recognizer->add_option(REPLACE_OPTION); }
 	| TILE_OPTION { recognizer->add_option(TILE_OPTION); }
+	| IM2COL_OPTION { recognizer->add_option(IM2COL_OPTION); }
+	| IM2COL_W_OPTION { recognizer->add_option(IM2COL_W_OPTION); }
+	| IM2COL_W128_OPTION { recognizer->add_option(IM2COL_W128_OPTION); }
+	| IM2COL_NO_OFFS_OPTION { recognizer->add_option(IM2COL_NO_OFFS_OPTION); }
+	| IM2COL_NO_OFFS_W_OPTION { recognizer->add_option(IM2COL_NO_OFFS_W_OPTION); }
 	| GLOBAL_ADDRESS_OPTION { recognizer->add_option(GLOBAL_ADDRESS_OPTION); }
 	| RANK_OPTION { recognizer->add_option(RANK_OPTION); }
 	| BOX_DIM_OPTION { recognizer->add_option(BOX_DIM_OPTION); }
