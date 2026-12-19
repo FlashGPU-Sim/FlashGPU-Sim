@@ -31,6 +31,7 @@
 // POSSIBILITY OF SUCH DAMAGE.
 
 #include "tcgen05.h"
+#include "tcgen05/ldst.h"
 
 #include "../../cuda-sim/ptx_ir.h"
 #include "../../cuda-sim/ptx_sim.h"
@@ -96,12 +97,66 @@ tcgen05_tmem_scope(const ptx_instruction *pI, const ptx_thread_info *thread) {
                                                tcgen05_cta_group(pI)};
 }
 
-static uint32_t tcgen05_apply_thread_lane(uint32_t address,
-                                          const ptx_thread_info *thread) {
-  flash_gpgpu_sim::tcgen05_tmem_address_t decoded =
-      flash_gpgpu_sim::tcgen05_decode_tmem_address(address);
-  return flash_gpgpu_sim::tcgen05_encode_tmem_address(
-      decoded.lane + thread->get_laneid(), decoded.column);
+// Shape/num decoding for tcgen05.ld/st. The .num qualifier is the
+// repeat factor; the vector size must match the shape x num table.
+static bool tcgen05_ldst_shape_num(const ptx_instruction *pI,
+                                   flash_gpgpu_sim::tcgen05_ldst_shape_t *shape,
+                                   unsigned *num) {
+  using flash_gpgpu_sim::tcgen05_ldst_shape_t;
+  *num = 1;
+  bool have_shape = false;
+  for (int option : pI->get_options()) {
+    switch (option) {
+      case TCGEN05_32X32B_OPTION:
+        *shape = tcgen05_ldst_shape_t::k32x32b;
+        have_shape = true;
+        break;
+      case TCGEN05_16X64B_OPTION:
+        *shape = tcgen05_ldst_shape_t::k16x64b;
+        have_shape = true;
+        break;
+      case TCGEN05_16X128B_OPTION:
+        *shape = tcgen05_ldst_shape_t::k16x128b;
+        have_shape = true;
+        break;
+      case TCGEN05_16X256B_OPTION:
+        *shape = tcgen05_ldst_shape_t::k16x256b;
+        have_shape = true;
+        break;
+      case TCGEN05_16X32BX2_OPTION:
+        *shape = tcgen05_ldst_shape_t::k16x32bx2;
+        have_shape = true;
+        break;
+      case X1_OPTION: *num = 1; break;
+      case X2_OPTION: *num = 2; break;
+      case X4_OPTION: *num = 4; break;
+      case X8_OPTION: *num = 8; break;
+      case X16_OPTION: *num = 16; break;
+      case X32_OPTION: *num = 32; break;
+      case X64_OPTION: *num = 64; break;
+      case X128_OPTION: *num = 128; break;
+      default: break;
+    }
+  }
+  return have_shape;
+}
+
+// Cell address for one register of this lane. split_off is the
+// immHalfSplitoff added to taddr for the second .16x32bx2 access;
+// pack/unpack doubles the column footprint. The taddr lane field is
+// authoritative for the warp's 32-lane slab: the access restriction is
+// not an implicit warp offset, so none is added.
+static uint32_t tcgen05_ldst_cell(uint32_t taddr, uint32_t split_off,
+                                  flash_gpgpu_sim::tcgen05_ldst_shape_t shape,
+                                  unsigned lane, unsigned reg, bool packed,
+                                  unsigned half) {
+  const auto coord = flash_gpgpu_sim::tcgen05_ldst_coord(shape, lane, reg);
+  const uint32_t base = taddr + (coord.access ? split_off : 0);
+  const auto decoded = flash_gpgpu_sim::tcgen05_decode_tmem_address(base);
+  const unsigned column =
+      decoded.column + (packed ? 2 * coord.column + half : coord.column);
+  return flash_gpgpu_sim::tcgen05_encode_tmem_address(decoded.lane + coord.row,
+                                                      column);
 }
 
 static ptx_reg_t tcgen05_read_operand(const ptx_instruction *pI,
@@ -488,23 +543,60 @@ void handle_tcgen05_ld_inst(const ptx_instruction *pI,
   const operand_info &dst = pI->operand_lookup(0);
   const operand_info &addr = pI->operand_lookup(1);
   assert(dst.is_vector());
+  flash_gpgpu_sim::tcgen05_ldst_shape_t shape;
+  unsigned num = 0;
+  assert(tcgen05_ldst_shape_num(pI, &shape, &num) &&
+         "tcgen05.ld requires a .shape qualifier");
+  assert(flash_gpgpu_sim::tcgen05_ldst_registers(shape, num) ==
+             dst.get_vect_nelem() &&
+         "tcgen05.ld register count does not match shape x num");
+  const bool pack = tcgen05_has_option(pI, TCGEN05_PACK_16B_OPTION);
+  const bool split =
+      shape == flash_gpgpu_sim::tcgen05_ldst_shape_t::k16x32bx2;
+  assert((!split || pI->get_num_operands() == 3) &&
+         ".16x32bx2 requires immHalfSplitoff");
+  const uint32_t split_off =
+      split ? static_cast<uint32_t>(
+                  pI->operand_lookup(2).get_literal_value().u64)
+            : 0;
 
   flash_gpgpu_sim::tcgen05_tmem_manager_t &manager =
       thread->get_gpu()->get_tcgen05_tmem_manager();
   flash_gpgpu_sim::tcgen05_tmem_scope_t scope = tcgen05_tmem_scope(pI, thread);
-  uint32_t raw_address = tcgen05_eval_address(addr, thread);
-  uint32_t address = tcgen05_apply_thread_lane(raw_address, thread);
+  const uint32_t taddr = tcgen05_eval_address(addr, thread);
   if (GPTRACE_CORE(TCGEN05, thread->get_hw_sid())) {
     GPPRINTF_GPU_CORE(thread->get_gpu(), thread->get_hw_sid(), TCGEN05,
                       "ld line=%u tid=%u lane=%u scope=(%u,%u,%u) "
-                      "raw=%u addr=%u n=%u\n",
+                      "taddr=%u n=%u pack=%u\n",
                       pI->source_line(), thread->get_tid().x,
                       thread->get_laneid(), scope.sm_id, scope.cta_id,
-                      scope.cta_group, raw_address, address,
-                      dst.get_vect_nelem());
+                      scope.cta_group, taddr, dst.get_vect_nelem(),
+                      pack ? 1u : 0u);
   }
-  std::vector<uint32_t> values =
-      manager.read_words(scope, address, dst.get_vect_nelem());
+  std::vector<uint32_t> values(dst.get_vect_nelem(), 0);
+  for (unsigned reg = 0; reg < dst.get_vect_nelem(); ++reg) {
+    if (!pack) {
+      values[reg] = manager.read_words(
+          scope,
+          tcgen05_ldst_cell(taddr, split_off, shape, thread->get_laneid(),
+                            reg, false, 0),
+          1)[0];
+    } else {
+      // .pack::16b: low 16 bits of adjacent columns 2c / 2c+1 form the
+      // low / high half of the destination register.
+      const uint32_t lo = manager.read_words(
+          scope,
+          tcgen05_ldst_cell(taddr, split_off, shape, thread->get_laneid(),
+                            reg, true, 0),
+          1)[0];
+      const uint32_t hi = manager.read_words(
+          scope,
+          tcgen05_ldst_cell(taddr, split_off, shape, thread->get_laneid(),
+                            reg, true, 1),
+          1)[0];
+      values[reg] = (lo & 0xffffu) | ((hi & 0xffffu) << 16);
+    }
+  }
   tcgen05_write_vector_words(dst, thread, values);
 }
 
@@ -514,24 +606,60 @@ void handle_tcgen05_st_inst(const ptx_instruction *pI,
   assert(pI->get_num_operands() >= 2);
 
   const operand_info &addr = pI->operand_lookup(0);
-  const operand_info &src = pI->operand_lookup(1);
+  flash_gpgpu_sim::tcgen05_ldst_shape_t shape;
+  unsigned num = 0;
+  assert(tcgen05_ldst_shape_num(pI, &shape, &num) &&
+         "tcgen05.st requires a .shape qualifier");
+  const bool split =
+      shape == flash_gpgpu_sim::tcgen05_ldst_shape_t::k16x32bx2;
+  // .16x32bx2 operand order: [taddr], immHalfSplitoff, {regs}
+  const operand_info &src = pI->operand_lookup(split ? 2 : 1);
+  const uint32_t split_off =
+      split ? static_cast<uint32_t>(
+                  pI->operand_lookup(1).get_literal_value().u64)
+            : 0;
   assert(src.is_vector());
+  assert(flash_gpgpu_sim::tcgen05_ldst_registers(shape, num) ==
+             src.get_vect_nelem() &&
+         "tcgen05.st register count does not match shape x num");
+  const bool unpack = tcgen05_has_option(pI, TCGEN05_UNPACK_16B_OPTION);
 
   flash_gpgpu_sim::tcgen05_tmem_manager_t &manager =
       thread->get_gpu()->get_tcgen05_tmem_manager();
   flash_gpgpu_sim::tcgen05_tmem_scope_t scope = tcgen05_tmem_scope(pI, thread);
-  uint32_t raw_address = tcgen05_eval_address(addr, thread);
-  uint32_t address = tcgen05_apply_thread_lane(raw_address, thread);
+  const uint32_t taddr = tcgen05_eval_address(addr, thread);
   if (GPTRACE_CORE(TCGEN05, thread->get_hw_sid())) {
     GPPRINTF_GPU_CORE(thread->get_gpu(), thread->get_hw_sid(), TCGEN05,
                       "st line=%u tid=%u lane=%u scope=(%u,%u,%u) "
-                      "raw=%u addr=%u n=%u\n",
+                      "taddr=%u n=%u unpack=%u\n",
                       pI->source_line(), thread->get_tid().x,
                       thread->get_laneid(), scope.sm_id, scope.cta_id,
-                      scope.cta_group, raw_address, address,
-                      src.get_vect_nelem());
+                      scope.cta_group, taddr, src.get_vect_nelem(),
+                      unpack ? 1u : 0u);
   }
-  manager.write_words(scope, address, tcgen05_read_vector_words(src, thread));
+  const std::vector<uint32_t> values = tcgen05_read_vector_words(src, thread);
+  for (unsigned reg = 0; reg < values.size(); ++reg) {
+    if (!unpack) {
+      manager.write_words(
+          scope,
+          tcgen05_ldst_cell(taddr, split_off, shape, thread->get_laneid(),
+                            reg, false, 0),
+          {values[reg]});
+    } else {
+      // .unpack::16b: each register half is stored zero-extended in its
+      // own adjacent column.
+      manager.write_words(
+          scope,
+          tcgen05_ldst_cell(taddr, split_off, shape, thread->get_laneid(),
+                            reg, true, 0),
+          {values[reg] & 0xffffu});
+      manager.write_words(
+          scope,
+          tcgen05_ldst_cell(taddr, split_off, shape, thread->get_laneid(),
+                            reg, true, 1),
+          {(values[reg] >> 16) & 0xffffu});
+    }
+  }
 }
 
 void handle_tcgen05_wait_inst(const ptx_instruction *pI,
