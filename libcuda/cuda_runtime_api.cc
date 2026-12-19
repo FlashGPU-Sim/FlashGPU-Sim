@@ -2534,6 +2534,246 @@ __host__ cudaError_t CUDARTAPI cudaUnbindTextureInternal(
   return g_last_cudaError = cudaSuccess;
 }
 
+// ---------------------------------------------------------------------------
+// Managed (unified) memory: cudaMallocManaged, cudaMemPrefetchAsync,
+// cudaMemAdvise, cudaMemRangeGetAttribute(s).
+//
+// Model: the allocation is a host buffer whose address is also the device
+// address. Functional global memory is a sparse page map, so kernel accesses
+// to that address land in simulator memory at the same numeric address.
+// Coherence is explicit, matching the documented synchronization contract:
+// host contents are copied into simulator memory before a kernel launch
+// (only while the host copy is authoritative), and simulator contents are
+// copied back at device/stream synchronization and on prefetch to the CPU.
+// Between a launch and the next synchronization the device copy is
+// authoritative, so back-to-back kernels see each other's updates and a
+// second launch does not clobber them with the stale host copy. Host access
+// while a kernel is in flight is outside the CUDA contract and is not
+// modeled. Advise/preferred-location state is recorded and reported through
+// cudaMemRangeGetAttribute; it does not change placement in a one-device
+// simulator.
+// ---------------------------------------------------------------------------
+namespace {
+struct ManagedAllocation {
+  void *host_ptr = nullptr;
+  size_t size = 0;
+  unsigned int flags = 0;
+  bool host_authoritative = true;
+  bool read_mostly = false;
+  int preferred_location = -2;  // -2 unset, -1 CPU, >=0 device
+  int last_prefetch_location = -2;
+  std::set<int> accessed_by;
+};
+std::map<void *, ManagedAllocation *> &managed_registry() {
+  static std::map<void *, ManagedAllocation *> registry;
+  return registry;
+}
+ManagedAllocation *managed_lookup(const void *ptr, size_t *offset_out) {
+  if (!ptr) return nullptr;
+  uintptr_t addr = reinterpret_cast<uintptr_t>(ptr);
+  for (auto &kv : managed_registry()) {
+    uintptr_t base = reinterpret_cast<uintptr_t>(kv.first);
+    if (addr >= base && addr < base + kv.second->size) {
+      if (offset_out) *offset_out = addr - base;
+      return kv.second;
+    }
+  }
+  return nullptr;
+}
+gpgpu_t *managed_gpu(gpgpu_context *ctx) {
+  return GPGPUSim_Context(ctx)->get_device()->get_gpgpu();
+}
+void managed_sync_to_device(gpgpu_context *ctx) {
+  if (managed_registry().empty()) return;
+  gpgpu_t *gpu = managed_gpu(ctx);
+  for (auto &kv : managed_registry()) {
+    ManagedAllocation *alloc = kv.second;
+    if (!alloc->host_authoritative) continue;
+    gpu->memcpy_to_gpu(reinterpret_cast<size_t>(alloc->host_ptr),
+                       alloc->host_ptr, alloc->size);
+    alloc->host_authoritative = false;
+  }
+}
+void managed_sync_to_host(gpgpu_context *ctx) {
+  if (managed_registry().empty()) return;
+  gpgpu_t *gpu = managed_gpu(ctx);
+  for (auto &kv : managed_registry()) {
+    ManagedAllocation *alloc = kv.second;
+    if (alloc->host_authoritative) continue;
+    gpu->memcpy_from_gpu(alloc->host_ptr,
+                         reinterpret_cast<size_t>(alloc->host_ptr),
+                         alloc->size);
+    alloc->host_authoritative = true;
+  }
+}
+bool managed_free_if_managed(void *ptr) {
+  auto it = managed_registry().find(ptr);
+  if (it == managed_registry().end()) return false;
+  ManagedAllocation *alloc = it->second;
+  managed_registry().erase(it);
+  free(alloc->host_ptr);
+  delete alloc;
+  return true;
+}
+}  // namespace
+
+extern "C" {
+
+__host__ cudaError_t CUDARTAPI cudaMallocManaged(void **devPtr, size_t size,
+                                                 unsigned int flags) {
+  if (g_debug_execution >= 3) announce_call(__my_func__);
+  if (!devPtr) return g_last_cudaError = cudaErrorInvalidValue;
+  if (flags != cudaMemAttachGlobal && flags != cudaMemAttachHost)
+    return g_last_cudaError = cudaErrorInvalidValue;
+  if (size == 0) {
+    *devPtr = nullptr;
+    return g_last_cudaError = cudaSuccess;
+  }
+  void *host_ptr = nullptr;
+  if (posix_memalign(&host_ptr, 256, size) != 0 || !host_ptr)
+    return g_last_cudaError = cudaErrorMemoryAllocation;
+  memset(host_ptr, 0, size);
+  ManagedAllocation *alloc = new ManagedAllocation();
+  alloc->host_ptr = host_ptr;
+  alloc->size = size;
+  alloc->flags = flags;
+  managed_registry()[host_ptr] = alloc;
+  *devPtr = host_ptr;
+  return g_last_cudaError = cudaSuccess;
+}
+
+__host__ cudaError_t CUDARTAPI cudaMemPrefetchAsync(const void *devPtr,
+                                                    size_t count,
+                                                    int dstDevice,
+                                                    cudaStream_t stream) {
+  if (g_debug_execution >= 3) announce_call(__my_func__);
+  (void)stream;
+  ManagedAllocation *alloc = managed_lookup(devPtr, nullptr);
+  if (!alloc) return g_last_cudaError = cudaErrorInvalidValue;
+  if (count > alloc->size) return g_last_cudaError = cudaErrorInvalidValue;
+  if (dstDevice < -1) return g_last_cudaError = cudaErrorInvalidDevice;
+  gpgpu_context *ctx = GPGPU_Context();
+  if (dstDevice == cudaCpuDeviceId) {
+    // The stream-ordered copy back must observe completed kernels.
+    ctx->synchronize();
+    managed_sync_to_host(ctx);
+  } else if (alloc->host_authoritative) {
+    // Copy in now, but keep the host copy authoritative until a kernel
+    // launch so host writes between prefetch and launch are not lost.
+    gpgpu_t *gpu = managed_gpu(ctx);
+    gpu->memcpy_to_gpu(reinterpret_cast<size_t>(alloc->host_ptr),
+                       alloc->host_ptr, alloc->size);
+  }
+  alloc->last_prefetch_location = dstDevice;
+  return g_last_cudaError = cudaSuccess;
+}
+
+__host__ cudaError_t CUDARTAPI cudaMemAdvise(const void *devPtr, size_t count,
+                                             enum cudaMemoryAdvise advice,
+                                             int device) {
+  if (g_debug_execution >= 3) announce_call(__my_func__);
+  ManagedAllocation *alloc = managed_lookup(devPtr, nullptr);
+  if (!alloc) return g_last_cudaError = cudaErrorInvalidValue;
+  if (count > alloc->size) return g_last_cudaError = cudaErrorInvalidValue;
+  if (device < -1) return g_last_cudaError = cudaErrorInvalidDevice;
+  switch (advice) {
+    case cudaMemAdviseSetReadMostly:
+      alloc->read_mostly = true;
+      break;
+    case cudaMemAdviseUnsetReadMostly:
+      alloc->read_mostly = false;
+      break;
+    case cudaMemAdviseSetPreferredLocation:
+      alloc->preferred_location = device;
+      break;
+    case cudaMemAdviseUnsetPreferredLocation:
+      alloc->preferred_location = -2;
+      break;
+    case cudaMemAdviseSetAccessedBy:
+      alloc->accessed_by.insert(device);
+      break;
+    case cudaMemAdviseUnsetAccessedBy:
+      alloc->accessed_by.erase(device);
+      break;
+    default:
+      return g_last_cudaError = cudaErrorInvalidValue;
+  }
+  return g_last_cudaError = cudaSuccess;
+}
+
+__host__ cudaError_t CUDARTAPI
+cudaMemRangeGetAttribute(void *data, size_t dataSize,
+                         enum cudaMemRangeAttribute attribute,
+                         const void *devPtr, size_t count) {
+  if (g_debug_execution >= 3) announce_call(__my_func__);
+  if (!data) return g_last_cudaError = cudaErrorInvalidValue;
+  ManagedAllocation *alloc = managed_lookup(devPtr, nullptr);
+  if (!alloc) return g_last_cudaError = cudaErrorInvalidValue;
+  if (count > alloc->size) return g_last_cudaError = cudaErrorInvalidValue;
+  int value;
+  switch (attribute) {
+    case cudaMemRangeAttributeReadMostly:
+      value = alloc->read_mostly ? 1 : 0;
+      break;
+    case cudaMemRangeAttributePreferredLocation:
+      value = alloc->preferred_location == -2 ? cudaCpuDeviceId
+                                              : alloc->preferred_location;
+      break;
+    case cudaMemRangeAttributeAccessedBy: {
+      // data is an array of device ids; report the recorded set.
+      if (dataSize < sizeof(int)) return g_last_cudaError = cudaErrorInvalidValue;
+      size_t capacity = dataSize / sizeof(int);
+      size_t i = 0;
+      for (int dev : alloc->accessed_by) {
+        if (i >= capacity) break;
+        static_cast<int *>(data)[i++] = dev;
+      }
+      for (; i < capacity; i++) static_cast<int *>(data)[i] = -2;
+      return g_last_cudaError = cudaSuccess;
+    }
+    case cudaMemRangeAttributeLastPrefetchLocation:
+      value = alloc->last_prefetch_location == -2
+                  ? cudaCpuDeviceId
+                  : alloc->last_prefetch_location;
+      break;
+    case cudaMemRangeAttributePreferredLocationType:
+      value = alloc->preferred_location >= 0 ? 1 : 0;
+      break;
+    case cudaMemRangeAttributePreferredLocationId:
+      value = alloc->preferred_location >= 0 ? alloc->preferred_location : 0;
+      break;
+    case cudaMemRangeAttributeLastPrefetchLocationType:
+      value = alloc->last_prefetch_location >= 0 ? 1 : 0;
+      break;
+    case cudaMemRangeAttributeLastPrefetchLocationId:
+      value = alloc->last_prefetch_location >= 0
+                  ? alloc->last_prefetch_location
+                  : 0;
+      break;
+    default:
+      return g_last_cudaError = cudaErrorInvalidValue;
+  }
+  if (dataSize < sizeof(int)) return g_last_cudaError = cudaErrorInvalidValue;
+  *static_cast<int *>(data) = value;
+  return g_last_cudaError = cudaSuccess;
+}
+
+__host__ cudaError_t CUDARTAPI cudaMemRangeGetAttributes(
+    void **data, size_t *dataSizes, enum cudaMemRangeAttribute *attributes,
+    size_t numAttributes, const void *devPtr, size_t count) {
+  if (g_debug_execution >= 3) announce_call(__my_func__);
+  if (!data || !dataSizes || !attributes)
+    return g_last_cudaError = cudaErrorInvalidValue;
+  for (size_t i = 0; i < numAttributes; i++) {
+    cudaError_t err = cudaMemRangeGetAttribute(data[i], dataSizes[i],
+                                               attributes[i], devPtr, count);
+    if (err != cudaSuccess) return err;
+  }
+  return g_last_cudaError = cudaSuccess;
+}
+
+}  // extern "C"
+
 __host__ cudaError_t CUDARTAPI cudaLaunchKernelInternal(
     const char *hostFun, dim3 gridDim, dim3 blockDim, const void **args,
     size_t sharedMem, cudaStream_t stream, gpgpu_context *gpgpu_ctx = NULL) {
@@ -2555,6 +2795,7 @@ __host__ cudaError_t CUDARTAPI cudaLaunchKernelInternal(
       printf("shared mem size = %zu (no config available)\n", sharedMem);
     }
   }
+  managed_sync_to_device(ctx);
   CUctx_st *context = GPGPUSim_Context(ctx);
 #if CUDART_VERSION < 10000
   cudaConfigureCallInternal(gridDim, blockDim, sharedMem, stream, ctx);
@@ -2648,9 +2889,13 @@ __host__ cudaError_t CUDARTAPI cudaStreamSynchronizeInternal(
     announce_call(__my_func__);
   }
 #if (CUDART_VERSION >= 3000)
-  if (stream == NULL) ctx->synchronize();
-  return g_last_cudaError = cudaSuccess;
+  if (stream == NULL) {
+    ctx->synchronize();
+    managed_sync_to_host(ctx);
+    return g_last_cudaError = cudaSuccess;
+  }
   stream->synchronize();
+  managed_sync_to_host(ctx);
 #else
   printf(
       "GPGPU-Sim PTX: WARNING: Asynchronous kernel execution not supported "
@@ -2768,6 +3013,7 @@ CUresult CUDAAPI cuLaunchKernelInternal(
         "extra.\n");
     abort();
   }
+  managed_sync_to_device(ctx);
   const char *hostFun = (const char *)f;
   CUctx_st *context = GPGPUSim_Context(ctx);
   cudaConfigureCallInternal(dim3(gridDimX, gridDimY, gridDimZ),
@@ -2911,6 +3157,7 @@ cudaDeviceSynchronizeInternal(gpgpu_context *gpgpu_ctx = NULL) {
   }
   // Blocks until the device has completed all preceding requested tasks
   ctx->synchronize();
+  managed_sync_to_host(ctx);
   return g_last_cudaError = cudaSuccess;
 }
 
@@ -3014,6 +3261,8 @@ __host__ cudaError_t CUDARTAPI cudaFree(void *devPtr) {
   if (g_debug_execution >= 3) {
     announce_call(__my_func__);
   }
+  if (managed_free_if_managed(devPtr))
+    return g_last_cudaError = cudaSuccess;
   // TODO...  manage g_global_mem space?
   return g_last_cudaError = cudaSuccess;
 }
@@ -4703,9 +4952,38 @@ cudaPointerGetAttributes(cudaPointerAttributes *attributes, const void *ptr) {
   if (g_debug_execution >= 3) {
     announce_call(__my_func__);
   }
-
-  cuda_not_implemented(__my_func__, __LINE__);
-  return g_last_cudaError = cudaErrorUnknown;
+  if (!attributes || !ptr) return g_last_cudaError = cudaErrorInvalidValue;
+  memset(attributes, 0, sizeof(*attributes));
+  if (managed_lookup(ptr, nullptr)) {
+    attributes->type = cudaMemoryTypeManaged;
+    attributes->device = 0;
+    attributes->devicePointer = const_cast<void *>(ptr);
+    attributes->hostPointer = const_cast<void *>(ptr);
+    return g_last_cudaError = cudaSuccess;
+  }
+  bool is_device = false;
+  {
+    gpgpu_context *ctx = GPGPU_Context();
+    uintptr_t addr = reinterpret_cast<uintptr_t>(ptr);
+    for (const auto &kv : ctx->api->g_mallocPtr_Size) {
+      if (addr >= kv.first && addr < kv.first + kv.second) {
+        is_device = true;
+        break;
+      }
+    }
+  }
+  if (is_device) {
+    attributes->type = cudaMemoryTypeDevice;
+    attributes->device = 0;
+    attributes->devicePointer = const_cast<void *>(ptr);
+    attributes->hostPointer = nullptr;
+    return g_last_cudaError = cudaSuccess;
+  }
+  attributes->type = cudaMemoryTypeUnregistered;
+  attributes->device = 0;
+  attributes->devicePointer = nullptr;
+  attributes->hostPointer = const_cast<void *>(ptr);
+  return g_last_cudaError = cudaSuccess;
 }
 
 __host__ cudaError_t CUDARTAPI cudaDeviceCanAccessPeer(int *canAccessPeer,
