@@ -91,7 +91,8 @@ enum stream_operation_type {
   stream_memcpy_from_symbol,
   stream_kernel_launch,
   stream_event,
-  stream_wait_event
+  stream_wait_event,
+  stream_host_function
 };
 
 class stream_operation {
@@ -136,6 +137,19 @@ class stream_operation {
     m_kernel = NULL;
     m_type = stream_event;
     m_event = e;
+    m_stream = stream;
+    m_done = false;
+  }
+  // cudaLaunchHostFunc / cudaStreamAddCallback. For callbacks the function
+  // pointer has the (stream, status, userData) signature and m_host_fn_is_callback
+  // selects that call form in do_operation.
+  stream_operation(void *host_fn, void *host_fn_data, bool is_callback,
+                   struct CUstream_st *stream) {
+    m_kernel = NULL;
+    m_type = stream_host_function;
+    m_host_fn = host_fn;
+    m_host_fn_data = host_fn_data;
+    m_host_fn_is_callback = is_callback;
     m_stream = stream;
     m_done = false;
   }
@@ -220,6 +234,9 @@ class stream_operation {
   bool m_sim_mode;
   kernel_info_t *m_kernel;
   struct CUevent_st *m_event;
+  void *m_host_fn = NULL;
+  void *m_host_fn_data = NULL;
+  bool m_host_fn_is_callback = false;
 };
 struct CUstream_st {
  public:
