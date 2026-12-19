@@ -2805,7 +2805,12 @@ void shader_core_ctx::issue_warp(register_set &pipe_reg_set,
       }
       if (!satisfied) m_barriers.wait_tcgen05_warp(warp_id);
     }
-  } else if (next_inst->op == MBARRIER_OP) {
+  } else if (next_inst->op == MBARRIER_OP &&
+             !(next_ptx_inst &&
+               next_ptx_inst->get_opcode() == CLC_TRY_CANCEL_OP)) {
+    // CLC try_cancel shares mbarrier issue timing, but its response
+    // write and mbarrier completion are delivered by the functional
+    // handler at issue; there is no warp mbarrier state to advance.
     // Skip mbarrier processing if no threads are active (e.g., all predicated out)
     if ((*pipe_reg)->get_active_mask().any()) {
       m_warp[warp_id]->store_info_of_last_inst_at_barrier(*pipe_reg);

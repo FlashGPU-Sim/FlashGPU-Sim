@@ -25,3 +25,58 @@ TEST(KernelInfoFrontend, NativeLaunchStartsWithoutClusterState) {
     kernel->~kernel_info_t();
   }
 }
+
+TEST(KernelInfoFrontend, TryCancelNextClusterOrdinaryLaunch) {
+  kernel_info_t kernel(dim3(3, 1, 1), dim3(32, 1, 1), "clc_ordinary",
+                       GPGPU_Context(), 0, 1);
+  dim3 first(99, 99, 99);
+  EXPECT_TRUE(kernel.try_cancel_next_cluster(&first));
+  EXPECT_EQ(first.x, 0u);
+  EXPECT_EQ(first.y, 0u);
+  EXPECT_EQ(first.z, 0u);
+  EXPECT_EQ(kernel.get_next_cta_id().x, 1u);
+
+  EXPECT_TRUE(kernel.try_cancel_next_cluster(&first));
+  EXPECT_EQ(first.x, 1u);
+  EXPECT_TRUE(kernel.try_cancel_next_cluster(&first));
+  EXPECT_EQ(first.x, 2u);
+  EXPECT_TRUE(kernel.no_more_ctas_to_run());
+
+  // Exhausted grid: cancellation fails and does not move the cursor.
+  EXPECT_FALSE(kernel.try_cancel_next_cluster(&first));
+  EXPECT_TRUE(kernel.no_more_ctas_to_run());
+}
+
+TEST(KernelInfoFrontend, TryCancelNextClusterClusterLaunch) {
+  kernel_info_t kernel(dim3(4, 1, 1), dim3(32, 1, 1), "clc_cluster",
+                       GPGPU_Context(), 0, 1);
+  kernel.set_cluster_launch(dim3(2, 1, 1));
+  dim3 first(99, 99, 99);
+  EXPECT_TRUE(kernel.try_cancel_next_cluster(&first));
+  EXPECT_EQ(first.x, 0u);
+  // Whole cluster skipped; cursor lands on the next cluster boundary.
+  EXPECT_EQ(kernel.get_next_cta_id().x, 2u);
+  EXPECT_TRUE(kernel.try_cancel_next_cluster(&first));
+  EXPECT_EQ(first.x, 2u);
+  EXPECT_TRUE(kernel.no_more_ctas_to_run());
+  EXPECT_FALSE(kernel.try_cancel_next_cluster(&first));
+}
+
+TEST(KernelInfoFrontend, TryCancelNextClusterPartiallyIssuedCluster) {
+  kernel_info_t kernel(dim3(4, 1, 1), dim3(32, 1, 1), "clc_partial",
+                       GPGPU_Context(), 0, 1);
+  kernel.set_cluster_launch(dim3(2, 1, 1));
+  // First CTA of the first cluster issues normally.
+  kernel.increment_cta_id();
+  EXPECT_EQ(kernel.get_next_cta_id().x, 1u);
+  dim3 first(99, 99, 99);
+  // The started cluster cannot be canceled and the cursor must not move:
+  // its remaining CTA still has to issue.
+  EXPECT_FALSE(kernel.try_cancel_next_cluster(&first));
+  EXPECT_EQ(kernel.get_next_cta_id().x, 1u);
+  // Once the started cluster is fully issued, the next cluster cancels.
+  kernel.increment_cta_id();
+  EXPECT_TRUE(kernel.try_cancel_next_cluster(&first));
+  EXPECT_EQ(first.x, 2u);
+  EXPECT_TRUE(kernel.no_more_ctas_to_run());
+}

@@ -285,6 +285,10 @@ class ptx_recognizer;
 %token	BULK_GROUP_OPTION;
 %token	CLUSTER_OPTION;
 %token	MULTICAST_CLUSTER_OPTION;
+%token	CLC_MULTICAST_ALL_OPTION;
+%token	CLC_DIM_X_OPTION;
+%token	CLC_DIM_Y_OPTION;
+%token	CLC_DIM_Z_OPTION;
 %token	INVAL_OPTION;
 %token	MBARRIER_INIT_OPTION;
 %token	M8N8_OPTION;
@@ -737,6 +741,10 @@ option: type_spec
 	| BULK_GROUP_OPTION { recognizer->add_option(BULK_GROUP_OPTION); }
 	| CLUSTER_OPTION { recognizer->add_option(CLUSTER_OPTION); }
 	| MULTICAST_CLUSTER_OPTION { recognizer->add_option(MULTICAST_CLUSTER_OPTION); }
+	| CLC_MULTICAST_ALL_OPTION { recognizer->add_option(CLC_MULTICAST_ALL_OPTION); }
+	| CLC_DIM_X_OPTION { recognizer->add_option(CLC_DIM_X_OPTION); }
+	| CLC_DIM_Y_OPTION { recognizer->add_option(CLC_DIM_Y_OPTION); }
+	| CLC_DIM_Z_OPTION { recognizer->add_option(CLC_DIM_Z_OPTION); }
 	| INVAL_OPTION { recognizer->add_option(INVAL_OPTION); }
 	| MBARRIER_INIT_OPTION { recognizer->add_option(MBARRIER_INIT_OPTION); }
 	| M8N8_OPTION { recognizer->add_option(M8N8_OPTION); }

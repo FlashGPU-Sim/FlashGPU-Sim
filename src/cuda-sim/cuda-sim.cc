@@ -1293,6 +1293,7 @@ void ptx_instruction::set_opcode_and_latency() {
       op = BARRIER_OP;
       break;
     case MBAR_OP:
+    case CLC_TRY_CANCEL_OP:
       op = MBARRIER_OP;
       break;
     case TMA_OP:
@@ -1834,6 +1835,12 @@ void ptx_instruction::pre_decode() {
         data_size = (unsigned)src2().get_literal_value().u64;
       }
     }
+  } else if (m_opcode == CLC_TRY_CANCEL_OP) {
+    // Address operands only; the response write and mbarrier completion
+    // are modeled by the functional CLC handler, not the memory pipeline.
+    data_size = 16;
+    memory_op = no_memory_op;
+    space.set_type(shared_space);
   } else if (has_memory_read() || has_memory_write()) {
     unsigned to_type = get_type();
     data_size = datatype2size(to_type);
