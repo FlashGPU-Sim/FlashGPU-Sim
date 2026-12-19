@@ -6830,17 +6830,431 @@ void nop_impl(const ptx_instruction *pI, ptx_thread_info *thread) {
 void subc_impl(const ptx_instruction *pI, ptx_thread_info *thread) {
   inst_not_implemented(pI);
 }
+// ---------------------------------------------------------------------------
+// Texture and surface objects / references.
+//
+// PTX surface instructions (suld/sust/sured/suq), texture fetch
+// (tex/tld4) and texture query (txq) resolve their first operand
+// through the gpgpu_t registry: a register operand holds an opaque
+// cudaTextureObject_t/cudaSurfaceObject_t handle created by
+// cudaCreateTextureObject/cudaCreateSurfaceObject (or the driver
+// equivalents), while a named operand is a legacy .texref/.surfref
+// binding.  Backing storage is the cudaArray's device allocation in
+// global memory (linear/pitch2D resources synthesize an array view
+// over the caller's allocation), so surface stores are visible to
+// later texture fetches, plain loads and cudaMemcpyFromArray.
+// ---------------------------------------------------------------------------
+namespace {
+
+struct ts_view {
+  const tex_surf_object *obj;
+  const struct cudaArray *array;
+  cudaChannelFormatDesc desc;
+  int width, height, depth;
+  size_t pitch;       // bytes per row
+  int texel_bytes;
+  int channels;
+  addr_t base;
+};
+
+int ts_channel_count(const cudaChannelFormatDesc &d) {
+  return (d.x ? 1 : 0) + (d.y ? 1 : 0) + (d.z ? 1 : 0) + (d.w ? 1 : 0);
+}
+
+// Resource-view formats override the array channel descriptor.
+bool ts_view_desc(int format, cudaChannelFormatDesc *desc) {
+  struct F { int ch, bits, kind; };
+  // cudaResourceViewFormat order; kind: 0 unsigned, 1 signed, 2 float.
+  static const F kFormats[] = {
+      {0, 0, 0}, {1, 8, 0},  {2, 8, 0},  {4, 8, 0},  {1, 8, 1},
+      {2, 8, 1}, {4, 8, 1},  {1, 16, 0}, {2, 16, 0}, {4, 16, 0},
+      {1, 16, 1}, {2, 16, 1}, {4, 16, 1}, {1, 32, 0}, {2, 32, 0},
+      {4, 32, 0}, {1, 32, 1}, {2, 32, 1}, {4, 32, 1}, {1, 16, 2},
+      {2, 16, 2}, {4, 16, 2}, {1, 32, 2}, {2, 32, 2}, {4, 32, 2},
+  };
+  if (format <= 0 || format >= (int)(sizeof(kFormats) / sizeof(kFormats[0])))
+    return false;  // none or block-compressed: keep array descriptor
+  const F &f = kFormats[format];
+  desc->x = f.bits;
+  desc->y = f.ch > 1 ? f.bits : 0;
+  desc->z = f.ch > 2 ? f.bits : 0;
+  desc->w = f.ch > 3 ? f.bits : 0;
+  desc->f = f.kind == 0 ? cudaChannelFormatKindUnsigned
+            : f.kind == 1 ? cudaChannelFormatKindSigned
+                          : cudaChannelFormatKindFloat;
+  return true;
+}
+
+const tex_surf_object *ts_resolve(const ptx_instruction *pI,
+                                  ptx_thread_info *thread,
+                                  const operand_info &op, bool is_surface) {
+  gpgpu_t *gpu = thread->get_gpu();
+  const tex_surf_object *obj = NULL;
+  if (op.is_reg()) {
+    ptx_reg_t v = thread->get_operand_value(op, pI->dst(), B64_TYPE, thread, 1);
+    obj = gpu->lookup_tex_surf_object(v.u64);
+    if (!obj) {
+      // Legacy indirect reference: the register holds the address of
+      // the .texref/.surfref symbol.
+      symbol *sym = thread->get_symbol_table()->lookup_by_addr(v.u64);
+      if (sym) obj = gpu->get_named_tex_surf_object(sym->name());
+    }
+  } else {
+    obj = gpu->get_named_tex_surf_object(op.name());
+  }
+  if (!obj || !obj->array) {
+    printf(
+        "GPGPU-Sim PTX: ERROR: %s operand is not a bound %s object or "
+        "reference\n",
+        g_opcode_string[pI->get_opcode()], is_surface ? "surface" : "texture");
+    fflush(stdout);
+    abort();
+  }
+  return obj;
+}
+
+ts_view ts_make_view(const tex_surf_object *obj, int level) {
+  ts_view v;
+  v.obj = obj;
+  const struct cudaArray *array = obj->array;
+  if (array->levels && array->num_levels > 0) {
+    int lv = level;
+    if (lv < 0) lv = 0;
+    if (lv >= (int)array->num_levels) lv = (int)array->num_levels - 1;
+    array = array->levels[lv];
+  }
+  v.array = array;
+  v.desc = array->desc;
+  ts_view_desc(obj->view_format, &v.desc);
+  v.width = obj->view_width ? (int)obj->view_width : array->width;
+  v.height = obj->view_height ? (int)obj->view_height : array->height;
+  v.depth = obj->view_depth ? (int)obj->view_depth : array->depth;
+  if (v.height <= 0) v.height = 1;
+  if (v.depth <= 0) v.depth = 1;
+  v.texel_bytes = (v.desc.x + v.desc.y + v.desc.z + v.desc.w) / 8;
+  if (v.texel_bytes <= 0) v.texel_bytes = 4;
+  v.channels = ts_channel_count(v.desc);
+  v.pitch = array->pitch ? array->pitch : (size_t)v.width * v.texel_bytes;
+  v.base = array->devPtr ? (addr_t)(size_t)array->devPtr
+                         : (addr_t)(unsigned)array->devPtr32;
+  return v;
+}
+
+int ts_type_bytes(int type) {
+  switch (type) {
+    case B8_TYPE: case U8_TYPE: case S8_TYPE: return 1;
+    case B16_TYPE: case U16_TYPE: case S16_TYPE: case F16_TYPE: return 2;
+    case B64_TYPE: case U64_TYPE: case S64_TYPE: case F64_TYPE:
+    case FF64_TYPE: return 8;
+    default: return 4;
+  }
+}
+
+// Surface coordinate decode.  Returns false when the access is out of
+// bounds under .zero (or .trap with a predicate destination); aborts
+// on an unpredicated .trap, matching a hardware trap with no handler.
+bool ts_surface_addr(const ptx_instruction *pI, const ts_view &v,
+                     const int32_t coords[4], int access_bytes,
+                     addr_t *addr) {
+  unsigned geom = pI->dimension();
+  int64_t x_bytes = pI->byte_coord()
+                        ? coords[0]
+                        : (int64_t)coords[0] * v.texel_bytes;
+  int64_t y = 0, layer = 0;
+  switch (geom) {
+    case GEOM_MODIFIER_1D: break;
+    case GEOM_MODIFIER_2D: y = coords[1]; break;
+    case GEOM_MODIFIER_3D: y = coords[1]; layer = coords[2]; break;
+    case GEOM_MODIFIER_A1D: layer = coords[1]; break;
+    case GEOM_MODIFIER_A2D:
+    case GEOM_MODIFIER_CUBE: y = coords[1]; layer = coords[2]; break;
+    case GEOM_MODIFIER_ACUBE:
+      y = coords[1];
+      layer = coords[2] + 6LL * coords[3];
+      break;
+    default: y = coords[1]; break;  // no geom modifier: 2D
+  }
+  int64_t width_bytes = (int64_t)v.width * v.texel_bytes;
+  bool oob = x_bytes < 0 || x_bytes + access_bytes > width_bytes || y < 0 ||
+             y >= v.height || layer < 0 || layer >= v.depth;
+  if (oob) {
+    if (pI->boundary_mode() == 1) {  // clamp
+      if (x_bytes < 0) x_bytes = 0;
+      if (x_bytes + access_bytes > width_bytes)
+        x_bytes = width_bytes - access_bytes;
+      if (x_bytes < 0) x_bytes = 0;
+      y = y < 0 ? 0 : (y >= v.height ? v.height - 1 : y);
+      layer = layer < 0 ? 0 : (layer >= v.depth ? v.depth - 1 : layer);
+    } else if (pI->boundary_mode() == 2 || pI->pred_dst()) {
+      return false;  // .zero, or .trap reporting through the predicate
+    } else {
+      printf(
+          "GPGPU-Sim PTX: ERROR: surface access out of bounds "
+          "(x=%lld y=%lld layer=%lld, extent %dx%dx%d) with .trap "
+          "boundary mode\n",
+          (long long)x_bytes, (long long)y, (long long)layer, v.width,
+          v.height, v.depth);
+      fflush(stdout);
+      abort();
+    }
+  }
+  *addr = v.base + (addr_t)((layer * v.height + y) * (int64_t)v.pitch +
+                            x_bytes);
+  return true;
+}
+
+void ts_read_coords(const ptx_instruction *pI, ptx_thread_info *thread,
+                    const operand_info &op, ptx_reg_t regs[4]) {
+  for (int i = 0; i < 4; i++) regs[i].u64 = 0;
+  if (op.is_vector()) {
+    unsigned n = op.get_vect_nelem();
+    if (n > 4) n = 4;
+    thread->get_vector_operand_values(op, regs, n);
+  } else {
+    regs[0] = thread->get_operand_value(op, pI->dst(), S32_TYPE, thread, 1);
+  }
+}
+
+void ts_write_dst(const ptx_instruction *pI, ptx_thread_info *thread,
+                  const operand_info &dst, const ptx_reg_t *values,
+                  unsigned nelem, bool in_bounds) {
+  if (pI->pred_dst() && dst.is_vector() && dst.get_vect_nelem() == 2 &&
+      nelem == 1) {
+    // suld.p d|p form: second vector element is the predicate
+    // (PTXPlus convention: 0 = true, 1 = false).
+    thread->set_reg(dst.vec_symbol(0), values[0]);
+    ptx_reg_t pred;
+    pred.pred = in_bounds ? 0 : 1;
+    thread->set_reg(dst.vec_symbol(1), pred);
+    return;
+  }
+  if (dst.is_vector()) {
+    thread->set_vector_operand_values(dst, values, nelem);
+  } else {
+    thread->set_operand_value(dst, values[0], pI->get_type(), thread, pI);
+  }
+}
+
+unsigned ts_dst_nelem(const ptx_instruction *pI, const operand_info &dst) {
+  if (!dst.is_vector()) return 1;
+  unsigned n = dst.get_vect_nelem();
+  if (pI->pred_dst() && n == 2) return 1;
+  return n > 4 ? 4 : n;
+}
+
+}  // namespace
+
 void suld_impl(const ptx_instruction *pI, ptx_thread_info *thread) {
-  inst_not_implemented(pI);
+  const operand_info &dst = pI->dst();
+  const tex_surf_object *obj = ts_resolve(pI, thread, pI->src1(), true);
+  ts_view v = ts_make_view(obj, 0);
+  ptx_reg_t coords[4];
+  ts_read_coords(pI, thread, pI->src2(), coords);
+  int32_t c[4] = {coords[0].s32, coords[1].s32, coords[2].s32, coords[3].s32};
+  unsigned nelem = ts_dst_nelem(pI, dst);
+  int elem_bytes = ts_type_bytes(pI->get_type());
+  ptx_reg_t values[4];
+  for (int i = 0; i < 4; i++) values[i].u64 = 0;
+  addr_t addr = v.base;
+  bool in_bounds =
+      ts_surface_addr(pI, v, c, (int)nelem * elem_bytes, &addr);
+  if (in_bounds) {
+    memory_space *mem = thread->get_global_memory();
+    for (unsigned i = 0; i < nelem; i++)
+      mem->read(addr + i * elem_bytes, elem_bytes, &values[i].u64);
+  }
+  thread->m_last_effective_address = addr;
+  thread->m_last_memory_space = surf_space;
+  ts_write_dst(pI, thread, dst, values, nelem, in_bounds);
 }
-void sured_impl(const ptx_instruction *pI, ptx_thread_info *thread) {
-  inst_not_implemented(pI);
-}
+
 void sust_impl(const ptx_instruction *pI, ptx_thread_info *thread) {
-  inst_not_implemented(pI);
+  const tex_surf_object *obj = ts_resolve(pI, thread, pI->dst(), true);
+  ts_view v = ts_make_view(obj, 0);
+  ptx_reg_t coords[4];
+  ts_read_coords(pI, thread, pI->src1(), coords);
+  int32_t c[4] = {coords[0].s32, coords[1].s32, coords[2].s32, coords[3].s32};
+  const operand_info &src = pI->src2();
+  unsigned nelem = src.is_vector() ? src.get_vect_nelem() : 1;
+  if (nelem > 4) nelem = 4;
+  int elem_bytes = ts_type_bytes(pI->get_type());
+  ptx_reg_t values[4];
+  for (int i = 0; i < 4; i++) values[i].u64 = 0;
+  if (src.is_vector())
+    thread->get_vector_operand_values(src, values, nelem);
+  else
+    values[0] =
+        thread->get_operand_value(src, src, pI->get_type(), thread, 1);
+  addr_t addr = v.base;
+  bool in_bounds =
+      ts_surface_addr(pI, v, c, (int)nelem * elem_bytes, &addr);
+  if (in_bounds) {
+    memory_space *mem = thread->get_global_memory();
+    for (unsigned i = 0; i < nelem; i++)
+      mem->write(addr + i * elem_bytes, elem_bytes, &values[i].u64, thread,
+                 pI);
+  }
+  thread->m_last_effective_address = addr;
+  thread->m_last_memory_space = surf_space;
 }
+
+void sured_impl(const ptx_instruction *pI, ptx_thread_info *thread) {
+  const tex_surf_object *obj = ts_resolve(pI, thread, pI->dst(), true);
+  ts_view v = ts_make_view(obj, 0);
+  ptx_reg_t coords[4];
+  ts_read_coords(pI, thread, pI->src1(), coords);
+  int32_t c[4] = {coords[0].s32, coords[1].s32, coords[2].s32, coords[3].s32};
+  int type = pI->get_type();
+  int elem_bytes = ts_type_bytes(type);
+  ptx_reg_t operand =
+      thread->get_operand_value(pI->src2(), pI->src2(), type, thread, 1);
+  addr_t addr = v.base;
+  bool in_bounds = ts_surface_addr(pI, v, c, elem_bytes, &addr);
+  thread->m_last_effective_address = addr;
+  thread->m_last_memory_space = surf_space;
+  if (!in_bounds) return;
+  memory_space *mem = thread->get_global_memory();
+  ptx_reg_t old;
+  old.u64 = 0;
+  mem->read(addr, elem_bytes, &old.u64);
+  ptx_reg_t result = old;
+  unsigned op = pI->get_atomic();
+  bool is_float = type == F32_TYPE || type == F64_TYPE || type == FF64_TYPE;
+  bool is_signed = type == S32_TYPE || type == S64_TYPE || type == S16_TYPE ||
+                   type == S8_TYPE;
+  if (is_float) {
+    double a = type == F32_TYPE ? old.f32 : old.f64;
+    double b = type == F32_TYPE ? operand.f32 : operand.f64;
+    double r = a;
+    switch (op) {
+      case ATOMIC_ADD: r = a + b; break;
+      case ATOMIC_MIN: r = a < b ? a : b; break;
+      case ATOMIC_MAX: r = a > b ? a : b; break;
+      case ATOMIC_EXCH: r = b; break;
+      default:
+        printf("GPGPU-Sim PTX: ERROR: unsupported sured float op\n");
+        abort();
+    }
+    if (type == F32_TYPE) result.f32 = (float)r; else result.f64 = r;
+  } else if (elem_bytes == 8) {
+    uint64_t a = old.u64, b = operand.u64, r = a;
+    switch (op) {
+      case ATOMIC_ADD: r = a + b; break;
+      case ATOMIC_AND: r = a & b; break;
+      case ATOMIC_OR: r = a | b; break;
+      case ATOMIC_XOR: r = a ^ b; break;
+      case ATOMIC_EXCH: r = b; break;
+      case ATOMIC_MIN:
+        r = is_signed ? (uint64_t)std::min((int64_t)a, (int64_t)b)
+                      : std::min(a, b);
+        break;
+      case ATOMIC_MAX:
+        r = is_signed ? (uint64_t)std::max((int64_t)a, (int64_t)b)
+                      : std::max(a, b);
+        break;
+      case ATOMIC_INC: r = a + 1; break;
+      case ATOMIC_DEC: r = a - 1; break;
+      default:
+        printf("GPGPU-Sim PTX: ERROR: unsupported sured op\n");
+        abort();
+    }
+    result.u64 = r;
+  } else {
+    uint32_t mask = elem_bytes == 4 ? 0xffffffffu
+                    : elem_bytes == 2 ? 0xffffu : 0xffu;
+    uint32_t a = old.u32 & mask, b = operand.u32 & mask, r = a;
+    auto sign_extend = [&](uint32_t x) -> int32_t {
+      if (elem_bytes == 4) return (int32_t)x;
+      if (elem_bytes == 2) return (int16_t)x;
+      return (int8_t)x;
+    };
+    switch (op) {
+      case ATOMIC_ADD: r = a + b; break;
+      case ATOMIC_AND: r = a & b; break;
+      case ATOMIC_OR: r = a | b; break;
+      case ATOMIC_XOR: r = a ^ b; break;
+      case ATOMIC_EXCH: r = b; break;
+      case ATOMIC_MIN:
+        r = is_signed ? (uint32_t)std::min(sign_extend(a), sign_extend(b))
+                      : std::min(a, b);
+        break;
+      case ATOMIC_MAX:
+        r = is_signed ? (uint32_t)std::max(sign_extend(a), sign_extend(b))
+                      : std::max(a, b);
+        break;
+      case ATOMIC_INC: r = a + 1; break;
+      case ATOMIC_DEC: r = a - 1; break;
+      default:
+        printf("GPGPU-Sim PTX: ERROR: unsupported sured op\n");
+        abort();
+    }
+    result.u64 = r & mask;
+  }
+  mem->write(addr, elem_bytes, &result.u64, thread, pI);
+}
+
+namespace {
+
+void ts_query_impl(const ptx_instruction *pI, ptx_thread_info *thread,
+                   bool is_surface) {
+  const operand_info &dst = pI->dst();
+  const tex_surf_object *obj = ts_resolve(pI, thread, pI->src1(), is_surface);
+  ts_view v = ts_make_view(obj, 0);
+  ptx_reg_t data;
+  data.u64 = 0;
+  bool is_float = false;
+  switch (pI->query_kind()) {
+    case QUERY_WIDTH_OPTION: data.u32 = (unsigned)v.width; break;
+    case QUERY_HEIGHT_OPTION: data.u32 = (unsigned)v.height; break;
+    case QUERY_DEPTH_OPTION: data.u32 = (unsigned)v.depth; break;
+    case QUERY_CHANNEL_DATA_TYPE_OPTION:
+      // PTX: 0 = unsigned, 1 = signed, 2 = float.
+      data.u32 = v.desc.f == cudaChannelFormatKindUnsigned ? 0
+                 : v.desc.f == cudaChannelFormatKindSigned ? 1 : 2;
+      break;
+    case QUERY_CHANNEL_ORDER_OPTION:
+      // PTX: 0 = one channel, 1 = two channels, 2 = four channels.
+      data.u32 = v.channels <= 1 ? 0 : v.channels == 2 ? 1 : 2;
+      break;
+    case QUERY_NORMALIZED_COORDS_OPTION:
+      data.u32 = obj->normalized_coords ? 1 : 0;
+      break;
+    case QUERY_FILTER_MODE_OPTION: data.u32 = (unsigned)obj->filter_mode; break;
+    case QUERY_ADDRESS_MODE_0_OPTION:
+      data.u32 = (unsigned)obj->address_mode[0];
+      break;
+    case QUERY_ADDRESS_MODE_1_OPTION:
+      data.u32 = (unsigned)obj->address_mode[1];
+      break;
+    case QUERY_ADDRESS_MODE_2_OPTION:
+      data.u32 = (unsigned)obj->address_mode[2];
+      break;
+    case QUERY_MIPMAP_FILTER_MODE_OPTION:
+      data.u32 = (unsigned)obj->mipmap_filter_mode;
+      break;
+    case QUERY_MAX_ANISOTROPY_OPTION: data.u32 = obj->max_anisotropy; break;
+    case QUERY_MIPMAP_LEVEL_CLAMP_OPTION:
+    case QUERY_MIN_MIPMAP_LEVEL_CLAMP_OPTION:
+      data.f32 = obj->min_mipmap_level_clamp;
+      is_float = true;
+      break;
+    case QUERY_MAX_MIPMAP_LEVEL_CLAMP_OPTION:
+      data.f32 = obj->max_mipmap_level_clamp;
+      is_float = true;
+      break;
+    case QUERY_FORCE_UNNORMALIZED_OPTION: data.u32 = 0; break;
+    default: data.u32 = 0; break;
+  }
+  (void)is_float;
+  thread->m_last_effective_address = v.base;
+  thread->m_last_memory_space = is_surface ? surf_space : tex_space;
+  thread->set_operand_value(dst, data, pI->get_type(), thread, pI);
+}
+
+}  // namespace
+
 void suq_impl(const ptx_instruction *pI, ptx_thread_info *thread) {
-  inst_not_implemented(pI);
+  ts_query_impl(pI, thread, true);
 }
 
 union intfloat {
@@ -6946,341 +7360,399 @@ void textureNormalizeOutput(const struct cudaChannelFormatDesc &desc,
   }
 }
 
-void tex_impl(const ptx_instruction *pI, ptx_thread_info *thread) {
-#if (CUDART_VERSION <= 1200)
-  unsigned dimension = pI->dimension();
-  const operand_info &dst =
-      pI->dst();  // the registers to which fetched texel will be placed
-  const operand_info &src1 = pI->src1();  // the name of the texture
-  const operand_info &src2 =
-      pI->src2();  // the vector registers containing coordinates of the texel
-                   // to be fetched
+namespace {
 
-  std::string texname = src1.name();
-  // If indirect access, use register's value as address
-  // to find the symbol
-  if (src1.is_reg()) {
-    ptx_reg_t src1_data =
-        thread->get_operand_value(src1, dst, pI->get_type(), thread, 1);
-    addr_t sym_addr = src1_data.u64;
-    symbol *texRef = thread->get_symbol_table()->lookup_by_addr(sym_addr);
-    assert(texRef != NULL);
-    texname = texRef->name();
-  }
-
-  unsigned to_type = pI->get_type();
-  unsigned c_type = pI->get_type2();
-  fflush(stdout);
-  ptx_reg_t data1, data2, data3, data4;
-  if (!thread->get_gpu()->gpgpu_ctx->func_sim->ptx_tex_regs)
-    thread->get_gpu()->gpgpu_ctx->func_sim->ptx_tex_regs = new ptx_reg_t[4];
-  unsigned nelem = src2.get_vect_nelem();
-  thread->get_vector_operand_values(
-      src2, thread->get_gpu()->gpgpu_ctx->func_sim->ptx_tex_regs,
-      nelem);  // ptx_reg should be 4 entry vector type...coordinates into
-               // texture
-  /*
-    For programs with many streams, textures can be bound and unbound
-    asynchronously.  This means we need to use the kernel's "snapshot" of
-    the state of the texture mappings when it was launched (so that we
-    don't try to access the incorrect texture mapping if it's been updated,
-    or that we don't access a mapping that has been unbound).
-  */
-  gpgpu_t *gpu = thread->get_gpu();
-  kernel_info_t &k = thread->get_kernel();
-  const struct textureReference *texref = gpu->get_texref(texname);
-  const struct cudaArray *cuArray = k.get_texarray(texname);
-  const struct textureInfo *texInfo = k.get_texinfo(texname);
-  const struct textureReferenceAttr *texAttr = gpu->get_texattr(texname);
-
-  // assume always 2D f32 input
-  // access array with src2 coordinates
+// Fetch one texel as raw channel values plus float conversion.
+// Returns false for a border-addressed texel (border color applies).
+bool ts_fetch_texel(ptx_thread_info *thread, const ts_view &v, int x, int y,
+                    int layer, uint64_t raw[4], double flt[4]) {
+  for (int i = 0; i < 4; i++) { raw[i] = 0; flt[i] = 0.0; }
+  if (x < 0 || x >= v.width || y < 0 || y >= v.height || layer < 0 ||
+      layer >= v.depth)
+    return false;
+  addr_t addr = v.base + (addr_t)(((int64_t)layer * v.height + y) *
+                                      (int64_t)v.pitch +
+                                  (int64_t)x * v.texel_bytes);
   memory_space *mem = thread->get_global_memory();
-  float x_f32, y_f32;
-  size_t size;
-  int t;
-  unsigned tex_array_base;
-  unsigned int width = 0, height = 0;
-  int x = 0;
-  int y = 0;
-  unsigned tex_array_index;
-  float alpha = 0, beta = 0;
-
-  type_info_key::type_decode(to_type, size, t);
-  tex_array_base = cuArray->devPtr32;
-
-  switch (dimension) {
-    case GEOM_MODIFIER_1D:
-      width = cuArray->width;
-      height = cuArray->height;
-      if (texref->normalized) {
-        assert(c_type == F32_TYPE);
-        x_f32 = thread->get_gpu()->gpgpu_ctx->func_sim->ptx_tex_regs[0].f32;
-        if (texref->addressMode[0] == cudaAddressModeClamp) {
-          x_f32 = (x_f32 > 1.0) ? 1.0 : x_f32;
-          x_f32 = (x_f32 < 0.0) ? 0.0 : x_f32;
-        } else if (texref->addressMode[0] == cudaAddressModeWrap) {
-          x_f32 = x_f32 - floor(x_f32);
-        }
-
-        if (texref->filterMode == cudaFilterModeLinear) {
-          float xb = x_f32 * width - 0.5;
-          alpha = xb - floor(xb);
-          alpha = reduce_precision(alpha, 9);
-          beta = 0.0;
-
-          x = (int)floor(xb);
-          y = 0;
-        } else {
-          x = (int)floor(x_f32 * width);
-          y = 0;
-        }
+  int bits[4] = {v.desc.x, v.desc.y, v.desc.z, v.desc.w};
+  size_t offset = 0;
+  for (int ch = 0; ch < 4; ch++) {
+    if (!bits[ch]) continue;
+    int bytes = bits[ch] / 8;
+    uint64_t value = 0;
+    mem->read(addr + offset, bytes, &value);
+    offset += bytes;
+    raw[ch] = value;
+    if (v.desc.f == cudaChannelFormatKindFloat) {
+      if (bits[ch] == 16) {
+        uint16_t h = (uint16_t)value;
+        flt[ch] = (double)half_float::half(h);
+      } else if (bits[ch] == 32) {
+        uint32_t u = (uint32_t)value;
+        float f;
+        memcpy(&f, &u, 4);
+        flt[ch] = f;
       } else {
-        switch (c_type) {
-          case S32_TYPE:
-            x = thread->get_gpu()->gpgpu_ctx->func_sim->ptx_tex_regs[0].s32;
-            assert(texref->filterMode == cudaFilterModePoint);
-            break;
-          case F32_TYPE:
-            x_f32 = thread->get_gpu()->gpgpu_ctx->func_sim->ptx_tex_regs[0].f32;
-            alpha = x_f32 -
-                    floor(x_f32);  // offset into subtexel (for linear sampling)
-            x = (int)x_f32;
-            break;
-          default:
-            assert(0 && "Unsupported texture coordinate type.");
-        }
-        // handle texture fetch that exceeded boundaries
-        if (texref->addressMode[0] == cudaAddressModeClamp) {
-          x = (x > width - 1) ? (width - 1) : x;
-          x = (x < 0) ? 0 : x;
-        } else if (texref->addressMode[0] == cudaAddressModeWrap) {
-          x = x % width;
-        }
+        double d;
+        memcpy(&d, &value, 8);
+        flt[ch] = d;
       }
-      width *= (cuArray->desc.w + cuArray->desc.x + cuArray->desc.y +
-                cuArray->desc.z) /
-               8;
-      x *= (cuArray->desc.w + cuArray->desc.x + cuArray->desc.y +
-            cuArray->desc.z) /
-           8;
-      tex_array_index = tex_array_base + x;
-
-      break;
-    case GEOM_MODIFIER_2D:
-      width = cuArray->width;
-      height = cuArray->height;
-      if (texref->normalized) {
-        x_f32 = reduce_precision(
-            thread->get_gpu()->gpgpu_ctx->func_sim->ptx_tex_regs[0].f32, 16);
-        y_f32 = reduce_precision(
-            thread->get_gpu()->gpgpu_ctx->func_sim->ptx_tex_regs[1].f32, 15);
-
-        if (texref->addressMode[0]) {  // clamp
-          if (x_f32 < 0) x_f32 = 0;
-          if (x_f32 >= 1) x_f32 = 1 - 1 / x_f32;
-        } else {  // wrap
-          x_f32 = x_f32 - floor(x_f32);
-        }
-        if (texref->addressMode[1]) {  // clamp
-          if (y_f32 < 0) y_f32 = 0;
-          if (y_f32 >= 1) y_f32 = 1 - 1 / y_f32;
-        } else {  // wrap
-          y_f32 = y_f32 - floor(y_f32);
-        }
-
-        if (texref->filterMode == cudaFilterModeLinear) {
-          float xb = x_f32 * width - 0.5;
-          float yb = y_f32 * height - 0.5;
-          alpha = xb - floor(xb);
-          beta = yb - floor(yb);
-          alpha = reduce_precision(alpha, 9);
-          beta = reduce_precision(beta, 9);
-
-          x = (int)floor(xb);
-          y = (int)floor(yb);
-        } else {
-          x = (int)floor(x_f32 * width);
-          y = (int)floor(y_f32 * height);
-        }
+    } else if (v.obj->read_mode == 1) {
+      // cudaReadModeNormalizedFloat
+      if (v.desc.f == cudaChannelFormatKindSigned) {
+        int64_t sv = bits[ch] == 8 ? (int8_t)value
+                     : bits[ch] == 16 ? (int16_t)value
+                                      : (int32_t)value;
+        double denom = (double)((1LL << (bits[ch] - 1)) - 1);
+        flt[ch] = sv / denom;
+        if (flt[ch] < -1.0) flt[ch] = -1.0;
       } else {
-        x_f32 = thread->get_gpu()->gpgpu_ctx->func_sim->ptx_tex_regs[0].f32;
-        y_f32 = thread->get_gpu()->gpgpu_ctx->func_sim->ptx_tex_regs[1].f32;
-
-        alpha = x_f32 - floor(x_f32);
-        beta = y_f32 - floor(y_f32);
-
-        x = (int)x_f32;
-        y = (int)y_f32;
-        if (texref->addressMode[0]) {  // clamp
-          if (x < 0) x = 0;
-          if (x >= (int)width) x = width - 1;
-        } else {  // wrap
-          x = x % width;
-          if (x < 0) x *= -1;
-        }
-        if (texref->addressMode[1]) {  // clamp
-          if (y < 0) y = 0;
-          if (y >= (int)height) y = height - 1;
-        } else {  // wrap
-          y = y % height;
-          if (y < 0) y *= -1;
-        }
+        flt[ch] = (double)value / (double)((1ULL << bits[ch]) - 1);
       }
-
-      width *= (cuArray->desc.w + cuArray->desc.x + cuArray->desc.y +
-                cuArray->desc.z) /
-               8;
-      x *= (cuArray->desc.w + cuArray->desc.x + cuArray->desc.y +
-            cuArray->desc.z) /
-           8;
-      tex_array_index = tex_array_base + (x + width * y);
-      break;
-    default:
-      assert(0);
-      break;
-  }
-  switch (to_type) {
-    case U8_TYPE:
-    case U16_TYPE:
-    case U32_TYPE:
-    case B8_TYPE:
-    case B16_TYPE:
-    case B32_TYPE:
-    case S8_TYPE:
-    case S16_TYPE:
-    case S32_TYPE: {
-      unsigned long long elementOffset = 0;  // offset into the next element
-      mem->read(tex_array_index, cuArray->desc.x / 8, &data1.u32);
-      elementOffset += cuArray->desc.x / 8;
-      if (cuArray->desc.y) {
-        mem->read(tex_array_index + elementOffset, cuArray->desc.y / 8,
-                  &data2.u32);
-        elementOffset += cuArray->desc.y / 8;
-        if (cuArray->desc.z) {
-          mem->read(tex_array_index + elementOffset, cuArray->desc.z / 8,
-                    &data3.u32);
-          elementOffset += cuArray->desc.z / 8;
-          if (cuArray->desc.w)
-            mem->read(tex_array_index + elementOffset, cuArray->desc.w / 8,
-                      &data4.u32);
-        }
+      if (v.obj->sRGB && ch < 3) {
+        double c = flt[ch];
+        flt[ch] = c <= 0.04045 ? c / 12.92
+                               : pow((c + 0.055) / 1.055, 2.4);
       }
-      break;
+    } else {
+      flt[ch] = v.desc.f == cudaChannelFormatKindSigned
+                    ? (double)(bits[ch] == 8 ? (int8_t)value
+                               : bits[ch] == 16 ? (int16_t)value
+                                                : (int32_t)value)
+                    : (double)value;
     }
-    case B64_TYPE:
-    case U64_TYPE:
-    case S64_TYPE:
-      mem->read(tex_array_index, 8, &data1.u64);
-      if (cuArray->desc.y) {
-        mem->read(tex_array_index + 8, 8, &data2.u64);
-        if (cuArray->desc.z) {
-          mem->read(tex_array_index + 16, 8, &data3.u64);
-          if (cuArray->desc.w) mem->read(tex_array_index + 24, 8, &data4.u64);
-        }
-      }
-      break;
-    case F16_TYPE:
-      assert(0);
-      break;
-    case F32_TYPE: {
-      if (texref->filterMode == cudaFilterModeLinear) {
-        texAddr_t b_lim = wrap;
-        if (texref->addressMode[0] == cudaAddressModeClamp) {
-          b_lim = clamp;
-        }
-        size_t elem_size = (cuArray->desc.x + cuArray->desc.y +
-                            cuArray->desc.z + cuArray->desc.w) /
-                           8;
-        size_t elem_ofst = 0;
+  }
+  // Missing channels read as 0, except alpha which reads as 1 for
+  // normalized-float textures (CUDA texture fetch semantics).
+  if (v.obj->read_mode == 1 && !v.desc.w) flt[3] = 1.0;
+  return true;
+}
 
-        data1.f32 =
-            tex_linf_sampling(mem, tex_array_base, x + elem_ofst, y, width,
-                              height, elem_size, alpha, beta, b_lim);
-        elem_ofst += cuArray->desc.x / 8;
-        if (cuArray->desc.y) {
-          data2.f32 =
-              tex_linf_sampling(mem, tex_array_base, x + elem_ofst, y, width,
-                                height, elem_size, alpha, beta, b_lim);
-          elem_ofst += cuArray->desc.y / 8;
-          if (cuArray->desc.z) {
-            data3.f32 =
-                tex_linf_sampling(mem, tex_array_base, x + elem_ofst, y, width,
-                                  height, elem_size, alpha, beta, b_lim);
-            elem_ofst += cuArray->desc.z / 8;
-            if (cuArray->desc.w)
-              data4.f32 = tex_linf_sampling(mem, tex_array_base, x + elem_ofst,
-                                            y, width, height, elem_size, alpha,
-                                            beta, b_lim);
-          }
-        }
-      } else {
-        mem->read(tex_array_index, cuArray->desc.x / 8, &data1.f32);
-        if (cuArray->desc.y) {
-          mem->read(tex_array_index + 4, cuArray->desc.y / 8, &data2.f32);
-          if (cuArray->desc.z) {
-            mem->read(tex_array_index + 8, cuArray->desc.z / 8, &data3.f32);
-            if (cuArray->desc.w)
-              mem->read(tex_array_index + 12, cuArray->desc.w / 8, &data4.f32);
-          }
-        }
-      }
-    } break;
-    case F64_TYPE:
-    case FF64_TYPE:
-      mem->read(tex_array_index, 8, &data1.f64);
-      if (cuArray->desc.y) {
-        mem->read(tex_array_index + 8, 8, &data2.f64);
-        if (cuArray->desc.z) {
-          mem->read(tex_array_index + 16, 8, &data3.f64);
-          if (cuArray->desc.w) mem->read(tex_array_index + 24, 8, &data4.f64);
-        }
-      }
+// Address-mode transform for one axis.  Returns -1 for border.
+int ts_address(int coord, int extent, int mode) {
+  if (extent <= 0) return -1;
+  switch (mode) {
+    case 0: {  // wrap
+      int r = coord % extent;
+      return r < 0 ? r + extent : r;
+    }
+    case 2: {  // mirror
+      int period = 2 * extent;
+      int r = coord % period;
+      if (r < 0) r += period;
+      return r < extent ? r : period - 1 - r;
+    }
+    case 3:  // border
+      return (coord < 0 || coord >= extent) ? -1 : coord;
+    default:  // clamp
+      return coord < 0 ? 0 : (coord >= extent ? extent - 1 : coord);
+  }
+}
+
+void ts_sample_point(ptx_thread_info *thread, const ts_view &v, int x, int y,
+                     int layer, uint64_t raw[4], double flt[4]) {
+  int ax = ts_address(x, v.width, v.obj->address_mode[0]);
+  int ay = ts_address(y, v.height, v.obj->address_mode[1]);
+  int az = layer;
+  if (v.depth > 1 && layer >= v.depth) az = v.depth - 1;
+  if (az < 0) az = 0;
+  if (ax < 0 || ay < 0 ||
+      !ts_fetch_texel(thread, v, ax, ay, az, raw, flt)) {
+    for (int i = 0; i < 4; i++) {
+      raw[i] = 0;
+      flt[i] = v.obj->border_color[i];
+    }
+  }
+}
+
+// Bilinear (or linear/trilinear handled by caller across levels)
+// sample at texel-space coordinates (already denormalized).
+void ts_sample_linear(ptx_thread_info *thread, const ts_view &v, double u,
+                      double w, int layer, double flt[4]) {
+  double fx = u - 0.5, fy = w - 0.5;
+  int x0 = (int)floor(fx), y0 = (int)floor(fy);
+  double ax = fx - x0, ay = fy - y0;
+  if (v.height <= 1) { y0 = 0; ay = 0.0; }
+  double acc[4] = {0, 0, 0, 0};
+  for (int dy = 0; dy < 2; dy++) {
+    for (int dx = 0; dx < 2; dx++) {
+      double weight = (dx ? ax : 1.0 - ax) * (dy ? ay : 1.0 - ay);
+      if (weight == 0.0) continue;
+      uint64_t raw[4];
+      double f[4];
+      ts_sample_point(thread, v, x0 + dx, y0 + dy, layer, raw, f);
+      for (int ch = 0; ch < 4; ch++) acc[ch] += weight * f[ch];
+    }
+  }
+  for (int ch = 0; ch < 4; ch++) flt[ch] = acc[ch];
+}
+
+}  // namespace
+
+void tex_impl(const ptx_instruction *pI, ptx_thread_info *thread) {
+  const operand_info &dst = pI->dst();
+  // Operand layout: dst, tex [, sampler], {coords} [, level/bias |
+  // {gradx}, {grady}].  A sampler operand (separate sampler state)
+  // is accepted; sampling state comes from the texture object, which
+  // is where cudaCreateTextureObject recorded it.
+  unsigned nops = pI->get_num_operands();
+  unsigned coord_idx = 2;
+  if (nops > 3 && !pI->operand_lookup(2).is_vector() &&
+      pI->operand_lookup(3).is_vector())
+    coord_idx = 3;
+  const tex_surf_object *obj = ts_resolve(pI, thread, pI->src1(), false);
+  ptx_reg_t coords[4];
+  ts_read_coords(pI, thread, pI->operand_lookup(coord_idx), coords);
+
+  unsigned geom = pI->dimension();
+  int layer = 0;
+  double u = 0, w = 0, z = 0;
+  bool int_coords = false;
+  {
+    std::list<int> types = pI->get_scalar_type();
+    int coord_type = types.size() > 1 ? types.back() : F32_TYPE;
+    int_coords = coord_type == S32_TYPE || coord_type == U32_TYPE;
+  }
+  auto coord_f = [&](int i) {
+    return int_coords ? (double)coords[i].s32 : (double)coords[i].f32;
+  };
+  switch (geom) {
+    case GEOM_MODIFIER_1D: u = coord_f(0); break;
+    case GEOM_MODIFIER_A1D: u = coord_f(0); layer = coords[1].s32; break;
+    case GEOM_MODIFIER_3D:
+      u = coord_f(0); w = coord_f(1); z = coord_f(2);
       break;
-    default:
-      assert(0);
+    case GEOM_MODIFIER_A2D:
+      u = coord_f(0); w = coord_f(1); layer = coords[2].s32;
+      break;
+    case GEOM_MODIFIER_CUBE:
+      u = coord_f(0); w = coord_f(1); z = coord_f(2);
+      break;
+    case GEOM_MODIFIER_ACUBE:
+      u = coord_f(0); w = coord_f(1); z = coord_f(2);
+      layer = coords[3].s32;
+      break;
+    default:  // 2D
+      u = coord_f(0); w = coord_f(1);
       break;
   }
-  int x_block_coord, y_block_coord, memreqindex, blockoffset;
 
-  switch (dimension) {
-    case GEOM_MODIFIER_1D:
-      thread->m_last_effective_address = tex_array_index;
-      break;
-    case GEOM_MODIFIER_2D:
-      x_block_coord = x >> (texInfo->Tx_numbits + texInfo->texel_size_numbits);
-      y_block_coord = y >> texInfo->Ty_numbits;
+  // Mipmap level from tex.level / tex.bias / tex.grad.  Bias and
+  // gradients have no screen-space derivatives in the functional
+  // model; bias shifts the base level and gradient magnitude gives
+  // the level directly, both clamped to the object's mip range.
+  double level = 0.0;
+  ts_view base_view = ts_make_view(obj, 0);
+  if (pI->tex_mode() == TEX_LEVEL_OPTION ||
+      pI->tex_mode() == TEX_LEVEL_CLAMP_OPTION) {
+    if (nops > coord_idx + 1) {
+      ptx_reg_t lv = thread->get_operand_value(
+          pI->operand_lookup(coord_idx + 1), dst, F32_TYPE, thread, 1);
+      level = lv.f32;
+    }
+  } else if (pI->tex_mode() == TEX_BIAS_OPTION) {
+    if (nops > coord_idx + 1) {
+      ptx_reg_t lv = thread->get_operand_value(
+          pI->operand_lookup(coord_idx + 1), dst, F32_TYPE, thread, 1);
+      level = lv.f32 + obj->mipmap_level_bias;
+    }
+  } else if (pI->tex_mode() == TEX_GRAD_OPTION) {
+    double rho = 0.0;
+    for (unsigned gi = coord_idx + 1; gi < nops && gi <= coord_idx + 2;
+         gi++) {
+      ptx_reg_t g[4];
+      ts_read_coords(pI, thread, pI->operand_lookup(gi), g);
+      double gx = g[0].f32 * (obj->normalized_coords ? base_view.width : 1);
+      double gy = g[1].f32 * (obj->normalized_coords ? base_view.height : 1);
+      rho = std::max(rho, sqrt(gx * gx + gy * gy));
+    }
+    level = rho > 1.0 ? log2(rho) : 0.0;
+    level += obj->mipmap_level_bias;
+  }
+  int max_level = obj->array->num_levels ? (int)obj->array->num_levels - 1 : 0;
+  double level_lo = obj->min_mipmap_level_clamp;
+  double level_hi = obj->max_mipmap_level_clamp > 0
+                        ? obj->max_mipmap_level_clamp
+                        : (double)max_level;
+  if (level < level_lo) level = level_lo;
+  if (level > level_hi) level = level_hi;
+  if (level > max_level) level = max_level;
+  if (level < 0) level = 0;
 
-      memreqindex =
-          ((y_block_coord * cuArray->width / texInfo->Tx) + x_block_coord) << 6;
+  auto sample_at_level = [&](int lv, uint64_t raw[4], double flt[4]) {
+    ts_view v = ts_make_view(obj, lv);
+    double su = u, sw = w, sz = z;
+    int slayer = layer;
+    if (geom == GEOM_MODIFIER_CUBE || geom == GEOM_MODIFIER_ACUBE) {
+      // Direction vector -> face + uv (OpenGL cube map convention,
+      // which CUDA cubemap textures follow).
+      double ax = fabs(su), ay = fabs(sw), az = fabs(sz);
+      double ma, sc, tc;
+      int face;
+      if (ax >= ay && ax >= az) {
+        ma = ax;
+        if (su >= 0) { face = 0; sc = -sz; tc = -sw; }
+        else { face = 1; sc = sz; tc = -sw; }
+      } else if (ay >= az) {
+        ma = ay;
+        if (sw >= 0) { face = 2; sc = su; tc = sz; }
+        else { face = 3; sc = su; tc = -sz; }
+      } else {
+        ma = az;
+        if (sz >= 0) { face = 4; sc = su; tc = -sw; }
+        else { face = 5; sc = -su; tc = -sw; }
+      }
+      if (ma == 0) ma = 1;
+      su = 0.5 * (sc / ma + 1.0);
+      sw = 0.5 * (tc / ma + 1.0);
+      slayer = face + 6 * layer;
+      // Cube coordinates are always normalized.
+      su *= v.width;
+      sw *= v.height;
+    } else if (obj->normalized_coords && !int_coords) {
+      su *= v.width;
+      sw *= v.height;
+      sz *= v.depth;
+    }
+    bool linear = obj->filter_mode == 1 && !int_coords;
+    if (linear && geom != GEOM_MODIFIER_3D) {
+      ts_sample_linear(thread, v, su, geom == GEOM_MODIFIER_1D ||
+                                            geom == GEOM_MODIFIER_A1D
+                                        ? 0.5
+                                        : sw,
+                       slayer, flt);
+      // Raw values are not meaningful under filtering; mirror the
+      // nearest texel for integer destinations.
+      ts_sample_point(thread, v, (int)floor(su), (int)floor(sw), slayer,
+                      raw, flt /* overwritten below */);
+      ts_sample_linear(thread, v, su,
+                       geom == GEOM_MODIFIER_1D ||
+                               geom == GEOM_MODIFIER_A1D
+                           ? 0.5
+                           : sw,
+                       slayer, flt);
+    } else if (linear && geom == GEOM_MODIFIER_3D) {
+      double fz = sz - 0.5;
+      int z0 = (int)floor(fz);
+      double az = fz - z0;
+      double f0[4], f1[4];
+      uint64_t r0[4];
+      ts_sample_linear(thread, v, su, sw, z0, f0);
+      ts_sample_linear(thread, v, su, sw, z0 + 1, f1);
+      for (int ch = 0; ch < 4; ch++)
+        flt[ch] = (1.0 - az) * f0[ch] + az * f1[ch];
+      ts_sample_point(thread, v, (int)floor(su), (int)floor(sw),
+                      (int)floor(sz), r0, f0);
+      for (int ch = 0; ch < 4; ch++) raw[ch] = r0[ch];
+    } else {
+      int ix = (int)floor(su), iy = (int)floor(sw);
+      int iz = geom == GEOM_MODIFIER_3D ? (int)floor(sz) : slayer;
+      ts_sample_point(thread, v, ix, iy, iz, raw, flt);
+    }
+    thread->m_last_effective_address = v.base;
+  };
 
-      blockoffset = (x % (texInfo->Tx * texInfo->texel_size) +
-                     (y % (texInfo->Ty)
-                      << (texInfo->Tx_numbits + texInfo->texel_size_numbits)));
-      memreqindex += blockoffset;
-      thread->m_last_effective_address =
-          tex_array_base + memreqindex;  // tex_array_index;
-      break;
-    default:
-      assert(0);
+  uint64_t raw[4];
+  double flt[4];
+  if (obj->mipmap_filter_mode == 1 && max_level > 0 &&
+      level != floor(level)) {
+    int l0 = (int)floor(level), l1 = l0 + 1;
+    if (l1 > max_level) l1 = max_level;
+    double f0[4], f1[4];
+    uint64_t r0[4], r1[4];
+    sample_at_level(l0, r0, f0);
+    sample_at_level(l1, r1, f1);
+    double t = level - l0;
+    for (int ch = 0; ch < 4; ch++) {
+      flt[ch] = (1.0 - t) * f0[ch] + t * f1[ch];
+      raw[ch] = r0[ch];
+    }
+  } else {
+    int lv = obj->mipmap_filter_mode == 1 ? (int)floor(level)
+                                          : (int)floor(level + 0.5);
+    sample_at_level(lv, raw, flt);
   }
   thread->m_last_memory_space = tex_space;
 
-  // normalize output into floating point numbers according to the texture read
-  // mode
-  if (texAttr->m_readmode == cudaReadModeNormalizedFloat) {
-    textureNormalizeOutput(cuArray->desc, data1, data2, data3, data4);
-  } else {
-    assert(texAttr->m_readmode == cudaReadModeElementType);
+  unsigned nelem = dst.is_vector() ? dst.get_vect_nelem() : 1;
+  if (nelem > 4) nelem = 4;
+  int dst_type = pI->get_type();
+  ptx_reg_t values[4];
+  for (unsigned i = 0; i < 4; i++) {
+    values[i].u64 = 0;
+    if (dst_type == F32_TYPE) {
+      values[i].f32 = (float)flt[i];
+    } else if (dst_type == F16_TYPE) {
+      values[i].f16 = (float)flt[i];
+    } else if (dst_type == F64_TYPE || dst_type == FF64_TYPE) {
+      values[i].f64 = flt[i];
+    } else if (dst_type == S8_TYPE || dst_type == S16_TYPE ||
+               dst_type == S32_TYPE || dst_type == S64_TYPE) {
+      int bits = base_view.desc.x;
+      int64_t sv = bits == 8 ? (int8_t)raw[i]
+                   : bits == 16 ? (int16_t)raw[i]
+                                : (int32_t)raw[i];
+      values[i].s64 = sv;
+    } else {
+      values[i].u64 = raw[i];
+    }
   }
+  if (dst.is_vector())
+    thread->set_vector_operand_values(dst, values, nelem);
+  else
+    thread->set_operand_value(dst, values[0], dst_type, thread, pI);
+}
 
-  thread->set_vector_operand_values(dst, data1, data2, data3, data4);
-#endif
+void tld4_impl(const ptx_instruction *pI, ptx_thread_info *thread) {
+  // Texture gather: the four texels around (u, v), one channel.
+  const operand_info &dst = pI->dst();
+  unsigned nops = pI->get_num_operands();
+  unsigned coord_idx = 2;
+  if (nops > 3 && !pI->operand_lookup(2).is_vector() &&
+      pI->operand_lookup(3).is_vector())
+    coord_idx = 3;
+  const tex_surf_object *obj = ts_resolve(pI, thread, pI->src1(), false);
+  ts_view v = ts_make_view(obj, 0);
+  ptx_reg_t coords[4];
+  ts_read_coords(pI, thread, pI->operand_lookup(coord_idx), coords);
+  double u = coords[0].f32, w = coords[1].f32;
+  if (obj->normalized_coords) {
+    u *= v.width;
+    w *= v.height;
+  }
+  int layer = pI->dimension() == GEOM_MODIFIER_A2D ? coords[2].s32 : 0;
+  int x0 = (int)floor(u - 0.5), y0 = (int)floor(w - 0.5);
+  // Gather footprint order: (0,1), (1,1), (1,0), (0,0) offsets.
+  static const int kOffsets[4][2] = {{0, 1}, {1, 1}, {1, 0}, {0, 0}};
+  int channel = pI->channel();
+  ptx_reg_t values[4];
+  for (int i = 0; i < 4; i++) {
+    uint64_t raw[4];
+    double flt[4];
+    ts_sample_point(thread, v, x0 + kOffsets[i][0], y0 + kOffsets[i][1],
+                    layer, raw, flt);
+    values[i].u64 = 0;
+    if (pI->get_type() == F32_TYPE)
+      values[i].f32 = (float)flt[channel];
+    else if (pI->get_type() == F16_TYPE)
+      values[i].f16 = (float)flt[channel];
+    else
+      values[i].u64 = raw[channel];
+  }
+  thread->m_last_effective_address = v.base;
+  thread->m_last_memory_space = tex_space;
+  unsigned nelem = dst.is_vector() ? dst.get_vect_nelem() : 1;
+  if (nelem > 4) nelem = 4;
+  if (dst.is_vector())
+    thread->set_vector_operand_values(dst, values, nelem);
+  else
+    thread->set_operand_value(dst, values[0], pI->get_type(), thread, pI);
 }
 
 void txq_impl(const ptx_instruction *pI, ptx_thread_info *thread) {
-  inst_not_implemented(pI);
+  ts_query_impl(pI, thread, false);
 }
+
 void trap_impl(const ptx_instruction *pI, ptx_thread_info *thread) {
   inst_not_implemented(pI);
 }

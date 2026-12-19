@@ -403,10 +403,78 @@ struct cudaArray {
   void *devPtr;
   int devPtr32;
   struct cudaChannelFormatDesc desc;
-  int width;
-  int height;
-  int size;  // in bytes
+  int width;   // elements
+  int height;  // elements (rows)
+  int size;    // in bytes
   unsigned dimensions;
+  int depth;          // elements; layers for layered/cubemap arrays
+  unsigned flags;     // cudaArrayLayered|SurfaceLoadStore|Cubemap|...
+  size_t pitch;       // bytes per row; 0 means tightly packed width*texel
+  unsigned num_levels;  // mipmapped arrays: number of levels (else 1)
+  struct cudaArray **levels;  // mipmapped arrays: per-level arrays
+};
+
+// One texture or surface object (or a legacy named texture/surface
+// reference binding).  Plain integer fields mirror the CUDA runtime
+// enums (cudaTextureAddressMode, cudaTextureFilterMode,
+// cudaTextureReadMode, cudaResourceType, cudaResourceViewFormat) so
+// this header does not need the runtime headers.
+struct tex_surf_object {
+  bool is_surface;
+  const struct cudaArray *array;  // backing array (synthesized for
+                                  // linear/pitch2D resources)
+  bool owns_array;                // free array with the object
+  int resource_type;              // cudaResourceType
+  void *resource_dev_ptr;         // linear/pitch2D device pointer
+  size_t resource_size;           // linear size in bytes
+  size_t resource_pitch;          // pitch2D pitch in bytes
+  int view_format;                // cudaResourceViewFormat (0 = none)
+  size_t view_width, view_height, view_depth;
+  unsigned first_mipmap_level, last_mipmap_level;
+  unsigned first_layer, last_layer;
+  // Texture sampling state (unused for surfaces).
+  int address_mode[3];
+  int filter_mode;
+  int read_mode;
+  int sRGB;
+  float border_color[4];
+  int normalized_coords;
+  unsigned max_anisotropy;
+  int mipmap_filter_mode;
+  float mipmap_level_bias;
+  float min_mipmap_level_clamp;
+  float max_mipmap_level_clamp;
+  int seamless_cubemap;
+  tex_surf_object()
+      : is_surface(false),
+        array(NULL),
+        owns_array(false),
+        resource_type(0),
+        resource_dev_ptr(NULL),
+        resource_size(0),
+        resource_pitch(0),
+        view_format(0),
+        view_width(0),
+        view_height(0),
+        view_depth(0),
+        first_mipmap_level(0),
+        last_mipmap_level(0),
+        first_layer(0),
+        last_layer(0),
+        filter_mode(0),
+        read_mode(0),
+        sRGB(0),
+        normalized_coords(0),
+        max_anisotropy(1),
+        mipmap_filter_mode(0),
+        mipmap_level_bias(0.0f),
+        min_mipmap_level_clamp(0.0f),
+        max_mipmap_level_clamp(0.0f),
+        seamless_cubemap(0) {
+    address_mode[0] = address_mode[1] = address_mode[2] = 1;  // clamp
+    border_color[0] = border_color[1] = border_color[2] = border_color[3] =
+        0.0f;
+  }
 };
 
 #endif
@@ -545,6 +613,38 @@ class gpgpu_t {
   }
   FILE *get_ptx_inst_debug_file() { return ptx_inst_debug_file; }
 
+  // Texture/surface objects (cudaCreateTextureObject and friends).
+  // Handles are opaque 64-bit values handed to kernels; the registry
+  // maps them back to the sampling/binding state above.
+  unsigned long long create_tex_surf_object(const tex_surf_object &obj);
+  bool destroy_tex_surf_object(unsigned long long handle, bool is_surface);
+  const tex_surf_object *lookup_tex_surf_object(
+      unsigned long long handle) const {
+    std::map<unsigned long long, tex_surf_object>::const_iterator t =
+        m_TexSurfObjects.find(handle);
+    return t == m_TexSurfObjects.end() ? NULL : &t->second;
+  }
+  // Legacy named surface references (.surfref + cudaBindSurfaceToArray).
+  void gpgpu_ptx_sim_bindNameToSurface(const char *name,
+                                       const void *surfref, int dim,
+                                       int ext);
+  void gpgpu_ptx_sim_bindSurfaceToArray(const void *surfref,
+                                        const struct cudaArray *array);
+  const char *gpgpu_ptx_sim_findNamefromSurface(const void *surfref);
+  const tex_surf_object *get_named_tex_surf_object(
+      const std::string &name) const {
+    std::map<std::string, tex_surf_object>::const_iterator t =
+        m_NameToTexSurfObject.find(name);
+    return t == m_NameToTexSurfObject.end() ? NULL : &t->second;
+  }
+  void set_named_tex_surf_object(const std::string &name,
+                                 const tex_surf_object &obj) {
+    m_NameToTexSurfObject[name] = obj;
+  }
+  bool has_named_tex_surf_object(const std::string &name) const {
+    return m_NameToTexSurfObject.find(name) != m_NameToTexSurfObject.end();
+  }
+
   //  These maps return the current texture mappings for the GPU at any given
   //  time.
   std::map<std::string, const struct cudaArray *> getNameArrayMapping() {
@@ -573,6 +673,10 @@ class gpgpu_t {
   std::map<std::string, const struct cudaArray *> m_NameToCudaArray;
   std::map<std::string, const struct textureInfo *> m_NameToTextureInfo;
   std::map<std::string, const struct textureReferenceAttr *> m_NameToAttribute;
+  std::map<unsigned long long, tex_surf_object> m_TexSurfObjects;
+  unsigned long long m_next_tex_surf_handle = 0x7e58000000000000ull;
+  std::map<std::string, tex_surf_object> m_NameToTexSurfObject;
+  std::map<const void *, std::string> m_SurfaceRefToName;
 };
 
 struct gpgpu_ptx_sim_info {

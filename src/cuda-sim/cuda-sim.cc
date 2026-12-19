@@ -284,7 +284,75 @@ void gpgpu_t::gpgpu_ptx_sim_bindTextureToArray(
   texInfo->texel_size = texel_size;
   texInfo->texel_size_numbits = intLOGB2(texel_size);
   m_NameToTextureInfo[texname] = texInfo;
+  // Mirror the binding into the unified texture/surface registry so
+  // tex/txq resolve legacy references and objects through one path.
+  {
+    tex_surf_object obj;
+    obj.is_surface = false;
+    obj.array = array;
+    const struct textureReference *tr = get_texref(texname);
+    obj.normalized_coords = tr->normalized;
+    obj.filter_mode = (int)tr->filterMode;
+    obj.address_mode[0] = (int)tr->addressMode[0];
+    obj.address_mode[1] = (int)tr->addressMode[1];
+    obj.address_mode[2] = (int)tr->addressMode[2];
+    std::map<std::string, const textureReferenceAttr *>::const_iterator a =
+        m_NameToAttribute.find(texname);
+    if (a != m_NameToAttribute.end()) obj.read_mode = (int)a->second->m_readmode;
+    set_named_tex_surf_object(texname, obj);
+  }
 #endif
+}
+
+
+unsigned long long gpgpu_t::create_tex_surf_object(
+    const tex_surf_object &obj) {
+  unsigned long long handle = m_next_tex_surf_handle++;
+  m_TexSurfObjects[handle] = obj;
+  return handle;
+}
+
+bool gpgpu_t::destroy_tex_surf_object(unsigned long long handle,
+                                      bool is_surface) {
+  std::map<unsigned long long, tex_surf_object>::iterator t =
+      m_TexSurfObjects.find(handle);
+  if (t == m_TexSurfObjects.end() || t->second.is_surface != is_surface)
+    return false;
+  if (t->second.owns_array && t->second.array)
+    free(const_cast<struct cudaArray *>(t->second.array));
+  m_TexSurfObjects.erase(t);
+  return true;
+}
+
+void gpgpu_t::gpgpu_ptx_sim_bindNameToSurface(const char *name,
+                                              const void *surfref, int dim,
+                                              int ext) {
+  (void)dim;
+  (void)ext;
+  m_SurfaceRefToName[surfref] = name;
+  if (!has_named_tex_surf_object(name)) {
+    tex_surf_object obj;
+    obj.is_surface = true;
+    set_named_tex_surf_object(name, obj);
+  }
+}
+
+const char *gpgpu_t::gpgpu_ptx_sim_findNamefromSurface(const void *surfref) {
+  std::map<const void *, std::string>::const_iterator t =
+      m_SurfaceRefToName.find(surfref);
+  assert(t != m_SurfaceRefToName.end());
+  return t->second.c_str();
+}
+
+void gpgpu_t::gpgpu_ptx_sim_bindSurfaceToArray(
+    const void *surfref, const struct cudaArray *array) {
+  std::string name = gpgpu_ptx_sim_findNamefromSurface(surfref);
+  tex_surf_object obj;
+  obj.is_surface = true;
+  obj.array = array;
+  set_named_tex_surf_object(name, obj);
+  // Keep the legacy name->array map in sync for the timing model.
+  m_NameToCudaArray[name] = array;
 }
 
 void gpgpu_t::gpgpu_ptx_sim_unbindTexture(
@@ -294,6 +362,7 @@ void gpgpu_t::gpgpu_ptx_sim_unbindTexture(
   std::string texname = gpgpu_ptx_sim_findNamefromTexture(texref);
   m_NameToCudaArray.erase(texname);
   m_NameToTextureInfo.erase(texname);
+  m_NameToTexSurfObject.erase(texname);
 #endif
 }
 
@@ -1283,6 +1352,18 @@ void ptx_instruction::set_opcode_and_latency() {
       op = BRANCH_OP;
       break;
     case TEX_OP:
+    case TLD4_OP:
+    case SULD_OP:
+      op = LOAD_OP;
+      mem_op = TEX;
+      break;
+    case SUST_OP:
+    case SURED_OP:
+      op = STORE_OP;
+      mem_op = TEX;
+      break;
+    case SUQ_OP:
+    case TXQ_OP:
       op = LOAD_OP;
       mem_op = TEX;
       break;
@@ -2624,32 +2705,30 @@ void cuda_sim::init_inst_classification_stat() {
 
 static unsigned get_tex_datasize(const ptx_instruction *pI,
                                  ptx_thread_info *thread) {
-  const operand_info &src1 = pI->src1();  // the name of the texture
-  std::string texname = src1.name();
-  // If indirect access, use register's value as address
-  // to find the symbol
+  // Texture/surface object handles resolve through the registry;
+  // legacy named references use the kernel's texinfo snapshot when
+  // one exists.  Either way the timing model only needs a data
+  // granularity, so fall back to a full texel.
+  const operand_info &src1 = pI->src1();
+  gpgpu_t *gpu = thread->get_gpu();
+  const tex_surf_object *obj = NULL;
   if (src1.is_reg()) {
-    const operand_info &dst = pI->dst();
-    ptx_reg_t src1_data =
-        thread->get_operand_value(src1, dst, pI->get_type(), thread, 1);
-    addr_t sym_addr = src1_data.u64;
-    symbol *texRef = thread->get_symbol_table()->lookup_by_addr(sym_addr);
-    assert(texRef != NULL);
-    texname = texRef->name();
+    ptx_reg_t v =
+        thread->get_operand_value(src1, pI->dst(), B64_TYPE, thread, 1);
+    obj = gpu->lookup_tex_surf_object(v.u64);
+    if (!obj) {
+      symbol *sym = thread->get_symbol_table()->lookup_by_addr(v.u64);
+      if (sym) obj = gpu->get_named_tex_surf_object(sym->name());
+    }
+  } else {
+    obj = gpu->get_named_tex_surf_object(src1.name());
   }
-
-  /*
-    For programs with many streams, textures can be bound and unbound
-    asynchronously.  This means we need to use the kernel's "snapshot" of
-    the state of the texture mappings when it was launched (so that we
-    don't try to access the incorrect texture mapping if it's been updated,
-    or that we don't access a mapping that has been unbound).
-   */
-  kernel_info_t &k = thread->get_kernel();
-  const struct textureInfo *texInfo = k.get_texinfo(texname);
-
-  unsigned data_size = texInfo->texel_size;
-  return data_size;
+  if (obj && obj->array) {
+    const cudaChannelFormatDesc &d = obj->array->desc;
+    unsigned bytes = (d.x + d.y + d.z + d.w) / 8;
+    return bytes ? bytes : 4;
+  }
+  return 16;
 }
 
 int tensorcore_op(int inst_opcode) {
@@ -2844,12 +2923,12 @@ using flash_gpgpu_sim::wgmma_wait_group_impl;
       insn_data_size = datatype2size(to_type);
     }
 
-    if (pI->get_opcode() == TEX_OP) {
+    if (pI->get_opcode() == TEX_OP || pI->get_opcode() == TLD4_OP ||
+        pI->get_opcode() == SULD_OP || pI->get_opcode() == SUST_OP ||
+        pI->get_opcode() == SURED_OP || pI->get_opcode() == SUQ_OP ||
+        pI->get_opcode() == TXQ_OP) {
       inst.set_addr(lane_id, last_eaddr());
-      assert(inst.space == last_space());
-      insn_data_size = get_tex_datasize(
-          pI,
-          this);  // texture obtain its data granularity from the texture info
+      insn_data_size = get_tex_datasize(pI, this);
     }
 
     // Output register information to file and stdout

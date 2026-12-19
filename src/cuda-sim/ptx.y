@@ -182,6 +182,37 @@ class ptx_recognizer;
 %token GEOM_MODIFIER_1D
 %token GEOM_MODIFIER_2D
 %token GEOM_MODIFIER_3D
+%token GEOM_MODIFIER_A1D
+%token GEOM_MODIFIER_A2D
+%token GEOM_MODIFIER_CUBE
+%token GEOM_MODIFIER_ACUBE
+%token TRAP_BOUNDARY_OPTION
+%token ZERO_BOUNDARY_OPTION
+%token TEX_LEVEL_OPTION
+%token TEX_LEVEL_CLAMP_OPTION
+%token TEX_GRAD_OPTION
+%token TEX_BIAS_OPTION
+%token QUERY_WIDTH_OPTION
+%token QUERY_HEIGHT_OPTION
+%token QUERY_DEPTH_OPTION
+%token QUERY_CHANNEL_DATA_TYPE_OPTION
+%token QUERY_CHANNEL_ORDER_OPTION
+%token QUERY_NORMALIZED_COORDS_OPTION
+%token QUERY_FILTER_MODE_OPTION
+%token QUERY_ADDRESS_MODE_0_OPTION
+%token QUERY_ADDRESS_MODE_1_OPTION
+%token QUERY_ADDRESS_MODE_2_OPTION
+%token QUERY_MIPMAP_FILTER_MODE_OPTION
+%token QUERY_MAX_ANISOTROPY_OPTION
+%token QUERY_MIPMAP_LEVEL_CLAMP_OPTION
+%token QUERY_MIN_MIPMAP_LEVEL_CLAMP_OPTION
+%token QUERY_MAX_MIPMAP_LEVEL_CLAMP_OPTION
+%token QUERY_FORCE_UNNORMALIZED_OPTION
+%token BYTE_COORD_OPTION
+%token PRED_DST_OPTION
+%token CHANNEL_R_OPTION
+%token CHANNEL_G_OPTION
+%token CHANNEL_A_OPTION
 %token SAT_OPTION
 %token SATFINITE_OPTION
 %token FTZ_OPTION
@@ -672,6 +703,37 @@ option: type_spec
 	| GEOM_MODIFIER_1D { recognizer->add_option(GEOM_MODIFIER_1D); }
 	| GEOM_MODIFIER_2D { recognizer->add_option(GEOM_MODIFIER_2D); }
 	| GEOM_MODIFIER_3D { recognizer->add_option(GEOM_MODIFIER_3D); }
+	| GEOM_MODIFIER_A1D { recognizer->add_option(GEOM_MODIFIER_A1D); }
+	| GEOM_MODIFIER_A2D { recognizer->add_option(GEOM_MODIFIER_A2D); }
+	| GEOM_MODIFIER_CUBE { recognizer->add_option(GEOM_MODIFIER_CUBE); }
+	| GEOM_MODIFIER_ACUBE { recognizer->add_option(GEOM_MODIFIER_ACUBE); }
+	| TRAP_BOUNDARY_OPTION { recognizer->add_option(TRAP_BOUNDARY_OPTION); }
+	| ZERO_BOUNDARY_OPTION { recognizer->add_option(ZERO_BOUNDARY_OPTION); }
+	| TEX_LEVEL_OPTION { recognizer->add_option(TEX_LEVEL_OPTION); }
+	| TEX_LEVEL_CLAMP_OPTION { recognizer->add_option(TEX_LEVEL_CLAMP_OPTION); }
+	| TEX_GRAD_OPTION { recognizer->add_option(TEX_GRAD_OPTION); }
+	| TEX_BIAS_OPTION { recognizer->add_option(TEX_BIAS_OPTION); }
+	| QUERY_WIDTH_OPTION { recognizer->add_option(QUERY_WIDTH_OPTION); }
+	| QUERY_HEIGHT_OPTION { recognizer->add_option(QUERY_HEIGHT_OPTION); }
+	| QUERY_DEPTH_OPTION { recognizer->add_option(QUERY_DEPTH_OPTION); }
+	| QUERY_CHANNEL_DATA_TYPE_OPTION { recognizer->add_option(QUERY_CHANNEL_DATA_TYPE_OPTION); }
+	| QUERY_CHANNEL_ORDER_OPTION { recognizer->add_option(QUERY_CHANNEL_ORDER_OPTION); }
+	| QUERY_NORMALIZED_COORDS_OPTION { recognizer->add_option(QUERY_NORMALIZED_COORDS_OPTION); }
+	| QUERY_FILTER_MODE_OPTION { recognizer->add_option(QUERY_FILTER_MODE_OPTION); }
+	| QUERY_ADDRESS_MODE_0_OPTION { recognizer->add_option(QUERY_ADDRESS_MODE_0_OPTION); }
+	| QUERY_ADDRESS_MODE_1_OPTION { recognizer->add_option(QUERY_ADDRESS_MODE_1_OPTION); }
+	| QUERY_ADDRESS_MODE_2_OPTION { recognizer->add_option(QUERY_ADDRESS_MODE_2_OPTION); }
+	| QUERY_MIPMAP_FILTER_MODE_OPTION { recognizer->add_option(QUERY_MIPMAP_FILTER_MODE_OPTION); }
+	| QUERY_MAX_ANISOTROPY_OPTION { recognizer->add_option(QUERY_MAX_ANISOTROPY_OPTION); }
+	| QUERY_MIPMAP_LEVEL_CLAMP_OPTION { recognizer->add_option(QUERY_MIPMAP_LEVEL_CLAMP_OPTION); }
+	| QUERY_MIN_MIPMAP_LEVEL_CLAMP_OPTION { recognizer->add_option(QUERY_MIN_MIPMAP_LEVEL_CLAMP_OPTION); }
+	| QUERY_MAX_MIPMAP_LEVEL_CLAMP_OPTION { recognizer->add_option(QUERY_MAX_MIPMAP_LEVEL_CLAMP_OPTION); }
+	| QUERY_FORCE_UNNORMALIZED_OPTION { recognizer->add_option(QUERY_FORCE_UNNORMALIZED_OPTION); }
+	| BYTE_COORD_OPTION { recognizer->add_option(BYTE_COORD_OPTION); }
+	| PRED_DST_OPTION { recognizer->add_option(PRED_DST_OPTION); }
+	| CHANNEL_R_OPTION { recognizer->add_option(CHANNEL_R_OPTION); }
+	| CHANNEL_G_OPTION { recognizer->add_option(CHANNEL_G_OPTION); }
+	| CHANNEL_A_OPTION { recognizer->add_option(CHANNEL_A_OPTION); }
 	| SAT_OPTION { recognizer->add_option(SAT_OPTION); }
 	| SATFINITE_OPTION { recognizer->add_option(SATFINITE_OPTION); recognizer->add_wgmma_option(SATFINITE_OPTION); }
 	| WGMMA_SHAPE { recognizer->add_wgmma_option($1); }
@@ -890,6 +952,9 @@ tex_vector_operand: vector_operand;
 
 tex_operand: LEFT_SQUARE_BRACKET IDENTIFIER COMMA { recognizer->add_scalar_operand($2); }
 		tex_vector_operand 
+	     RIGHT_SQUARE_BRACKET
+	| LEFT_SQUARE_BRACKET IDENTIFIER COMMA IDENTIFIER COMMA { recognizer->add_scalar_operand($2); recognizer->add_scalar_operand($4); }
+		tex_vector_operand
 	     RIGHT_SQUARE_BRACKET
 	;
 

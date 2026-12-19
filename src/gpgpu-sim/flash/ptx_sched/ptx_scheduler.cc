@@ -1387,6 +1387,8 @@ inst_class_t classify_inst(const ptx_instruction *inst) {
   case SUST_OP:
   case SUQ_OP:
   case TEX_OP:
+  case TLD4_OP:
+  case TXQ_OP:
     return inst_class_t::mem;
 
   case BRA_OP:
