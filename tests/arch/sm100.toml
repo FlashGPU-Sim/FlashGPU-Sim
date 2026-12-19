@@ -67,5 +67,6 @@ sources = [
   "unit/mbarrier_retry_timing_test.cc",
   "unit/rop_delay_output_test.cc",
   "unit/tcgen05_tmem_test.cc",
+  "unit/tcgen05_descriptor_test.cc",
   "unit/tcgen05_timing_test.cc",
 ]
