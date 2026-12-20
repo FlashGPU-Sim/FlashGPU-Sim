@@ -3785,16 +3785,19 @@ void isspacep_impl(const ptx_instruction *pI, ptx_thread_info *thread) {
   switch (space.get_type()) {
     case shared_space:
       t = isspace_shared(smid, addr);
+      break;
     case local_space:
       t = isspace_local(smid, hwtid, addr);
+      break;
     case global_space:
       t = isspace_global(addr);
+      break;
     default:
       abort();
   }
 
   ptx_reg_t p;
-  p.pred = t ? 1 : 0;
+  p.pred = t ? 0 : 1;  // predicate registers store true as 0
 
   thread->set_reg(dst.get_symbol(), p);
 }
@@ -5429,6 +5432,62 @@ void popc_impl(const ptx_instruction *pI, ptx_thread_info *thread) {
 
   thread->set_operand_value(dst, data, i_type, thread, pI);
 }
+void istypep_impl(const ptx_instruction *pI, ptx_thread_info *thread) {
+  // istypep.type p, a: true iff a points to an opaque variable of the
+  // given type (.texref/.samplerref/.surfref).
+  const operand_info &dst = pI->dst();
+  const operand_info &src1 = pI->src1();
+  unsigned i_type = pI->get_type();
+  if (i_type != TEXREF_TYPE && i_type != SAMPLERREF_TYPE &&
+      i_type != SURFREF_TYPE) {
+    printf("Execution error: istypep requires .texref/.samplerref/.surfref\n");
+    assert(0);
+  }
+  const symbol *sym = nullptr;
+  if (src1.is_reg()) {
+    addr_t addr = thread->get_reg(src1.get_symbol()).u64;
+    if (thread->get_symbol_table())
+      sym = thread->get_symbol_table()->lookup_by_addr(addr);
+  } else if (src1.get_symbol()) {
+    sym = src1.get_symbol();
+  }
+  bool t = false;
+  if (sym && sym->type()) {
+    const type_info_key &key = sym->type()->get_key();
+    t = key.scalar_type() == static_cast<int>(i_type) ||
+        (i_type == TEXREF_TYPE && key.is_tex()) ||
+        (i_type == SURFREF_TYPE &&
+         key.get_memory_space().get_type() == surf_space);
+  }
+  ptx_reg_t p;
+  p.pred = t ? 0 : 1;  // predicate registers store true as 0
+  thread->set_reg(dst.get_symbol(), p);
+}
+
+void applypriority_impl(const ptx_instruction *pI, ptx_thread_info *thread) {
+  // applypriority{.global}.L2::evict_normal [a], size: cache eviction
+  // priority hint for the 128-byte line at a. Functionally a no-op,
+  // like prefetch; unsupported forms fail closed.
+  bool evict_normal = false;
+  for (int option : pI->get_options()) {
+    if (option == EVICT_NORMAL_OPTION) evict_normal = true;
+  }
+  if (!evict_normal || pI->get_num_operands() != 2 ||
+      !pI->src1().is_literal() ||
+      pI->src1().get_literal_value().u64 != 128) {
+    printf(
+        "Execution error: applypriority requires .L2::evict_normal with "
+        "size 128\n");
+    assert(0);
+  }
+  ptx_reg_t addr =
+      thread->get_operand_value(pI->dst(), pI->dst(), B64_TYPE, thread, 1);
+  if (addr.u64 % 128 != 0) {
+    printf("Execution error: applypriority address must be 128B aligned\n");
+    assert(0);
+  }
+}
+
 void prefetch_impl(const ptx_instruction *pI, ptx_thread_info *thread) {
   // Functional no-op. Prefetch instructions are cache hints; the simulator
   // handles the actual data movement through the load/store/TMA instructions.
