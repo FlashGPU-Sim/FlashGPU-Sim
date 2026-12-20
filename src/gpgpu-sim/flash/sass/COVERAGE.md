@@ -155,6 +155,64 @@ compatibility decoders, so it cannot be confused with NVIDIA's opaque hardware
 encoding. Unknown data types, ranks, strides, or control modes fail closed.
 Timing work remains downstream of these correctness gates.
 
+## Fail-closed corners (architecture and exact-form contract)
+
+The frontend executes 16-byte **sm90**, **sm100**, **sm103**, and
+**sm120** SASS images. The Blackwell images share the Blackwell
+control-word decode, 0x380 parameter base, and launch header; exact
+opcode forms still fail closed when unimplemented (tcgen05/TMEM in
+particular). Every other architecture spelling in a SASSIR `KERNEL`
+record — sm75, sm80, sm86, sm89, or a future part — is rejected by name
+at decode time, and the exporter CLIs (`nvdisasm_to_sassir.py`,
+`cubit_to_sassir.py`, `dump_kernel_sassir.py`) accept only
+`--arch sm90|sm100|sm103|sm120`. No image is ever executed with another
+part's semantics, and there is no PTX fallback.
+
+Within a supported image the contract is exact-form:
+
+- An opcode string with no registered handler, a handler that rejects the
+  operand form, an undecoded instruction, and a warp PC with no static
+  instruction all fail closed with the architecture, opcode, PC and
+  operand text in the diagnostic. Unknown forms never acquire guessed,
+  NOP, or generic-ALU semantics. `LEPC` and in-image `CALL.ABS.NOINC`
+  helper calls execute live (returning through `RET.REL.NODEC`); an
+  external `CALL.ABS.NOINC` target (runtime syscall/function pointer)
+  fails closed naming the target.
+- Hopper warp-group families (`HGMMA`, `QGMMA`, `IGMMA`, `BGMMA`,
+  `WARPGROUP`) are sm90-only: a Blackwell (sm100/sm103/sm120) image
+  containing one fails closed even if sm90 semantics were registered on
+  the frontend by mistake. Divergent MMA/WGMMA predication is
+  guard-as-write-mask: the full fragment is read, only executing lanes
+  receive destination writes, and a warp with no executing lane is a
+  NOP.
+- Operand spellings outside the architectural register files (`R999`,
+  `P99`, out-of-range address terms or descriptor registers) make the
+  instruction unstructured, so functional execution and timing
+  projection both reject it instead of indexing state by guesswork.
+- Timing projection is deliberately base-opcode level so dormant
+  unsupported forms do not block a launch; it is not a claim of
+  functional support. Every functionally registered exact form now has
+  a timing projection, including `IMMA.16816.S8.S8`/`IMMA.16832.S8.S8`
+  (tensor-core pipe, int8 profile entries, full A/B/C fragment register
+  sets), `UFLO.U32`, `UTMAREDG.2D.ADD` (TMA tensor store/reduce), and
+  `ATOMS.POPC.INC.32` (the same shared-atomic timing proxy as
+  `ATOMS.ADD`). An unknown timing base opcode still panics.
+- Plain `BAR.SYNC` (immediate or register-selected named barrier,
+  optional whole-warp participant count) blocks the arriving warp until
+  its generation releases, distinct from `BAR.ARV` (arrive only) and
+  `BAR.SYNC.DEFER_BLOCKING` (arrive, block at the next ordered
+  consumer). `BAR.RED.{POPC,AND,OR}[.DEFER_BLOCKING]` reductions with
+  `B2R.RESULT` are implemented: deferred arrival, B2R blocks until the
+  generation releases, results are retained per generation until every
+  participant consumes them, and mixing reduction kinds or plain sync
+  arrivals in one generation fails closed. Extended 64-bit
+  `ISETP`/`UISETP` (`.U64`/`.S64` with `.EX`) compares at full width.
+
+Remaining known SASS gaps, all fail-closed rather than approximated:
+external `CALL.ABS.NOINC` syscall targets, tcgen05/TMEM (sm100/sm103),
+surface/texture (`SULD`/`SUST`/`TEX`) forms, and every exact opcode
+modifier/operand form not listed as implemented above.
+
 ## SM90 WGMMA functional path
 
 The two `wgmma_m64n8k16_f16*_sm90.sassir` generated images are official CUDA 13.3

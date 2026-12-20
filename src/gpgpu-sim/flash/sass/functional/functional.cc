@@ -24,10 +24,26 @@ void register_sm90_functional_semantics(frontend &target) {
   functional_detail::register_wgmma_semantics(target);
 }
 
-void register_sm120_functional_semantics(frontend &target) {
+namespace {
+
+void register_blackwell_functional_semantics(frontend &target) {
   register_common_functional_semantics(target);
   functional_detail::register_tma_semantics(target);
   functional_detail::register_mma_semantics(target);
+}
+
+} // namespace
+
+void register_sm120_functional_semantics(frontend &target) {
+  register_blackwell_functional_semantics(target);
+}
+
+void register_sm100_functional_semantics(frontend &target) {
+  register_blackwell_functional_semantics(target);
+}
+
+void register_sm103_functional_semantics(frontend &target) {
+  register_blackwell_functional_semantics(target);
 }
 
 } // namespace sass

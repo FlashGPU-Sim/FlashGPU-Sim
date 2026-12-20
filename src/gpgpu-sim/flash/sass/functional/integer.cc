@@ -712,7 +712,8 @@ step_result execute_flo(const instruction &inst, warp_state &state,
 }
 
 bool extend_comparison(const instruction &inst, uint64_t a, uint64_t b,
-                       bool unsigned_compare, bool extension, bool &compared) {
+                       bool unsigned_compare, bool signed_wide, bool extension,
+                       bool &compared) {
   if (inst.opcode.find(".EQ.") != std::string::npos) {
     compared = compared && extension;
     return true;
@@ -723,12 +724,17 @@ bool extend_comparison(const instruction &inst, uint64_t a, uint64_t b,
   }
 
   const bool equal = a == b;
-  const bool less = unsigned_compare
-                        ? a < b
-                        : static_cast<int32_t>(a) < static_cast<int32_t>(b);
-  const bool greater = unsigned_compare
-                           ? a > b
-                           : static_cast<int32_t>(a) > static_cast<int32_t>(b);
+  // Ordering must be evaluated at the compare width: a signed 64-bit
+  // extended compare whose high halves differ would invert if the low
+  // 32 bits alone were compared as int32.
+  const bool less =
+      unsigned_compare ? a < b
+      : signed_wide    ? static_cast<int64_t>(a) < static_cast<int64_t>(b)
+                       : static_cast<int32_t>(a) < static_cast<int32_t>(b);
+  const bool greater =
+      unsigned_compare ? a > b
+      : signed_wide    ? static_cast<int64_t>(a) > static_cast<int64_t>(b)
+                       : static_cast<int32_t>(a) > static_cast<int32_t>(b);
   if (inst.opcode.find(".LT.") != std::string::npos ||
       inst.opcode.find(".LE.") != std::string::npos) {
     compared = less || (equal && extension);
@@ -763,8 +769,6 @@ step_result execute_isetp(const instruction &inst, warp_state &state,
   const bool signed_wide = inst.opcode.find(".S64.") != std::string::npos;
   const bool wide_compare =
       signed_wide || inst.opcode.find(".U64.") != std::string::npos;
-  if (wide_compare && extended)
-    return unsupported(inst, "extended 64-bit ISETP is not implemented");
   const bool unsigned_compare = (wide_compare && !signed_wide) ||
                                 inst.opcode.find(".U32.") != std::string::npos;
   enum class comparison { kEq, kNe, kLt, kLe, kGt, kGe };
@@ -836,7 +840,8 @@ step_result execute_isetp(const instruction &inst, warp_state &state,
     else
       compared = signed_a >= signed_b;
     if (extended &&
-        !extend_comparison(inst, a, b, unsigned_compare, extension, compared))
+        !extend_comparison(inst, a, b, unsigned_compare, signed_wide,
+                           extension, compared))
       return unsupported(inst, "unsupported extended ISETP comparison");
     const bool result = combine_xor  ? compared != input
                         : combine_or ? compared || input
@@ -922,7 +927,8 @@ step_result execute_uisetp(const instruction &inst, warp_state &state,
     else
       compared = static_cast<int32_t>(a) >= static_cast<int32_t>(b);
     if (extended &&
-        !extend_comparison(inst, a, b, unsigned_compare, extension, compared))
+        !extend_comparison(inst, a, b, unsigned_compare, false, extension,
+                           compared))
       return unsupported(inst, "unsupported extended UISETP comparison");
     state.write_uniform_predicate(inst.operands[0].index,
                                   combine_or ? compared || input
@@ -1422,6 +1428,54 @@ void register_integer_semantics(frontend &target) {
   target.register_semantics("UISETP.GE.AND.EX", execute_uisetp);
   target.register_semantics("UISETP.GE.U32.AND", execute_uisetp);
   target.register_semantics("UISETP.GE.U64.AND", execute_uisetp);
+  target.register_semantics("ISETP.EQ.U64.AND.EX", execute_isetp);
+  target.register_semantics("ISETP.EQ.U64.OR.EX", execute_isetp);
+  target.register_semantics("ISETP.EQ.U64.XOR.EX", execute_isetp);
+  target.register_semantics("ISETP.EQ.S64.AND.EX", execute_isetp);
+  target.register_semantics("ISETP.EQ.S64.OR.EX", execute_isetp);
+  target.register_semantics("ISETP.EQ.S64.XOR.EX", execute_isetp);
+  target.register_semantics("ISETP.NE.U64.AND.EX", execute_isetp);
+  target.register_semantics("ISETP.NE.U64.OR.EX", execute_isetp);
+  target.register_semantics("ISETP.NE.U64.XOR.EX", execute_isetp);
+  target.register_semantics("ISETP.NE.S64.AND.EX", execute_isetp);
+  target.register_semantics("ISETP.NE.S64.OR.EX", execute_isetp);
+  target.register_semantics("ISETP.NE.S64.XOR.EX", execute_isetp);
+  target.register_semantics("ISETP.LT.U64.AND.EX", execute_isetp);
+  target.register_semantics("ISETP.LT.U64.OR.EX", execute_isetp);
+  target.register_semantics("ISETP.LT.U64.XOR.EX", execute_isetp);
+  target.register_semantics("ISETP.LT.S64.AND.EX", execute_isetp);
+  target.register_semantics("ISETP.LT.S64.OR.EX", execute_isetp);
+  target.register_semantics("ISETP.LT.S64.XOR.EX", execute_isetp);
+  target.register_semantics("ISETP.LE.U64.AND.EX", execute_isetp);
+  target.register_semantics("ISETP.LE.U64.OR.EX", execute_isetp);
+  target.register_semantics("ISETP.LE.U64.XOR.EX", execute_isetp);
+  target.register_semantics("ISETP.LE.S64.AND.EX", execute_isetp);
+  target.register_semantics("ISETP.LE.S64.OR.EX", execute_isetp);
+  target.register_semantics("ISETP.LE.S64.XOR.EX", execute_isetp);
+  target.register_semantics("ISETP.GT.U64.AND.EX", execute_isetp);
+  target.register_semantics("ISETP.GT.U64.OR.EX", execute_isetp);
+  target.register_semantics("ISETP.GT.U64.XOR.EX", execute_isetp);
+  target.register_semantics("ISETP.GT.S64.AND.EX", execute_isetp);
+  target.register_semantics("ISETP.GT.S64.OR.EX", execute_isetp);
+  target.register_semantics("ISETP.GT.S64.XOR.EX", execute_isetp);
+  target.register_semantics("ISETP.GE.U64.AND.EX", execute_isetp);
+  target.register_semantics("ISETP.GE.U64.OR.EX", execute_isetp);
+  target.register_semantics("ISETP.GE.U64.XOR.EX", execute_isetp);
+  target.register_semantics("ISETP.GE.S64.AND.EX", execute_isetp);
+  target.register_semantics("ISETP.GE.S64.OR.EX", execute_isetp);
+  target.register_semantics("ISETP.GE.S64.XOR.EX", execute_isetp);
+  target.register_semantics("UISETP.EQ.U64.AND.EX", execute_uisetp);
+  target.register_semantics("UISETP.EQ.U64.OR.EX", execute_uisetp);
+  target.register_semantics("UISETP.NE.U64.AND.EX", execute_uisetp);
+  target.register_semantics("UISETP.NE.U64.OR.EX", execute_uisetp);
+  target.register_semantics("UISETP.LT.U64.AND.EX", execute_uisetp);
+  target.register_semantics("UISETP.LT.U64.OR.EX", execute_uisetp);
+  target.register_semantics("UISETP.LE.U64.AND.EX", execute_uisetp);
+  target.register_semantics("UISETP.LE.U64.OR.EX", execute_uisetp);
+  target.register_semantics("UISETP.GT.U64.AND.EX", execute_uisetp);
+  target.register_semantics("UISETP.GT.U64.OR.EX", execute_uisetp);
+  target.register_semantics("UISETP.GE.U64.AND.EX", execute_uisetp);
+  target.register_semantics("UISETP.GE.U64.OR.EX", execute_uisetp);
   target.register_semantics("LEA", execute_lea);
   target.register_semantics("LEA.HI", execute_lea);
   target.register_semantics("LEA.HI.X", execute_lea);

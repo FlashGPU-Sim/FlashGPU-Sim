@@ -10,6 +10,21 @@ namespace sass {
 namespace functional_detail {
 namespace {
 
+// Divergent MMA predication: the full fragment is read from every lane's
+// registers, but only executing lanes receive destination writes. A warp
+// with no executing lane is a NOP. This matches guard-as-write-mask
+// behavior; complementary divergent paths re-executing one MMA with
+// destination/input overlap remain program-undefined.
+uint32_t executing_lane_mask(const instruction &inst, const warp_state &state) {
+  uint32_t mask = 0;
+  for (unsigned lane = 0; lane < kWarpLanes; ++lane) {
+    if ((state.active_mask & (uint32_t{1} << lane)) != 0 &&
+        lane_executes(inst, state, lane))
+      mask |= uint32_t{1} << lane;
+  }
+  return mask;
+}
+
 // PTX ISA 9.7.14-9.7.15: matrix fragment movement and MMA.
 
 step_result execute_ldsm_stsm_m88(const instruction &inst, warp_state &state,
@@ -164,8 +179,11 @@ step_result execute_hmma_1688_f32(const instruction &inst, warp_state &state,
       c_base == nullptr || destination->negated || a_base->negated ||
       b_base->negated || c_base->negated)
     return unsupported(inst, "unsupported tensor-fragment operand form");
-  if (state.active_mask != 0xffffffffu)
-    return unsupported(inst, "HMMA.1688 requires a converged full warp");
+  const uint32_t write_mask = executing_lane_mask(inst, state);
+  if (write_mask == 0) {
+    advance(inst, state);
+    return {step_status::kAdvanced, {}};
+  }
   const bool bf16 = inst.opcode == "HMMA.1688.F32.BF16";
   if (!bf16 && inst.opcode != "HMMA.1688.F32")
     return unsupported(inst, "unsupported HMMA.1688 input format");
@@ -174,8 +192,6 @@ step_result execute_hmma_1688_f32(const instruction &inst, warp_state &state,
   float matrix_a[16][8]{};
   float matrix_b[8][8]{};
   for (unsigned lane = 0; lane < kWarpLanes; ++lane) {
-    if (!lane_executes(inst, state, lane))
-      return unsupported(inst, "divergent HMMA predication is not implemented");
     const unsigned group = lane >> 2;
     const unsigned thread = lane & 3;
     const unsigned k0 = thread * 2;
@@ -190,6 +206,13 @@ step_result execute_hmma_1688_f32(const instruction &inst, warp_state &state,
     matrix_b[k0 + 1][group] = input_float(static_cast<uint16_t>(b0 >> 16));
   }
 
+  std::array<std::array<float, 4>, kWarpLanes> accumulators{};
+  for (unsigned lane = 0; lane < kWarpLanes; ++lane)
+    for (unsigned output = 0; output < 4; ++output)
+      accumulators[lane][output] =
+          c_base->index == kZeroRegister
+              ? 0.0f
+              : bits_float(state.read_register(lane, c_base->index + output));
   for (unsigned lane = 0; lane < kWarpLanes; ++lane) {
     const unsigned group = lane >> 2;
     const unsigned thread = lane & 3;
@@ -197,15 +220,13 @@ step_result execute_hmma_1688_f32(const instruction &inst, warp_state &state,
     const unsigned rows[4] = {group, group, group + 8, group + 8};
     const unsigned columns[4] = {column0, column0 + 1, column0, column0 + 1};
     for (unsigned output = 0; output < 4; ++output) {
-      float accumulator =
-          c_base->index == kZeroRegister
-              ? 0.0f
-              : bits_float(state.read_register(lane, c_base->index + output));
+      float accumulator = accumulators[lane][output];
       for (unsigned k = 0; k < 8; ++k)
         accumulator = std::fma(matrix_a[rows[output]][k],
                                matrix_b[k][columns[output]], accumulator);
-      state.write_register(lane, destination->index + output,
-                           float_bits(accumulator));
+      if ((write_mask & (uint32_t{1} << lane)) != 0)
+        state.write_register(lane, destination->index + output,
+                             float_bits(accumulator));
     }
   }
   advance(inst, state);
@@ -227,8 +248,11 @@ step_result execute_hmma_16816_f32(const instruction &inst, warp_state &state,
       a_base->index > kZeroRegister - 4 || b_base->index > kZeroRegister - 2 ||
       (c_base->index != kZeroRegister && c_base->index > kZeroRegister - 4))
     return unsupported(inst, "unsupported tensor-fragment operand form");
-  if (state.active_mask != 0xffffffffu)
-    return unsupported(inst, "HMMA.16816 requires a converged full warp");
+  const uint32_t write_mask = executing_lane_mask(inst, state);
+  if (write_mask == 0) {
+    advance(inst, state);
+    return {step_status::kAdvanced, {}};
+  }
   const bool bf16 = inst.opcode == "HMMA.16816.F32.BF16";
   if (!bf16 && inst.opcode != "HMMA.16816.F32")
     return unsupported(inst, "unsupported HMMA.16816 input format");
@@ -238,8 +262,6 @@ step_result execute_hmma_16816_f32(const instruction &inst, warp_state &state,
   float matrix_b[16][8]{};
   std::array<std::array<float, 4>, kWarpLanes> accumulators{};
   for (unsigned lane = 0; lane < kWarpLanes; ++lane) {
-    if (!lane_executes(inst, state, lane))
-      return unsupported(inst, "divergent HMMA predication is not implemented");
     const unsigned group = lane >> 2;
     const unsigned thread = lane & 3;
     const unsigned k0 = thread * 2;
@@ -280,8 +302,9 @@ step_result execute_hmma_16816_f32(const instruction &inst, warp_state &state,
       for (unsigned k = 0; k < 16; ++k)
         accumulator = std::fma(matrix_a[rows[output]][k],
                                matrix_b[k][columns[output]], accumulator);
-      state.write_register(lane, destination->index + output,
-                           float_bits(accumulator));
+      if ((write_mask & (uint32_t{1} << lane)) != 0)
+        state.write_register(lane, destination->index + output,
+                             float_bits(accumulator));
     }
   }
   advance(inst, state);
@@ -309,16 +332,17 @@ step_result execute_hmma_tf32(const instruction &inst, warp_state &state,
       b_base->index > kZeroRegister - b_registers ||
       (c_base->index != kZeroRegister && c_base->index > kZeroRegister - 4))
     return unsupported(inst, "unsupported TF32 tensor-fragment operand form");
-  if (state.active_mask != 0xffffffffu)
-    return unsupported(inst, "TF32 HMMA requires a converged full warp");
+  const uint32_t write_mask = executing_lane_mask(inst, state);
+  if (write_mask == 0) {
+    advance(inst, state);
+    return {step_status::kAdvanced, {}};
+  }
 
   const unsigned k_count = k8 ? 8 : 4;
   float matrix_a[16][8]{};
   float matrix_b[8][8]{};
   std::array<std::array<float, 4>, kWarpLanes> accumulators{};
   for (unsigned lane = 0; lane < kWarpLanes; ++lane) {
-    if (!lane_executes(inst, state, lane))
-      return unsupported(inst, "divergent HMMA predication is not implemented");
     const unsigned group = lane >> 2;
     const unsigned thread = lane & 3;
     matrix_a[group][thread] =
@@ -353,8 +377,9 @@ step_result execute_hmma_tf32(const instruction &inst, warp_state &state,
       for (unsigned k = 0; k < k_count; ++k)
         accumulator = std::fma(matrix_a[rows[output]][k],
                                matrix_b[k][columns[output]], accumulator);
-      state.write_register(lane, destination->index + output,
-                           float_bits(accumulator));
+      if ((write_mask & (uint32_t{1} << lane)) != 0)
+        state.write_register(lane, destination->index + output,
+                             float_bits(accumulator));
     }
   }
   advance(inst, state);
@@ -384,8 +409,11 @@ step_result execute_imma_s8(const instruction &inst, warp_state &state,
       b_base->index > kZeroRegister - b_registers ||
       (c_base->index != kZeroRegister && c_base->index > kZeroRegister - 4))
     return unsupported(inst, "unsupported signed tensor-fragment operand form");
-  if (state.active_mask != 0xffffffffu)
-    return unsupported(inst, "IMMA requires a converged full warp");
+  const uint32_t write_mask = executing_lane_mask(inst, state);
+  if (write_mask == 0) {
+    advance(inst, state);
+    return {step_status::kAdvanced, {}};
+  }
 
   const unsigned k_count = k32 ? 32 : 16;
   int32_t matrix_a[16][32]{};
@@ -397,8 +425,6 @@ step_result execute_imma_s8(const instruction &inst, warp_state &state,
                          : static_cast<int32_t>(value) - 0x100;
   };
   for (unsigned lane = 0; lane < kWarpLanes; ++lane) {
-    if (!lane_executes(inst, state, lane))
-      return unsupported(inst, "divergent IMMA predication is not implemented");
     const unsigned group = lane >> 2;
     const unsigned k0 = (lane & 3) * 4;
     const uint32_t a0 = state.read_register(lane, a_base->index);
@@ -438,8 +464,9 @@ step_result execute_imma_s8(const instruction &inst, warp_state &state,
       for (unsigned k = 0; k < k_count; ++k)
         accumulator += static_cast<int64_t>(matrix_a[rows[output]][k]) *
                        matrix_b[k][columns[output]];
-      state.write_register(lane, destination->index + output,
-                           static_cast<uint32_t>(accumulator));
+      if ((write_mask & (uint32_t{1} << lane)) != 0)
+        state.write_register(lane, destination->index + output,
+                             static_cast<uint32_t>(accumulator));
     }
   }
   advance(inst, state);

@@ -83,6 +83,14 @@ struct warp_state {
   // an SM90-specific barrier rule.
   std::array<bool, kCtaBarrierSlots> deferred_cta_barrier_pending{};
   std::array<uint64_t, kCtaBarrierSlots> deferred_cta_barrier_generation{};
+  // BAR.RED.*.DEFER_BLOCKING arrives without blocking; the following
+  // B2R.RESULT is the consumer that waits for the reduction generation and
+  // materializes its result. One pending reduction per warp is architectural
+  // (B2R has no barrier operand, so it names the warp's last BAR.RED).
+  bool barrier_reduction_pending = false;
+  unsigned barrier_reduction_id = 0;
+  uint64_t barrier_reduction_generation = 0;
+  uint32_t barrier_reduction_participant_count = 0;
   // Functional TMA completes eagerly while its timing transaction remains in
   // flight, so functional and timing barrier phases may legitimately differ.
   // Retain whether TRYWAIT was already complete or still needs its destination
@@ -207,6 +215,13 @@ struct functional_named_barrier_effect {
 // generation advances only after every configured warp has arrived. Timing
 // policy (deferred blocking, issue order, and latency) deliberately does not
 // live here.
+enum class barrier_reduction_kind { kPopc, kAnd, kOr };
+
+struct barrier_reduction_result {
+  uint32_t popc = 0;
+  bool predicate = false;
+};
+
 class cta_execution_state {
 public:
   explicit cta_execution_state(unsigned warp_count);
@@ -215,6 +230,23 @@ public:
   uint64_t generation(unsigned barrier_id) const;
   bool arrive(unsigned barrier_id, unsigned warp_id,
               unsigned expected_warp_count = 0);
+  // Named-barrier reduction arrival. Each warp contributes the identity-
+  // folded values of its executing lanes. Returns false (without arriving)
+  // when the generation already holds a different reduction kind or a plain
+  // BAR.SYNC/BAR.ARV arrival. On success generation_out names the generation
+  // joined and released_out reports whether this arrival completed it; the
+  // result stays retained per generation until every arriving warp has
+  // consumed it through consume_barrier_reduction, so barrier reuse cannot
+  // overwrite a result a slow participant has not read yet.
+  bool arrive_reduction(unsigned barrier_id, unsigned warp_id,
+                        unsigned expected_warp_count,
+                        barrier_reduction_kind kind, uint32_t popc,
+                        bool and_value, bool or_value,
+                        uint64_t &generation_out, bool &released_out);
+  // Reads (and accounts one consumer of) a released reduction result.
+  // Returns false while the generation is unreleased or unknown.
+  bool consume_barrier_reduction(unsigned barrier_id, uint64_t generation,
+                                 barrier_reduction_result &result_out);
   void retire_warp(unsigned warp_id);
   bool released(unsigned barrier_id, uint64_t generation) const;
   bool initialize_mbarrier(uint64_t address, uint32_t expected_arrivals,
@@ -244,7 +276,22 @@ private:
     // removes a warp that had not yet arrived from that snapshot.
     bool tracks_live_participants = false;
     uint32_t arrived_warps = 0;
+    // Reduction accumulation for the current generation. reduction_active
+    // distinguishes a BAR.RED generation from a plain sync generation so
+    // mixing the two on one slot fails closed instead of silently merging.
+    bool reduction_active = false;
+    barrier_reduction_kind reduction_kind = barrier_reduction_kind::kPopc;
+    uint32_t reduction_popc = 0;
+    bool reduction_and = true;
+    bool reduction_or = false;
+    struct retained_reduction {
+      barrier_reduction_result result;
+      unsigned consumers = 0;
+      unsigned consumed = 0;
+    };
+    std::unordered_map<uint64_t, retained_reduction> reduction_results;
   };
+  static void release_barrier_generation(barrier_state &barrier);
   struct mbarrier_state {
     uint32_t expected_arrivals = 0;
     uint32_t pending_arrivals = 0;

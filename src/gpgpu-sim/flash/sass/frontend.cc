@@ -114,6 +114,9 @@ bool cta_execution_state::arrive(unsigned barrier_id, unsigned warp_id,
   if (warp_id >= warp_count_)
     panic("SASS CTA warp id out of range");
   barrier_state &barrier = barriers_[barrier_id];
+  if (barrier.reduction_active)
+    panic("SASS named barrier mixes BAR.RED with BAR.SYNC/BAR.ARV in one "
+          "generation");
   const unsigned live_warps =
       std::bitset<kMaxCtaWarps>(expected_warps_).count();
   if (barrier.arrivals == 0 && barrier.expected_arrivals == 0) {
@@ -141,6 +144,87 @@ bool cta_execution_state::arrive(unsigned barrier_id, unsigned warp_id,
   return true;
 }
 
+// Completes the current generation of one barrier slot, retaining a
+// reduction result for its consumers when the generation was a BAR.RED.
+void cta_execution_state::release_barrier_generation(barrier_state &barrier) {
+  if (barrier.reduction_active) {
+    cta_execution_state::barrier_state::retained_reduction retained;
+    retained.result.popc = barrier.reduction_popc;
+    retained.result.predicate =
+        barrier.reduction_kind == barrier_reduction_kind::kAnd
+            ? barrier.reduction_and
+        : barrier.reduction_kind == barrier_reduction_kind::kOr
+            ? barrier.reduction_or
+            : barrier.reduction_popc != 0;
+    retained.consumers = barrier.arrivals;
+    barrier.reduction_results[barrier.generation] = retained;
+  }
+  barrier.arrivals = 0;
+  barrier.expected_arrivals = 0;
+  barrier.tracks_live_participants = false;
+  barrier.arrived_warps = 0;
+  barrier.reduction_active = false;
+  barrier.reduction_popc = 0;
+  barrier.reduction_and = true;
+  barrier.reduction_or = false;
+  ++barrier.generation;
+}
+
+bool cta_execution_state::arrive_reduction(
+    unsigned barrier_id, unsigned warp_id, unsigned expected_warp_count,
+    barrier_reduction_kind kind, uint32_t popc, bool and_value, bool or_value,
+    uint64_t &generation_out, bool &released_out) {
+  if (barrier_id >= kCtaBarrierSlots)
+    panic("SASS CTA barrier id out of range");
+  if (warp_id >= warp_count_)
+    panic("SASS CTA warp id out of range");
+  barrier_state &barrier = barriers_[barrier_id];
+  if (barrier.arrivals != 0 || barrier.expected_arrivals != 0) {
+    if (!barrier.reduction_active || barrier.reduction_kind != kind)
+      return false;
+    if (expected_warp_count != 0 &&
+        barrier.expected_arrivals != expected_warp_count)
+      panic("SASS barrier participant count changed within one generation");
+  } else {
+    const unsigned live_warps =
+        std::bitset<kMaxCtaWarps>(expected_warps_).count();
+    barrier.expected_arrivals =
+        expected_warp_count == 0 ? live_warps : expected_warp_count;
+    barrier.tracks_live_participants = expected_warp_count == 0;
+    barrier.reduction_active = true;
+    barrier.reduction_kind = kind;
+    barrier.reduction_popc = 0;
+    barrier.reduction_and = true;
+    barrier.reduction_or = false;
+  }
+  generation_out = barrier.generation;
+  barrier.reduction_popc += popc;
+  barrier.reduction_and = barrier.reduction_and && and_value;
+  barrier.reduction_or = barrier.reduction_or || or_value;
+  ++barrier.arrivals;
+  if (barrier.tracks_live_participants)
+    barrier.arrived_warps |= uint32_t{1} << warp_id;
+  released_out = barrier.arrivals >= barrier.expected_arrivals;
+  if (released_out)
+    release_barrier_generation(barrier);
+  return true;
+}
+
+bool cta_execution_state::consume_barrier_reduction(
+    unsigned barrier_id, uint64_t generation,
+    barrier_reduction_result &result_out) {
+  if (barrier_id >= kCtaBarrierSlots)
+    panic("SASS CTA barrier id out of range");
+  barrier_state &barrier = barriers_[barrier_id];
+  const auto found = barrier.reduction_results.find(generation);
+  if (found == barrier.reduction_results.end())
+    return false;
+  result_out = found->second.result;
+  if (++found->second.consumed >= found->second.consumers)
+    barrier.reduction_results.erase(found);
+  return true;
+}
+
 void cta_execution_state::retire_warp(unsigned warp_id) {
   if (warp_id >= warp_count_)
     panic("SASS CTA warp id out of range");
@@ -156,13 +240,8 @@ void cta_execution_state::retire_warp(unsigned warp_id) {
         barrier.expected_arrivals != 0)
       --barrier.expected_arrivals;
     if (barrier.expected_arrivals != 0 &&
-        barrier.arrivals >= barrier.expected_arrivals) {
-      barrier.arrivals = 0;
-      barrier.expected_arrivals = 0;
-      barrier.tracks_live_participants = false;
-      barrier.arrived_warps = 0;
-      ++barrier.generation;
-    }
+        barrier.arrivals >= barrier.expected_arrivals)
+      release_barrier_generation(barrier);
   }
 }
 
@@ -186,22 +265,22 @@ bool orders_deferred_cta_barrier(const instruction &inst, architecture arch) {
   const std::string base = inst.opcode.substr(0, separator);
   // Deferred CTA synchronization orders global memory as well as shared.
   if (base == "LDG" || base == "STG" || base == "ATOMG" || base == "REDG")
-    return arch == architecture::kSm90 || arch == architecture::kSm120;
-  if (base == "BAR")
-    return arch == architecture::kSm90 || arch == architecture::kSm120;
+    return architecture_is_supported(arch);
+  if (base == "BAR" || base == "B2R")
+    return architecture_is_supported(arch);
   // Publishing an mbarrier arrival/completion is a shared-state side effect.
   // In particular, FA3's no-TMA path completes Q immediately after QueryEmpty;
   // letting this cross an unfinished deferred barrier can lap the consumer's
   // parity wait. Independent phase polling below remains architecture-specific.
   if (inst.opcode.rfind("SYNCS.ARRIVE", 0) == 0)
-    return arch == architecture::kSm90 || arch == architecture::kSm120;
+    return architecture_is_supported(arch);
   // A TMA store/reduction consumes shared data. FA3's epilogue follows its
   // deferred O-ready barrier directly with UTMASTG, without an intervening
   // LDS/STS. Do not snapshot the reused shared buffer before its writers
   // arrive. This does not change SM90 TMA-load issue penetration.
   if (base == "UTMASTG" || base == "UTMAREDG")
-    return arch == architecture::kSm90 || arch == architecture::kSm120;
-  if (arch == architecture::kSm120)
+    return architecture_is_supported(arch);
+  if (architecture_is_blackwell(arch))
     return inst.opcode.rfind("SYNCS.PHASECHK", 0) == 0 ||
            inst.opcode.rfind("UTMA", 0) == 0;
   return false;
@@ -398,10 +477,18 @@ void frontend::load(const decoder &source, const std::string &image_path,
 void frontend::add_kernel(kernel decoded_kernel) {
   if (decoded_kernel.name.empty())
     panic("cannot add an unnamed SASS kernel");
-  if ((decoded_kernel.arch != architecture::kSm90 &&
-       decoded_kernel.arch != architecture::kSm120) ||
-      decoded_kernel.instruction_bytes != kInstructionBytes)
-    panic("frontend currently accepts only 16-byte SM90/SM120 SASS");
+  if (!architecture_is_supported(decoded_kernel.arch) ||
+      decoded_kernel.instruction_bytes != kInstructionBytes) {
+    std::ostringstream error;
+    error << "unsupported SASS image for kernel " << decoded_kernel.name
+          << ": architecture '"
+          << (decoded_kernel.arch_name.empty()
+                  ? architecture_name(decoded_kernel.arch)
+                  : decoded_kernel.arch_name.c_str())
+          << "', instruction size " << decoded_kernel.instruction_bytes
+          << " bytes; frontend accepts only 16-byte sm90/sm100/sm103/sm120 SASS";
+    panic(error.str());
+  }
   std::sort(decoded_kernel.instructions.begin(),
             decoded_kernel.instructions.end(),
             [](const instruction &left, const instruction &right) {
@@ -461,11 +548,37 @@ step_result frontend::step(const std::string &kernel_name, warp_state &state,
   }
   const kernel *image = find_kernel(kernel_name);
   const instruction *inst = fetch(kernel_name, state.pc);
-  if (inst == nullptr)
-    return {step_status::kMissingPc, "no static SASS instruction at warp pc"};
-  if (!inst->decoded)
-    return {step_status::kUnsupported,
-            "the configured SASS decoder could not decode instruction"};
+  if (inst == nullptr) {
+    std::ostringstream detail;
+    detail << "no static SASS instruction in kernel " << kernel_name
+           << " at warp pc 0x" << std::hex << state.pc;
+    return {step_status::kMissingPc, detail.str()};
+  }
+  if (!inst->decoded) {
+    std::ostringstream detail;
+    detail << "the configured SASS decoder could not decode the "
+           << architecture_name(image->arch) << " instruction at pc 0x"
+           << std::hex << inst->pc << " (raw lo=0x" << inst->raw.lo
+           << " hi=0x" << inst->raw.hi << ")";
+    return {step_status::kUnsupported, detail.str()};
+  }
+  // Hopper warp-group matrix families have no Blackwell form. Registration
+  // is already split by architecture, but fail closed here too so a frontend
+  // carrying the wrong architecture's semantics can never execute one with
+  // the other part's rules.
+  if (image->arch != architecture::kSm90) {
+    const std::string base = inst->opcode.substr(0, inst->opcode.find('.'));
+    if (base == "HGMMA" || base == "QGMMA" || base == "IGMMA" ||
+        base == "BGMMA" || base == "WARPGROUP") {
+      std::ostringstream detail;
+      detail << "unsupported " << architecture_name(image->arch)
+             << " SASS opcode " << inst->opcode << " at pc 0x" << std::hex
+             << inst->pc
+             << ": warp-group matrix instructions are sm90-only in this "
+                "frontend";
+      return {step_status::kUnsupported, detail.str()};
+    }
+  }
   if (orders_deferred_cta_barrier(
           *inst, image == nullptr ? architecture::kUnknown : image->arch)) {
     const bool has_pending_barrier =

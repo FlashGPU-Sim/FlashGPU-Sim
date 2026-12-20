@@ -1534,4 +1534,82 @@ TEST(SassFunctionalTest, R2pByteSelectorsPreserveMaskAndInactiveLanes) {
   }
 }
 
+
+TEST(SassFunctionalTest, Extended64BitIsetpSignedOrdering) {
+  kernel image;
+  image.name = "isetp_s64_ex";
+  image.arch = architecture::kSm90;
+  image.instruction_bytes = 16;
+  image.instructions = {
+      // a = -2^32 (0xffffffff00000000), b = 1: signed a < b even though
+      // low halves compare 0 < 1 the other way for GT and equal-ish paths.
+      official_instruction(0x00, "ISETP.LT.S64.AND.EX", "P0,PT,R0,R2,PT,P5"),
+      official_instruction(0x10, "ISETP.GT.S64.AND.EX", "P1,PT,R0,R2,PT,PT"),
+      // Equal 64-bit operands: extension decides LE/GE/EQ/NE.
+      official_instruction(0x20, "ISETP.LE.U64.AND.EX", "P2,PT,R2,R2,PT,P5"),
+      official_instruction(0x30, "ISETP.GE.U64.AND.EX", "P3,PT,R2,R2,PT,PT"),
+      official_instruction(0x40, "ISETP.EQ.U64.OR.EX", "P4,PT,R2,R2,P6,P5"),
+      official_instruction(0x50, "ISETP.NE.U64.XOR.EX", "P5,PT,R2,R2,PT,P5"),
+      official_instruction(0x60, "EXIT"),
+  };
+  frontend sass;
+  sass.add_kernel(std::move(image));
+  register_sm90_functional_semantics(sass);
+  warp_state state;
+  state.active_mask = 1;
+  state.write_register(0, 0, 0x00000000u);
+  state.write_register(0, 1, 0xffffffffu);
+  state.write_register(0, 2, 0x00000001u);
+  state.write_register(0, 3, 0x00000000u);
+  state.write_predicate(0, 5, false);
+  state.write_predicate(0, 6, false);
+  execution_context context;
+  step_result result;
+  do {
+    result = sass.step("isetp_s64_ex", state, context);
+    ASSERT_NE(result.status, step_status::kUnsupported) << result.detail;
+  } while (result.status != step_status::kExited);
+  EXPECT_TRUE(state.read_predicate(0, 0));
+  EXPECT_FALSE(state.read_predicate(0, 1));
+  EXPECT_FALSE(state.read_predicate(0, 2));
+  EXPECT_TRUE(state.read_predicate(0, 3));
+  EXPECT_FALSE(state.read_predicate(0, 4));
+  // NE of equal operands extended by false is false; XOR with PT input
+  // inverts it to true.
+  EXPECT_TRUE(state.read_predicate(0, 5));
+}
+
+TEST(SassFunctionalTest, Extended64BitUisetp) {
+  kernel image;
+  image.name = "uisetp_u64_ex";
+  image.arch = architecture::kSm120;
+  image.instruction_bytes = 16;
+  image.instructions = {
+      official_instruction(0x00, "UISETP.GT.U64.AND.EX",
+                           "UP2,UPT,UR0,UR2,UPT,UP0"),
+      official_instruction(0x10, "UISETP.EQ.U64.AND.EX",
+                           "UP3,UPT,UR0,UR0,UPT,UP1"),
+      official_instruction(0x20, "EXIT"),
+  };
+  frontend sass;
+  sass.add_kernel(std::move(image));
+  register_sm120_functional_semantics(sass);
+  warp_state state;
+  state.active_mask = 1;
+  state.write_uniform_register(0, 0);
+  state.write_uniform_register(1, 2);
+  state.write_uniform_register(2, 0xffffffffu);
+  state.write_uniform_register(3, 1);
+  state.write_uniform_predicate(0, false);
+  state.write_uniform_predicate(1, true);
+  execution_context context;
+  step_result result;
+  do {
+    result = sass.step("uisetp_u64_ex", state, context);
+    ASSERT_NE(result.status, step_status::kUnsupported) << result.detail;
+  } while (result.status != step_status::kExited);
+  EXPECT_TRUE(state.read_uniform_predicate(2));
+  EXPECT_TRUE(state.read_uniform_predicate(3));
+}
+
 }  // namespace

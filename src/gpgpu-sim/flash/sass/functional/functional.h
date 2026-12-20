@@ -15,6 +15,14 @@ void register_sm90_functional_semantics(frontend &target);
 // or operand syntax cannot silently acquire approximate semantics.
 void register_sm120_functional_semantics(frontend &target);
 
+// Installs the Blackwell datacenter (sm100/sm103) functional ISA subset:
+// the same common/TMA/MMA set as sm120. Hopper
+// warpgroup (HGMMA/QGMMA/IGMMA/BGMMA) forms are not registered and fail
+// closed in the frontend; tcgen05/TMEM forms likewise fail closed until
+// implemented.
+void register_sm100_functional_semantics(frontend &target);
+void register_sm103_functional_semantics(frontend &target);
+
 } // namespace sass
 } // namespace flash_gpgpu_sim
 

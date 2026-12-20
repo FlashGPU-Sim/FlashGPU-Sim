@@ -787,4 +787,86 @@ TEST(SassFunctionalTest, VotesActivePredicatesIntoUniformPredicates) {
   EXPECT_TRUE(state.read_uniform_predicate(1));
 }
 
+
+TEST(SassFunctionalTest, LepcAndCallAbsoluteLiveHelper) {
+  kernel image;
+  image.name = "call_abs";
+  image.arch = architecture::kSm90;
+  image.instruction_bytes = 16;
+  image.instructions = {
+      official_instruction(0x00, "MOV", "R2,0x50"),
+      official_instruction(0x10, "MOV", "R3,RZ"),
+      official_instruction(0x20, "LEPC", "R20,0x40"),
+      official_instruction(0x30, "CALL.ABS.NOINC", "R2"),
+      official_instruction(0x40, "EXIT"),
+      official_instruction(0x50, "MOV", "R7,0x2a"),
+      official_instruction(0x60, "RET.REL.NODEC", "R20,0x0"),
+  };
+  frontend sass;
+  sass.add_kernel(std::move(image));
+  register_sm90_functional_semantics(sass);
+  warp_state state;
+  execution_context context;
+  step_result result;
+  unsigned steps = 0;
+  do {
+    result = sass.step("call_abs", state, context);
+    ASSERT_NE(result.status, step_status::kUnsupported) << result.detail;
+    ASSERT_NE(result.status, step_status::kMissingPc) << result.detail;
+    ASSERT_LT(++steps, 32u);
+  } while (result.status != step_status::kExited);
+  for (unsigned lane = 0; lane < 32; ++lane) {
+    EXPECT_EQ(state.read_register(lane, 7), 42u);
+    EXPECT_EQ(state.read_register(lane, 20), 0x40u);
+    EXPECT_EQ(state.read_register(lane, 21), 0u);
+  }
+}
+
+TEST(SassFunctionalTest, CallAbsoluteDivergentSubsetAndExternalTarget) {
+  kernel image;
+  image.name = "call_abs_divergent";
+  image.arch = architecture::kSm120;
+  image.instruction_bytes = 16;
+  image.instructions = {
+      official_instruction(0x00, "LEPC", "R20,0x20"),
+      official_instruction(0x10, "CALL.ABS.NOINC", "R2", "@P0"),
+      official_instruction(0x20, "EXIT"),
+      official_instruction(0x30, "MOV", "R7,0x7"),
+      official_instruction(0x40, "RET.REL.NODEC", "R20,0x0"),
+  };
+  frontend sass;
+  sass.add_kernel(std::move(image));
+  register_sm120_functional_semantics(sass);
+  warp_state state;
+  for (unsigned lane = 0; lane < 32; ++lane) {
+    state.write_register(lane, 2, 0x30);
+    state.write_register(lane, 3, 0);
+    state.write_predicate(lane, 0, lane < 16);
+  }
+  execution_context context;
+  step_result result;
+  unsigned steps = 0;
+  do {
+    result = sass.step("call_abs_divergent", state, context);
+    ASSERT_NE(result.status, step_status::kUnsupported) << result.detail;
+    ASSERT_LT(++steps, 32u);
+  } while (result.status != step_status::kExited);
+  for (unsigned lane = 0; lane < 32; ++lane)
+    EXPECT_EQ(state.read_register(lane, 7), lane < 16 ? 7u : 0u);
+
+  // External (syscall) target fails closed naming the target.
+  warp_state external;
+  external.pc = 0x10;
+  for (unsigned lane = 0; lane < 32; ++lane) {
+    external.write_register(lane, 2, 0x12345000u);
+    external.write_register(lane, 3, 0x7fu);
+    external.write_predicate(lane, 0, true);
+  }
+  const step_result rejected =
+      sass.step("call_abs_divergent", external, context);
+  EXPECT_EQ(rejected.status, step_status::kUnsupported);
+  EXPECT_NE(rejected.detail.find("not an instruction in this kernel image"),
+            std::string::npos);
+}
+
 }  // namespace

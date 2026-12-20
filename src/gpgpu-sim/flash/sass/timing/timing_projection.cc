@@ -688,13 +688,23 @@ void classify(const instruction &source, const timing_profile &profile,
     target.op = CALL_OPS;
   } else if (base == "EXIT") {
     target.op = EXIT_OPS;
+  } else if (base == "B2R") {
+    // B2R.RESULT consumes a named-barrier reduction; it blocks like the
+    // barrier itself until the reduction generation releases. The dynamic
+    // bar id/count come from the functional named-barrier effect.
+    target.op = BARRIER_OP;
+    target.bar_type = RED;
   } else if (base == "BAR") {
     target.op = BARRIER_OP;
     target.bar_type =
-        source.opcode.find(".ARV") != std::string::npos ||
-                source.opcode.find(".DEFER_BLOCKING") != std::string::npos
-            ? ARRIVE
-            : SYNC;
+        source.opcode.find(".RED.") != std::string::npos &&
+                source.opcode.find(".DEFER_BLOCKING") == std::string::npos
+            ? RED
+            : source.opcode.find(".ARV") != std::string::npos ||
+                      source.opcode.find(".DEFER_BLOCKING") !=
+                          std::string::npos
+                  ? ARRIVE
+                  : SYNC;
     if (!source.operands.empty() &&
         source.operands[0].kind == operand_kind::kImmediate)
       target.set_bar_id(static_cast<unsigned>(source.operands[0].immediate));

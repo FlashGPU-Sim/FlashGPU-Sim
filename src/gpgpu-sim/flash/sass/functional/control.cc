@@ -93,6 +93,100 @@ step_result execute_call_relative(const instruction &inst, warp_state &state,
   return {step_status::kAdvanced, {}};
 }
 
+// LEPC Rn, imm materializes a return PC in a register pair (the compiler
+// presets it before CALL.ABS.NOINC / CALL.REL.NOINC, whose NOINC form does
+// not push a return address itself).
+step_result execute_lepc(const instruction &inst, warp_state &state,
+                         execution_context &) {
+  const operand *destination = get_operand(inst, 0, operand_kind::kRegister);
+  const operand *immediate = get_operand(inst, 1, operand_kind::kImmediate);
+  if (!has_typed_operands(inst, 2) || destination == nullptr ||
+      immediate == nullptr || destination->negated ||
+      destination->index >= kZeroRegister || immediate->immediate < 0 ||
+      (immediate->immediate % kInstructionBytes) != 0)
+    return unsupported(inst, "unsupported LEPC operand form");
+  for (unsigned lane = 0; lane < kWarpLanes; ++lane) {
+    if ((state.active_mask & (1u << lane)) == 0 ||
+        !lane_executes(inst, state, lane))
+      continue;
+    write_register_pair(state, lane, destination->index,
+                        static_cast<uint64_t>(immediate->immediate));
+  }
+  advance(inst, state);
+  return {step_status::kAdvanced, {}};
+}
+
+// CALL.ABS.NOINC Rn jumps to the absolute target in the register pair.
+// In-image targets (device helpers) execute live and return through
+// RET.REL.NODEC to the LEPC-preset return PC. External targets (runtime
+// syscall/function pointers loaded from constant memory) have no SASS
+// model and fail closed naming the target instead of faking success.
+// Divergent calls run each target group as an independent path; RET merges
+// paths whose return PC matches.
+step_result execute_call_absolute(const instruction &inst, warp_state &state,
+                                  execution_context &context) {
+  const operand *target_register =
+      get_operand(inst, 0, operand_kind::kRegister);
+  if (!has_typed_operands(inst, 1) || target_register == nullptr ||
+      target_register->negated || target_register->index >= kZeroRegister)
+    return unsupported(inst, "unsupported CALL.ABS.NOINC operand form");
+  std::vector<std::pair<uint64_t, uint32_t>> groups;
+  uint32_t calling = 0;
+  for (unsigned lane = 0; lane < kWarpLanes; ++lane) {
+    if ((state.active_mask & (1u << lane)) == 0 ||
+        !lane_executes(inst, state, lane))
+      continue;
+    const uint64_t target =
+        read_register_pair(state, lane, target_register->index);
+    bool in_image = false;
+    if (context.kernel_image != nullptr &&
+        (target % kInstructionBytes) == 0) {
+      const auto &instructions = context.kernel_image->instructions;
+      const auto found = std::lower_bound(
+          instructions.begin(), instructions.end(), target,
+          [](const instruction &candidate, uint64_t pc) {
+            return candidate.pc < pc;
+          });
+      in_image = found != instructions.end() && found->pc == target;
+    }
+    if (!in_image) {
+      std::ostringstream detail;
+      detail << "CALL.ABS.NOINC target 0x" << std::hex << target
+             << " is not an instruction in this kernel image (external "
+                "syscall/function pointer); no SASS model exists for it";
+      return unsupported(inst, detail.str());
+    }
+    calling |= uint32_t{1} << lane;
+    bool grouped = false;
+    for (auto &group : groups) {
+      if (group.first == target) {
+        group.second |= uint32_t{1} << lane;
+        grouped = true;
+        break;
+      }
+    }
+    if (!grouped)
+      groups.push_back({target, uint32_t{1} << lane});
+  }
+  if (calling == 0) {
+    advance(inst, state);
+    return {step_status::kAdvanced, {}};
+  }
+  if (calling == state.active_mask && groups.size() == 1) {
+    state.pc = groups.front().first;
+    return {step_status::kAdvanced, {}};
+  }
+  const uint32_t non_calling = state.active_mask & ~calling;
+  if (non_calling != 0)
+    state.independent_paths.push_back({inst.pc + kInstructionBytes,
+                                       non_calling});
+  for (size_t i = 1; i < groups.size(); ++i)
+    state.independent_paths.push_back({groups[i].first, groups[i].second});
+  state.active_mask = groups.front().second;
+  state.pc = groups.front().first;
+  return {step_status::kAdvanced, {}};
+}
+
 step_result execute_return_relative(const instruction &inst, warp_state &state,
                                     execution_context &) {
   if (inst.has_guard || inst.operands.size() != 2 ||
@@ -114,6 +208,28 @@ step_result execute_return_relative(const instruction &inst, warp_state &state,
   }
   if (!found || (target_pc % kInstructionBytes) != 0)
     return unsupported(inst, "invalid relative return target");
+  // Merge divergent CALL.ABS paths that return to this PC. If other call
+  // groups are still suspended, run one next and keep the merged returned
+  // path suspended until every group has returned.
+  uint32_t merged = state.active_mask;
+  std::vector<reconvergence_path> remaining;
+  for (const reconvergence_path &path : state.independent_paths) {
+    if (path.pc == target_pc)
+      merged |= path.active_mask;
+    else
+      remaining.push_back(path);
+  }
+  if (!remaining.empty() && merged != state.active_mask) {
+    const reconvergence_path next = remaining.back();
+    remaining.pop_back();
+    remaining.push_back({target_pc, merged});
+    state.independent_paths = remaining;
+    state.active_mask = next.active_mask;
+    state.pc = next.pc;
+    return {step_status::kAdvanced, {}};
+  }
+  state.independent_paths = remaining;
+  state.active_mask = merged;
   state.pc = target_pc;
   return {step_status::kAdvanced, {}};
 }
@@ -979,6 +1095,175 @@ step_result execute_cta_barrier_deferred(const instruction &inst,
   return {step_status::kAdvanced, {}};
 }
 
+// BAR.RED.{POPC,AND,OR}[.DEFER_BLOCKING] id, count, predicate: every
+// participating thread contributes its predicate value; B2R.RESULT then
+// materializes the popcount (register) and/or the AND/OR result
+// (predicate). The DEFER_BLOCKING form arrives without blocking and B2R
+// waits; the plain form blocks at the BAR like BAR.SYNC. Guarded-off lanes
+// contribute identity values (POPC 0, AND true, OR false); a warp with no
+// executing lane does not arrive. Participant count names whole warps,
+// matching the named-barrier frontend's warp-granular accounting.
+step_result execute_cta_barrier_reduction(const instruction &inst,
+                                          warp_state &state,
+                                          execution_context &context) {
+  const bool deferred =
+      inst.opcode.find(".DEFER_BLOCKING") != std::string::npos;
+  barrier_reduction_kind kind;
+  if (inst.opcode.find(".POPC") != std::string::npos)
+    kind = barrier_reduction_kind::kPopc;
+  else if (inst.opcode.find(".AND") != std::string::npos)
+    kind = barrier_reduction_kind::kAnd;
+  else if (inst.opcode.find(".OR") != std::string::npos)
+    kind = barrier_reduction_kind::kOr;
+  else
+    return unsupported(inst, "unknown BAR.RED reduction kind");
+  if (!has_typed_operands(inst, 3) ||
+      (inst.operands[0].kind != operand_kind::kImmediate &&
+       inst.operands[0].kind != operand_kind::kRegister) ||
+      (inst.operands[1].kind != operand_kind::kImmediate &&
+       inst.operands[1].kind != operand_kind::kRegister) ||
+      inst.operands[2].kind != operand_kind::kPredicate)
+    return unsupported(
+        inst, "expected BAR.RED id, participant count, predicate operands");
+  uint32_t executing_lanes = 0;
+  uint32_t popc = 0;
+  bool and_value = true;
+  bool or_value = false;
+  for (unsigned lane = 0; lane < kWarpLanes; ++lane) {
+    if ((state.active_mask & (1u << lane)) == 0 ||
+        !lane_executes(inst, state, lane))
+      continue;
+    bool value = false;
+    if (!read_predicate_operand(inst.operands[2], state, lane, value))
+      return unsupported(inst, "unsupported BAR.RED predicate operand");
+    executing_lanes |= uint32_t{1} << lane;
+    popc += value ? 1 : 0;
+    and_value = and_value && value;
+    or_value = or_value || value;
+  }
+  if (executing_lanes == 0) {
+    advance(inst, state);
+    return {step_status::kAdvanced, {}};
+  }
+  if (context.cta == nullptr || context.warp_id >= context.cta->warp_count())
+    return unsupported(inst, "BAR.RED requires a multi-warp CTA context");
+  if (state.barrier_reduction_pending)
+    return unsupported(
+        inst, "BAR.RED issued before B2R.RESULT consumed the prior "
+              "reduction");
+  const bool packed_register =
+      inst.operands[0].kind == operand_kind::kRegister &&
+      inst.operands[1].kind == operand_kind::kRegister &&
+      inst.operands[0].index == inst.operands[1].index;
+  uint32_t id = 0;
+  if (!read_u32_operand(inst.operands[0], state, 0, id) ||
+      (!packed_register && id >= kCtaBarrierSlots))
+    return unsupported(inst, "named barrier id must be from 0 through 15");
+  if (inst.operands[0].kind == operand_kind::kRegister) {
+    for (unsigned lane = 1; lane < kWarpLanes; ++lane) {
+      uint32_t lane_id = 0;
+      if (!read_u32_operand(inst.operands[0], state, lane, lane_id) ||
+          lane_id != id)
+        return unsupported(inst,
+                           "register-selected barrier id must be warp uniform");
+    }
+  }
+  uint32_t expected_threads = 0;
+  if (packed_register) {
+    if (id & 0xfff0u)
+      return unsupported(inst, "unqualified packed barrier reserved bits");
+    expected_threads = id >> 16;
+    id &= 15;
+  } else if (!read_u32_operand(inst.operands[1], state, 0,
+                               expected_threads) ||
+             expected_threads == 0) {
+    return unsupported(inst, "BAR.RED requires a participant count");
+  }
+  if (expected_threads % kWarpLanes != 0 ||
+      expected_threads > context.cta->warp_count() * kWarpLanes)
+    return unsupported(
+        inst, "explicit BAR.RED count must name whole configured warps");
+  functional_named_barrier_effect timing_effect;
+  timing_effect.valid = true;
+  timing_effect.id = id;
+  timing_effect.participant_count = expected_threads;
+  context.record_named_barrier_effect(timing_effect);
+  uint64_t generation = 0;
+  bool released = false;
+  if (!context.cta->arrive_reduction(id, context.warp_id,
+                                     expected_threads / kWarpLanes, kind,
+                                     popc, and_value, or_value, generation,
+                                     released))
+    return unsupported(inst,
+                       "BAR.RED kind mismatch or mixed with BAR.SYNC/BAR.ARV "
+                       "in one barrier generation");
+  state.barrier_reduction_pending = true;
+  state.barrier_reduction_id = id;
+  state.barrier_reduction_generation = generation;
+  state.barrier_reduction_participant_count = expected_threads;
+  advance(inst, state);
+  if (deferred || released)
+    return {step_status::kAdvanced, {}};
+  state.waiting_at_cta_barrier = true;
+  state.cta_barrier_id = id;
+  state.cta_barrier_generation = generation;
+  return {step_status::kBlocked, {}};
+}
+
+// B2R.RESULT Rn[, Pm]: wait for the warp's pending BAR.RED generation and
+// write the popcount to Rn (RZ discards it) and the AND/OR result to Pm
+// when present. A predicated-off B2R does not consume the result.
+step_result execute_b2r_result(const instruction &inst, warp_state &state,
+                               execution_context &context) {
+  if (!has_typed_operands(inst, 1) && !has_typed_operands(inst, 2))
+    return unsupported(inst, "expected B2R.RESULT register[, predicate]");
+  const operand *destination = get_operand(inst, 0, operand_kind::kRegister);
+  const operand *predicate_destination =
+      inst.operands.size() == 2
+          ? get_operand(inst, 1, operand_kind::kPredicate)
+          : nullptr;
+  if (destination == nullptr || destination->negated ||
+      (inst.operands.size() == 2 &&
+       (predicate_destination == nullptr || predicate_destination->negated)))
+    return unsupported(inst, "unsupported B2R.RESULT operand form");
+  uint32_t executing_lanes = 0;
+  for (unsigned lane = 0; lane < kWarpLanes; ++lane) {
+    if ((state.active_mask & (1u << lane)) != 0 &&
+        lane_executes(inst, state, lane))
+      executing_lanes |= uint32_t{1} << lane;
+  }
+  if (executing_lanes == 0) {
+    advance(inst, state);
+    return {step_status::kAdvanced, {}};
+  }
+  if (!state.barrier_reduction_pending)
+    return unsupported(inst, "B2R.RESULT without a preceding BAR.RED");
+  if (context.cta == nullptr)
+    return unsupported(inst, "B2R.RESULT requires a multi-warp CTA context");
+  functional_named_barrier_effect timing_effect;
+  timing_effect.valid = true;
+  timing_effect.id = state.barrier_reduction_id;
+  timing_effect.participant_count =
+      state.barrier_reduction_participant_count;
+  context.record_named_barrier_effect(timing_effect);
+  barrier_reduction_result result;
+  if (!context.cta->consume_barrier_reduction(
+          state.barrier_reduction_id, state.barrier_reduction_generation,
+          result))
+    return {step_status::kBlocked, {}};
+  state.barrier_reduction_pending = false;
+  for (unsigned lane = 0; lane < kWarpLanes; ++lane) {
+    if ((executing_lanes & (1u << lane)) == 0)
+      continue;
+    state.write_register(lane, destination->index, result.popc);
+    if (predicate_destination != nullptr)
+      state.write_predicate(lane, predicate_destination->index,
+                            result.predicate);
+  }
+  advance(inst, state);
+  return {step_status::kAdvanced, {}};
+}
+
 step_result execute_exit(const instruction &inst, warp_state &state,
                          execution_context &) {
   const bool has_operand_predicate = has_typed_operands(inst, 1);
@@ -1076,6 +1361,8 @@ void register_control_semantics(frontend &target) {
   target.register_semantics("USETMAXREG.TRY_ALLOC.CTAPOOL", execute_usetmaxreg);
   target.register_semantics("USETMAXREG.DEALLOC.CTAPOOL", execute_usetmaxreg);
   target.register_semantics("CALL.REL.NOINC", execute_call_relative);
+  target.register_semantics("CALL.ABS.NOINC", execute_call_absolute);
+  target.register_semantics("LEPC", execute_lepc);
   target.register_semantics("RET.REL.NODEC", execute_return_relative);
   target.register_semantics("BRA", execute_bra);
   target.register_semantics("BRA.U", execute_bra_uniform);
@@ -1107,6 +1394,14 @@ void register_control_semantics(frontend &target) {
   target.register_semantics("BAR.ARV", execute_cta_barrier_arrive);
   target.register_semantics("BAR.SYNC.DEFER_BLOCKING",
                             execute_cta_barrier_deferred);
+  for (const char *kind : {"POPC", "AND", "OR"}) {
+    target.register_semantics(std::string("BAR.RED.") + kind,
+                              execute_cta_barrier_reduction);
+    target.register_semantics(
+        std::string("BAR.RED.") + kind + ".DEFER_BLOCKING",
+        execute_cta_barrier_reduction);
+  }
+  target.register_semantics("B2R.RESULT", execute_b2r_result);
   target.register_semantics("EXIT", execute_exit);
 }
 

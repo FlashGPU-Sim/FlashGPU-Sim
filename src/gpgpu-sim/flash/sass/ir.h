@@ -11,7 +11,38 @@ namespace sass {
 constexpr uint32_t kInstructionBytes = 16;
 constexpr uint8_t kNoScoreboardBarrier = 7;
 
-enum class architecture { kUnknown, kSm90, kSm120 };
+enum class architecture { kUnknown, kSm90, kSm100, kSm103, kSm120 };
+
+// Canonical spelling for diagnostics. Unsupported images (sm75-sm89 and
+// future parts) keep their exact SASSIR spelling in kernel::arch_name so a
+// fail-closed report names the part it rejected instead of collapsing every
+// unknown architecture into one message. sm100/sm103/sm120 are the 16-byte
+// Blackwell images; they share the Blackwell control-word decode and launch
+// header, while exact opcode forms still fail closed when unimplemented.
+inline const char *architecture_name(architecture arch) {
+  switch (arch) {
+  case architecture::kSm90:
+    return "sm90";
+  case architecture::kSm100:
+    return "sm100";
+  case architecture::kSm103:
+    return "sm103";
+  case architecture::kSm120:
+    return "sm120";
+  case architecture::kUnknown:
+    return "unknown";
+  }
+  return "unknown";
+}
+
+inline bool architecture_is_blackwell(architecture arch) {
+  return arch == architecture::kSm100 || arch == architecture::kSm103 ||
+         arch == architecture::kSm120;
+}
+
+inline bool architecture_is_supported(architecture arch) {
+  return arch == architecture::kSm90 || architecture_is_blackwell(arch);
+}
 
 enum class operand_kind {
   kOpaque,
@@ -176,6 +207,9 @@ struct kernel {
   std::string decoder_version;
   std::string decoder_schema;
   architecture arch = architecture::kUnknown;
+  // Exact architecture spelling from the SASSIR KERNEL record (empty for
+  // programmatically built images). Preserved even when arch is kUnknown.
+  std::string arch_name;
   uint32_t instruction_bytes = 0;
   bool has_parameter_bank = false;
   uint32_t parameter_base = 0;
