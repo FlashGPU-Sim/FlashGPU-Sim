@@ -1182,6 +1182,53 @@ void addp_impl(const ptx_instruction *pI, ptx_thread_info *thread) {
   thread->set_operand_value(dst, data, i_type, thread, pI, overflow, carry);
 }
 
+namespace {
+bool ptx_has_option(const ptx_instruction *pI, int option) {
+  for (int candidate : pI->get_options())
+    if (candidate == option) return true;
+  return false;
+}
+// Packed .u8x4/.s8x4: four independent 8-bit lanes, lane 0 in the
+// least significant byte.  .sat clamps each lane to its type range.
+unsigned packed8x4_arith(unsigned a, unsigned b, bool is_signed,
+                         bool subtract, bool sat) {
+  unsigned result = 0;
+  for (unsigned lane = 0; lane < 4; lane++) {
+    int av = static_cast<int>((a >> (8 * lane)) & 0xFFu);
+    int bv = static_cast<int>((b >> (8 * lane)) & 0xFFu);
+    if (is_signed) {
+      if (av & 0x80) av -= 0x100;
+      if (bv & 0x80) bv -= 0x100;
+    }
+    int r = subtract ? av - bv : av + bv;
+    if (sat) {
+      const int lo = is_signed ? -128 : 0;
+      const int hi = is_signed ? 127 : 255;
+      if (r < lo) r = lo;
+      if (r > hi) r = hi;
+    }
+    result |= (static_cast<unsigned>(r) & 0xFFu) << (8 * lane);
+  }
+  return result;
+}
+unsigned packed8x4_minmax(unsigned a, unsigned b, bool is_signed,
+                          bool is_max, bool relu) {
+  unsigned result = 0;
+  for (unsigned lane = 0; lane < 4; lane++) {
+    int av = static_cast<int>((a >> (8 * lane)) & 0xFFu);
+    int bv = static_cast<int>((b >> (8 * lane)) & 0xFFu);
+    if (is_signed) {
+      if (av & 0x80) av -= 0x100;
+      if (bv & 0x80) bv -= 0x100;
+    }
+    int r = is_max ? (av > bv ? av : bv) : (av < bv ? av : bv);
+    if (relu && r < 0) r = 0;
+    result |= (static_cast<unsigned>(r) & 0xFFu) << (8 * lane);
+  }
+  return result;
+}
+}  // namespace
+
 void add_impl(const ptx_instruction *pI, ptx_thread_info *thread) {
   ptx_reg_t src1_data, src2_data, data;
   int overflow = 0;
@@ -1241,6 +1288,12 @@ void add_impl(const ptx_instruction *pI, ptx_thread_info *thread) {
     case U32_TYPE:
       data.u64 = (src1_data.u64 & 0xFFFFFFFF) + (src2_data.u64 & 0xFFFFFFFF);
       carry = (data.u64 & 0x100000000) >> 32;
+      break;
+    case U8X4_TYPE:
+    case S8X4_TYPE:
+      data.u32 = packed8x4_arith(src1_data.u32, src2_data.u32,
+                                 i_type == S8X4_TYPE, false,
+                                 pI->saturation_mode() != 0);
       break;
     case U64_TYPE:
       data.u64 = src1_data.u64 + src2_data.u64;
@@ -3430,6 +3483,120 @@ void ptx_saturate(ptx_reg_t &data, int saturation_mode, int type) {
   }
 }
 
+
+namespace {
+// cvt with .s2f6x2: each lane is an 8-bit two's-complement fixed-point
+// value xx.xxxxxx, i.e. s8 * 2^-6, range [-2, 127/64], with no inf/NaN
+// encoding.  Forms (PTX ISA 9.5):
+//   cvt.{rn,rz}.satfinite{.relu}{.scaled::n2::ue8m0}.s2f6x2.f32 d,a,b{,s}
+//   cvt.{rn,rz}.satfinite{.relu}{.scaled::n2::ue8m0}.s2f6x2.bf16x2 d,a{,s}
+//   cvt.rn{.satfinite}{.relu}{.scaled::n2::ue8m0}.bf16x2.s2f6x2 d,a{,s}
+// The first source occupies the upper lane, as for f16x2/bf16x2.
+// .scaled::n2::ue8m0 divides by the per-lane ue8m0 scale when
+// converting to s2f6x2 and multiplies when converting from it.
+// .satfinite is mandatory towards s2f6x2: overflow clamps and NaN
+// yields +MAX_NORM (127/64).
+uint16_t bf16_encode_rn(double value, bool satfinite) {
+  if (std::isnan(value)) return 0x7fc0;
+  float f = static_cast<float>(value);
+  uint32_t bits = bits_from_f32(f);
+  if (satfinite && (bits & 0x7fffffffu) >= 0x7f800000u)
+    return static_cast<uint16_t>((bits & 0x80000000u) >> 16 | 0x7f7f);
+  uint32_t kept = bits >> 16;
+  uint32_t discarded = bits & 0xffff;
+  if (discarded > 0x8000 || (discarded == 0x8000 && (kept & 1))) kept += 1;
+  if (satfinite && (kept & 0x7fff) >= 0x7f80) kept = (kept & 0x8000) | 0x7f7f;
+  return static_cast<uint16_t>(kept);
+}
+
+bool cvt_s2f6x2_impl(const ptx_instruction *pI, ptx_thread_info *thread) {
+  const unsigned to_type = pI->get_type();
+  const unsigned from_type = pI->get_type2();
+  if (to_type != S2F6X2_TYPE && from_type != S2F6X2_TYPE) return false;
+  const bool relu = ptx_has_option(pI, RELU_OPTION);
+  const bool satfinite = ptx_has_option(pI, SATFINITE_OPTION);
+  const bool scaled = ptx_has_option(pI, SCALED_N2_UE8M0_OPTION);
+  const unsigned rounding = pI->rounding_mode();
+  const operand_info &dst = pI->dst();
+  const std::vector<operand_info> &ops = pI->get_operands();
+  auto fail = [&](const char *what) {
+    printf("GPGPU-Sim PTX: ERROR ** unsupported %s: %s\n", what,
+           pI->to_string().c_str());
+    abort();
+  };
+  auto scale_for = [&](int lane, size_t operand_index) {
+    if (!scaled) return 1.0;
+    if (ops.size() <= operand_index) fail("scaled s2f6x2 cvt scale operand");
+    uint32_t scale =
+        thread->get_operand_value(ops[operand_index], dst, U32_TYPE, thread, 1)
+            .u32;
+    uint32_t code = (scale >> (8 * (1 - lane))) & 0xff;
+    return code == 0xff ? NAN
+                        : std::ldexp(1.0, static_cast<int>(code) - 127);
+  };
+  auto encode_lane = [&](double value) -> uint32_t {
+    if (std::isnan(value)) return 127;  // +MAX_NORM under .satfinite
+    if (relu && value < 0) value = 0;
+    double scaled_value = value * 64.0;
+    double rounded = rounding == RZ_OPTION
+                         ? std::trunc(scaled_value)
+                         : std::nearbyint(scaled_value);  // rn: ties to even
+    if (rounded > 127) rounded = 127;
+    if (rounded < -128) rounded = -128;
+    return static_cast<uint32_t>(static_cast<int>(rounded)) & 0xff;
+  };
+
+  ptx_reg_t result;
+  result.u64 = 0;
+  if (to_type == S2F6X2_TYPE) {
+    if (!satfinite) fail("s2f6x2 cvt without .satfinite");
+    if (rounding != RN_OPTION && rounding != RZ_OPTION)
+      fail("s2f6x2 cvt rounding (only .rn/.rz)");
+    double src[2];
+    size_t scale_index;
+    if (from_type == F32_TYPE) {
+      if (ops.size() < 3) fail("s2f6x2.f32 cvt operand count");
+      src[0] = thread->get_operand_value(ops[1], dst, F32_TYPE, thread, 1).f32;
+      src[1] = thread->get_operand_value(ops[2], dst, F32_TYPE, thread, 1).f32;
+      scale_index = 3;
+    } else if (from_type == BF16X2_TYPE) {
+      uint32_t packed =
+          thread->get_operand_value(ops[1], dst, U32_TYPE, thread, 1).u32;
+      src[0] = f32_from_bits((packed >> 16) << 16);
+      src[1] = f32_from_bits((packed & 0xffff) << 16);
+      scale_index = 2;
+    } else {
+      fail("s2f6x2 cvt source (only .f32/.bf16x2)");
+      return true;
+    }
+    uint32_t packed = 0;
+    for (int lane = 0; lane < 2; lane++) {
+      double value = src[lane] / scale_for(lane, scale_index);
+      packed |= encode_lane(value) << (8 * (1 - lane));
+    }
+    result.u32 = packed;
+    thread->set_operand_value(dst, result, to_type, thread, pI);
+    return true;
+  }
+  if (to_type != BF16X2_TYPE) fail("s2f6x2 cvt destination (only .bf16x2)");
+  if (rounding != RN_OPTION) fail("bf16x2.s2f6x2 cvt rounding (only .rn)");
+  uint32_t packed =
+      thread->get_operand_value(ops[1], dst, U32_TYPE, thread, 1).u32;
+  uint32_t out = 0;
+  for (int lane = 0; lane < 2; lane++) {
+    int code = static_cast<int>((packed >> (8 * (1 - lane))) & 0xff);
+    if (code & 0x80) code -= 0x100;
+    double value = code / 64.0 * scale_for(lane, 2);
+    if (relu && value < 0) value = 0;
+    out |= static_cast<uint32_t>(bf16_encode_rn(value, satfinite))
+           << (16 * (1 - lane));
+  }
+  result.u32 = out;
+  thread->set_operand_value(dst, result, to_type, thread, pI);
+  return true;
+}
+}  // namespace
+
 void cvt_impl(const ptx_instruction *pI, ptx_thread_info *thread) {
   const operand_info &dst = pI->dst();
   const operand_info &src1 = pI->src1();
@@ -3438,6 +3605,7 @@ void cvt_impl(const ptx_instruction *pI, ptx_thread_info *thread) {
   unsigned rounding_mode = pI->rounding_mode();
   unsigned saturation_mode = pI->saturation_mode();
 
+  if (cvt_s2f6x2_impl(pI, thread)) return;
 
   int to_sign, from_sign;
   size_t from_width, to_width;
@@ -4799,6 +4967,13 @@ void max_impl(const ptx_instruction *pI, ptx_thread_info *thread) {
     case U16_TYPE:
       d.u16 = MY_MAX_I(a.u16, b.u16);
       break;
+    case U8X4_TYPE:
+      d.u32 = packed8x4_minmax(a.u32, b.u32, false, true, false);
+      break;
+    case S8X4_TYPE:
+      d.u32 = packed8x4_minmax(a.u32, b.u32, true, true,
+                               ptx_has_option(pI, RELU_OPTION));
+      break;
     case U32_TYPE:
       d.u32 = MY_MAX_I(a.u32, b.u32);
       break;
@@ -4852,6 +5027,13 @@ void min_impl(const ptx_instruction *pI, ptx_thread_info *thread) {
   switch (i_type) {
     case U16_TYPE:
       d.u16 = MY_MIN_I(a.u16, b.u16);
+      break;
+    case U8X4_TYPE:
+      d.u32 = packed8x4_minmax(a.u32, b.u32, false, false, false);
+      break;
+    case S8X4_TYPE:
+      d.u32 = packed8x4_minmax(a.u32, b.u32, true, false,
+                               ptx_has_option(pI, RELU_OPTION));
       break;
     case U32_TYPE:
       d.u32 = MY_MIN_I(a.u32, b.u32);
@@ -5272,6 +5454,16 @@ void neg_impl(const ptx_instruction *pI, ptx_thread_info *thread) {
     case U64_TYPE:
       assert(0);
       break;
+    case S8X4_TYPE: {
+      unsigned result = 0;
+      for (unsigned lane = 0; lane < 4; lane++) {
+        int v = static_cast<int>((src1_data.u32 >> (8 * lane)) & 0xFFu);
+        if (v & 0x80) v -= 0x100;
+        result |= (static_cast<unsigned>(-v) & 0xFFu) << (8 * lane);
+      }
+      data.u32 = result;
+      break;
+    }
     case F16_TYPE:
       data.f16 = 0.0f - src1_data.f16;
       break;  // assert(0); break;
@@ -6794,6 +6986,12 @@ void sub_impl(const ptx_instruction *pI, ptx_thread_info *thread) {
     case B64_TYPE:
     case U64_TYPE:
       data.u64 = src1_data.u64 - src2_data.u64;
+      break;
+    case U8X4_TYPE:
+    case S8X4_TYPE:
+      data.u32 = packed8x4_arith(src1_data.u32, src2_data.u32,
+                                 i_type == S8X4_TYPE, true,
+                                 pI->saturation_mode() != 0);
       break;
     case F16_TYPE:
       data.f16 = src1_data.f16 - src2_data.f16;

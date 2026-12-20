@@ -393,6 +393,10 @@ breakaddr  TC; yylval->int_value = BREAKADDR_OP; return OPCODE;
 \.u64  TC;  return U64_TYPE;
 \.f16  TC;  return F16_TYPE;
 \.f16x2  TC;  return F16X2_TYPE;
+\.bf16x2  TC;  return BF16X2_TYPE;
+\.u8x4  TC;  return U8X4_TYPE;
+\.s8x4  TC;  return S8X4_TYPE;
+\.s2f6x2  TC;  return S2F6X2_TYPE;
 \.bf16  TC;  return BF16_TYPE;
 \.tf32  TC;  return TF32_TYPE;
 \.e4m3  TC;  return E4M3_TYPE;
@@ -432,6 +436,8 @@ breakaddr  TC; yylval->int_value = BREAKADDR_OP; return OPCODE;
 \.nan	TC; return NAN_OPTION;
 
 \.satfinite	TC; return SATFINITE_OPTION;
+\.relu	TC; return RELU_OPTION;
+\.scaled::n2::ue8m0 TC; return SCALED_N2_UE8M0_OPTION;
 \.sat	TC; return SAT_OPTION;
 
 \.l		TC; return LEFT_OPTION;
