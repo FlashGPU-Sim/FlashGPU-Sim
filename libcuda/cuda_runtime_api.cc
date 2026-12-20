@@ -8921,3 +8921,5 @@ __host__ cudaError_t CUDARTAPI cudaLaunchHostFunc(cudaStream_t stream, cudaHostF
 #undef cuda_error_not_impl
 
 }
+
+#include "cuda_mempool_remainder.inc"
