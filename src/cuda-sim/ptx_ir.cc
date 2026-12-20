@@ -1174,6 +1174,14 @@ unsigned type_info_key::type_decode(int type, size_t &size, int &basic_type) {
       size = 64;  // two f32 values packed in 64 bits
       basic_type = -1;
       return 18;
+    case U16X2_TYPE:
+      size = 32;  // two u16 lanes packed in 32 bits
+      basic_type = 0;
+      return 24;
+    case S16X2_TYPE:
+      size = 32;  // two s16 lanes packed in 32 bits
+      basic_type = 1;
+      return 25;
     case F32_TYPE:
       size = 32;
       basic_type = -1;
@@ -1412,6 +1420,7 @@ ptx_instruction::ptx_instruction(
   m_rounding_mode = RN_OPTION;
   m_compare_op = -1;
   m_saturation_mode = 0;
+  m_relu_mode = false;
   m_clamp_mode = 0;
   m_left_mode = 0;
   m_geom_spec = 0;
@@ -1585,6 +1594,9 @@ ptx_instruction::ptx_instruction(
         break;
       case SAT_OPTION:
         m_saturation_mode = 1;
+        break;
+      case RELU_OPTION:
+        m_relu_mode = true;
         break;
       case SATFINITE_OPTION:
         m_saturation_mode = 1;
