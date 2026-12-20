@@ -67,6 +67,8 @@ using flash_gpgpu_sim::sass::operand_matrix_layout;
 using flash_gpgpu_sim::sass::parse_instruction_operands;
 using flash_gpgpu_sim::sass::parse_operand;
 using flash_gpgpu_sim::sass::parse_timing_profile;
+using flash_gpgpu_sim::sass::register_sm100_functional_semantics;
+using flash_gpgpu_sim::sass::register_sm103_functional_semantics;
 using flash_gpgpu_sim::sass::register_sm120_functional_semantics;
 using flash_gpgpu_sim::sass::register_sm90_functional_semantics;
 using flash_gpgpu_sim::sass::sassir_decoder;

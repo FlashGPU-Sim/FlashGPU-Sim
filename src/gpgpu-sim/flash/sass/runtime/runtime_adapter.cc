@@ -28,7 +28,7 @@ namespace sass {
 namespace {
 
 constexpr uint64_t kSm90MinimumLaunchHeader = 0x210;
-constexpr uint64_t kSm120MinimumLaunchHeader = 0x380;
+constexpr uint64_t kBlackwellMinimumLaunchHeader = 0x380;
 constexpr uint64_t kSm90IndirectParameterBase = 0x0000010000000000ull;
 constexpr uint32_t kLocalStackPointer = 0x8000;
 constexpr uint64_t kDefaultInstructionLimitPerCta = 100000000;
@@ -64,8 +64,10 @@ uint64_t minimum_launch_header(architecture arch) {
   switch (arch) {
   case architecture::kSm90:
     return kSm90MinimumLaunchHeader;
+  case architecture::kSm100:
+  case architecture::kSm103:
   case architecture::kSm120:
-    return kSm120MinimumLaunchHeader;
+    return kBlackwellMinimumLaunchHeader;
   case architecture::kUnknown:
     break;
   }
@@ -668,6 +670,10 @@ execute_runtime_functional_grid(kernel_info_t &launch,
     panic("SASS runtime kernel has no parameter bank");
   if (image->arch == architecture::kSm90)
     register_sm90_functional_semantics(sass_frontend);
+  else if (image->arch == architecture::kSm100)
+    register_sm100_functional_semantics(sass_frontend);
+  else if (image->arch == architecture::kSm103)
+    register_sm103_functional_semantics(sass_frontend);
   else
     register_sm120_functional_semantics(sass_frontend);
 

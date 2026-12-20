@@ -771,4 +771,151 @@ TEST(SassFunctionalTest, ExecutesSignedM16N8K32IntegerFragments) {
   }
 }
 
+
+TEST(SassMatrixTest, DivergentHmmaPredicationWritesExecutingLanesOnly) {
+  kernel image;
+  image.name = "hmma_divergent";
+  image.arch = architecture::kSm120;
+  image.instruction_bytes = 16;
+  image.instructions = {
+      official_instruction(0x00, "HMMA.1688.F32.BF16", "R40,R20,R30,RZ",
+                           "@P0"),
+      official_instruction(0x10, "EXIT"),
+  };
+  frontend sass;
+  sass.add_kernel(std::move(image));
+  register_sm120_functional_semantics(sass);
+  constexpr uint32_t packed_bfloat_ones = 0x3f803f80u;
+  warp_state state;
+  for (unsigned lane = 0; lane < 32; ++lane) {
+    state.write_register(lane, 20, packed_bfloat_ones);
+    state.write_register(lane, 21, packed_bfloat_ones);
+    state.write_register(lane, 30, packed_bfloat_ones);
+    state.write_register(lane, 40, 0xdeadbeefu);
+    state.write_predicate(lane, 0, lane < 16);
+  }
+  execution_context context;
+  ASSERT_EQ(sass.step("hmma_divergent", state, context).status,
+            step_status::kAdvanced);
+  for (unsigned lane = 0; lane < 32; ++lane) {
+    if (lane < 16) {
+      float value = 0.0f;
+      const uint32_t bits = state.read_register(lane, 40);
+      std::memcpy(&value, &bits, sizeof(value));
+      EXPECT_FLOAT_EQ(value, 8.0f);
+    } else {
+      EXPECT_EQ(state.read_register(lane, 40), 0xdeadbeefu);
+    }
+  }
+  // Uniform guard off is a NOP; partial active mask also write-masks.
+  state.pc = 0;
+  for (unsigned lane = 0; lane < 32; ++lane) {
+    state.write_register(lane, 40, 0x12345678u);
+    state.write_predicate(lane, 0, false);
+  }
+  ASSERT_EQ(sass.step("hmma_divergent", state, context).status,
+            step_status::kAdvanced);
+  for (unsigned lane = 0; lane < 32; ++lane)
+    EXPECT_EQ(state.read_register(lane, 40), 0x12345678u);
+}
+
+TEST(SassMatrixTest, Sm100AndSm103ImagesExecuteAndFailClosedOnWgmma) {
+  for (architecture arch :
+       {architecture::kSm100, architecture::kSm103}) {
+    kernel image;
+    image.name = "blackwell_image";
+    image.arch = arch;
+    image.instruction_bytes = 16;
+    image.instructions = {
+        official_instruction(0x00, "MOV", "R1,0x2a"),
+        official_instruction(0x10, "EXIT"),
+    };
+    frontend sass;
+    sass.add_kernel(std::move(image));
+    if (arch == architecture::kSm100)
+      register_sm100_functional_semantics(sass);
+    else
+      register_sm103_functional_semantics(sass);
+    warp_state state;
+    execution_context context;
+    ASSERT_EQ(sass.step("blackwell_image", state, context).status,
+              step_status::kAdvanced);
+    EXPECT_EQ(state.read_register(0, 1), 42u);
+    ASSERT_EQ(sass.step("blackwell_image", state, context).status,
+              step_status::kExited);
+
+    kernel wgmma_image;
+    wgmma_image.name = "blackwell_wgmma";
+    wgmma_image.arch = arch;
+    wgmma_image.instruction_bytes = 16;
+    wgmma_image.instructions = {
+        official_instruction(0x00, "HGMMA.64x8x16.F32",
+                             "R24,R8,gdesc[UR4],R24,UPT,gsb0"),
+        official_instruction(0x10, "EXIT"),
+    };
+    frontend wgmma_sass;
+    wgmma_sass.add_kernel(std::move(wgmma_image));
+    register_sm90_functional_semantics(wgmma_sass);
+    warp_state wgmma_state;
+    execution_context wgmma_context;
+    const step_result rejected =
+        wgmma_sass.step("blackwell_wgmma", wgmma_state, wgmma_context);
+    EXPECT_EQ(rejected.status, step_status::kUnsupported);
+    EXPECT_NE(rejected.detail.find("sm90-only"), std::string::npos);
+  }
+}
+
+
+TEST(SassMatrixTest, DivergentHgmmaPredicationWritesExecutingLanesOnly) {
+  kernel image;
+  image.name = "hgmma_divergent";
+  image.arch = architecture::kSm90;
+  image.instruction_bytes = 16;
+  image.instructions = {
+      official_instruction(0x00, "HGMMA.64x8x16.F32",
+                           "R40,R20,gdesc[UR12],R40,UP0,gsb0", "@P0"),
+      official_instruction(0x10, "EXIT"),
+  };
+  frontend sass;
+  sass.add_kernel(std::move(image));
+  register_sm90_functional_semantics(sass);
+  constexpr uint64_t leading_bytes = 256;
+  constexpr uint64_t stride_bytes = 16;
+  const uint64_t descriptor =
+      ((leading_bytes >> 4) << 16) | ((stride_bytes >> 4) << 32);
+  mapped_functional_memory memory;
+  memory.map(memory_space::kShared, 0, 1024, true);
+  const uint16_t one = exact_integer_half(1);
+  for (unsigned k = 0; k < 16; ++k)
+    for (unsigned column = 0; column < 8; ++column)
+      memory.initialize(memory_space::kShared,
+                        (k / 8) * leading_bytes + column * stride_bytes +
+                            (k % 8) * 2,
+                        one);
+  warp_state state;
+  state.write_uniform_register(14, static_cast<uint32_t>(descriptor));
+  state.write_uniform_register(15, static_cast<uint32_t>(descriptor >> 32));
+  state.write_uniform_predicate(0, false);
+  const uint32_t packed_ones = uint32_t{one} | (uint32_t{one} << 16);
+  for (unsigned lane = 0; lane < 32; ++lane) {
+    for (unsigned reg = 20; reg < 24; ++reg)
+      state.write_register(lane, reg, packed_ones);
+    state.write_register(lane, 40, 0xdeadbeefu);
+    state.write_predicate(lane, 0, lane < 16);
+  }
+  execution_context context{&memory};
+  ASSERT_EQ(sass.step("hgmma_divergent", state, context).status,
+            step_status::kAdvanced);
+  for (unsigned lane = 0; lane < 32; ++lane) {
+    if (lane < 16) {
+      float value = 0.0f;
+      const uint32_t bits = state.read_register(lane, 40);
+      std::memcpy(&value, &bits, sizeof(value));
+      EXPECT_FLOAT_EQ(value, 16.0f);
+    } else {
+      EXPECT_EQ(state.read_register(lane, 40), 0xdeadbeefu);
+    }
+  }
+}
+
 }  // namespace

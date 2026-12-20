@@ -13,6 +13,19 @@ namespace sass {
 namespace functional_detail {
 namespace {
 
+// Divergent WGMMA predication mirrors MMA: read the full fragment/shared
+// operands, write destinations only for executing lanes, and treat a warp
+// with no executing lane as a NOP (no descriptor or shared-memory access).
+uint32_t executing_lane_mask(const instruction &inst, const warp_state &state) {
+  uint32_t mask = 0;
+  for (unsigned lane = 0; lane < kWarpLanes; ++lane) {
+    if ((state.active_mask & (uint32_t{1} << lane)) != 0 &&
+        lane_executes(inst, state, lane))
+      mask |= uint32_t{1} << lane;
+  }
+  return mask;
+}
+
 // Hopper warp-group control has no separately visible functional state once
 // the multiply is evaluated synchronously. Timing and asynchronous completion
 // remain outside this execution-driven correctness layer.
@@ -60,7 +73,7 @@ step_result execute_hgmma_64x8_f32(const instruction &inst, warp_state &state,
   const bool tf32 = format == input_format::kTf32;
   const unsigned k_extent = tf32 ? 8 : 16;
   const uint64_t element_bytes = tf32 ? sizeof(uint32_t) : sizeof(uint16_t);
-  if (inst.has_guard || !has_typed_operands(inst, 6))
+  if (!has_typed_operands(inst, 6))
     return unsupported(inst, "unexpected predication or operand count");
   const operand *destination = get_operand(inst, 0, operand_kind::kRegister);
   const operand *a_base = get_operand(inst, 1, operand_kind::kRegister);
@@ -79,14 +92,13 @@ step_result execute_hgmma_64x8_f32(const instruction &inst, warp_state &state,
       a_base->index > kZeroRegister - 4 || c_base->index > kZeroRegister - 4 ||
       b_descriptor->descriptor_register > kZeroUniformRegister - 3)
     return unsupported(inst, "unsupported register/shared HGMMA operand form");
-  if (state.active_mask != 0xffffffffu)
-    return unsupported(inst, "HGMMA requires a converged full warp");
+  const uint32_t write_mask = executing_lane_mask(inst, state);
+  if (write_mask == 0) {
+    advance(inst, state);
+    return {step_status::kAdvanced, {}};
+  }
   if (context.memory == nullptr)
     return unsupported(inst, "HGMMA requires functional shared memory");
-  for (unsigned lane = 0; lane < kWarpLanes; ++lane) {
-    if (!lane_executes(inst, state, lane))
-      return unsupported(inst, "divergent HGMMA execution is not implemented");
-  }
 
   // gdesc[URn] names a four-register descriptor bundle. In the register/shared
   // form the A descriptor slots URn:n+1 are unused and B occupies URn+2:n+3.
@@ -165,8 +177,9 @@ step_result execute_hgmma_64x8_f32(const instruction &inst, warp_state &state,
       for (unsigned k = 0; k < k_extent; ++k)
         accumulator = std::fma(matrix_a[rows[output]][k],
                                matrix_b[k][columns[output]], accumulator);
-      state.write_register(lane, destination->index + output,
-                           float_bits(accumulator));
+      if ((write_mask & (uint32_t{1} << lane)) != 0)
+        state.write_register(lane, destination->index + output,
+                             float_bits(accumulator));
     }
   }
   advance(inst, state);
@@ -262,7 +275,7 @@ step_result execute_qgmma_64x8x32_f32(const instruction &inst,
   } else {
     return unsupported(inst, "unknown FP8 QGMMA input format");
   }
-  if (inst.has_guard || !has_typed_operands(inst, 6))
+  if (!has_typed_operands(inst, 6))
     return unsupported(inst, "unexpected predication or operand count");
   const operand *destination = get_operand(inst, 0, operand_kind::kRegister);
   const operand *a_base = get_operand(inst, 1, operand_kind::kRegister);
@@ -281,14 +294,13 @@ step_result execute_qgmma_64x8x32_f32(const instruction &inst,
       a_base->index > kZeroRegister - 4 || c_base->index > kZeroRegister - 4 ||
       b_descriptor->descriptor_register > kZeroUniformRegister - 3)
     return unsupported(inst, "unsupported register/shared QGMMA operand form");
-  if (state.active_mask != 0xffffffffu)
-    return unsupported(inst, "QGMMA requires a converged full warp");
+  const uint32_t write_mask = executing_lane_mask(inst, state);
+  if (write_mask == 0) {
+    advance(inst, state);
+    return {step_status::kAdvanced, {}};
+  }
   if (context.memory == nullptr)
     return unsupported(inst, "QGMMA requires functional shared memory");
-  for (unsigned lane = 0; lane < kWarpLanes; ++lane) {
-    if (!lane_executes(inst, state, lane))
-      return unsupported(inst, "divergent QGMMA execution is not implemented");
-  }
 
   const shared_descriptor descriptor = decode_shared_descriptor(
       read_uniform_register_pair(state, b_descriptor->descriptor_register + 2));
@@ -343,8 +355,9 @@ step_result execute_qgmma_64x8x32_f32(const instruction &inst,
       for (unsigned k = 0; k < 32; ++k)
         accumulator = std::fma(matrix_a[rows[output]][k],
                                matrix_b[k][columns[output]], accumulator);
-      state.write_register(lane, destination->index + output,
-                           float_bits(accumulator));
+      if ((write_mask & (uint32_t{1} << lane)) != 0)
+        state.write_register(lane, destination->index + output,
+                             float_bits(accumulator));
     }
   }
   advance(inst, state);
@@ -367,7 +380,7 @@ step_result execute_igmma_64x8x32(const instruction &inst, warp_state &state,
     return unsupported(inst, "unknown integer IGMMA input format");
   }
   const bool saturates = inst.opcode.find(".SAT") != std::string::npos;
-  if (inst.has_guard || !has_typed_operands(inst, 6))
+  if (!has_typed_operands(inst, 6))
     return unsupported(inst, "unexpected predication or operand count");
   const operand *destination = get_operand(inst, 0, operand_kind::kRegister);
   const operand *a_base = get_operand(inst, 1, operand_kind::kRegister);
@@ -386,14 +399,13 @@ step_result execute_igmma_64x8x32(const instruction &inst, warp_state &state,
       a_base->index > kZeroRegister - 4 || c_base->index > kZeroRegister - 4 ||
       b_descriptor->descriptor_register > kZeroUniformRegister - 3)
     return unsupported(inst, "unsupported register/shared IGMMA operand form");
-  if (state.active_mask != 0xffffffffu)
-    return unsupported(inst, "IGMMA requires a converged full warp");
+  const uint32_t write_mask = executing_lane_mask(inst, state);
+  if (write_mask == 0) {
+    advance(inst, state);
+    return {step_status::kAdvanced, {}};
+  }
   if (context.memory == nullptr)
     return unsupported(inst, "IGMMA requires functional shared memory");
-  for (unsigned lane = 0; lane < kWarpLanes; ++lane) {
-    if (!lane_executes(inst, state, lane))
-      return unsupported(inst, "divergent IGMMA execution is not implemented");
-  }
 
   const shared_descriptor descriptor = decode_shared_descriptor(
       read_uniform_register_pair(state, b_descriptor->descriptor_register + 2));
@@ -455,8 +467,9 @@ step_result execute_igmma_64x8x32(const instruction &inst, warp_state &state,
             std::numeric_limits<int32_t>::min(),
             std::min<int64_t>(std::numeric_limits<int32_t>::max(),
                               accumulator));
-      state.write_register(lane, destination->index + output,
-                           static_cast<uint32_t>(accumulator));
+      if ((write_mask & (uint32_t{1} << lane)) != 0)
+        state.write_register(lane, destination->index + output,
+                             static_cast<uint32_t>(accumulator));
     }
   }
   advance(inst, state);
@@ -465,7 +478,7 @@ step_result execute_igmma_64x8x32(const instruction &inst, warp_state &state,
 
 step_result execute_bgmma_64x8x256(const instruction &inst, warp_state &state,
                                    execution_context &context) {
-  if (inst.opcode != "BGMMA.64x8x256.AND.POPC" || inst.has_guard ||
+  if (inst.opcode != "BGMMA.64x8x256.AND.POPC" ||
       !has_typed_operands(inst, 6))
     return unsupported(inst, "unsupported BGMMA opcode or operand count");
   const operand *destination = get_operand(inst, 0, operand_kind::kRegister);
@@ -485,14 +498,13 @@ step_result execute_bgmma_64x8x256(const instruction &inst, warp_state &state,
       a_base->index > kZeroRegister - 4 || c_base->index > kZeroRegister - 4 ||
       b_descriptor->descriptor_register > kZeroUniformRegister - 3)
     return unsupported(inst, "unsupported register/shared BGMMA operand form");
-  if (state.active_mask != 0xffffffffu)
-    return unsupported(inst, "BGMMA requires a converged full warp");
+  const uint32_t write_mask = executing_lane_mask(inst, state);
+  if (write_mask == 0) {
+    advance(inst, state);
+    return {step_status::kAdvanced, {}};
+  }
   if (context.memory == nullptr)
     return unsupported(inst, "BGMMA requires functional shared memory");
-  for (unsigned lane = 0; lane < kWarpLanes; ++lane) {
-    if (!lane_executes(inst, state, lane))
-      return unsupported(inst, "divergent BGMMA execution is not implemented");
-  }
 
   const shared_descriptor descriptor = decode_shared_descriptor(
       read_uniform_register_pair(state, b_descriptor->descriptor_register + 2));
@@ -546,7 +558,8 @@ step_result execute_bgmma_64x8x256(const instruction &inst, warp_state &state,
       for (unsigned word = 0; word < 8; ++word)
         accumulator += static_cast<uint32_t>(__builtin_popcount(
             matrix_a[rows[output]][word] & matrix_b[word][columns[output]]));
-      state.write_register(lane, destination->index + output, accumulator);
+      if ((write_mask & (uint32_t{1} << lane)) != 0)
+        state.write_register(lane, destination->index + output, accumulator);
     }
   }
   advance(inst, state);
@@ -566,7 +579,7 @@ step_result execute_hgmma_shared_shared_f32(const instruction &inst,
   if (n_extent == 0)
     return unsupported(inst, "unsupported shared/shared HGMMA shape");
   const unsigned output_registers = n_extent / 2;
-  if (inst.has_guard || inst.operands.size() < 3 || inst.operands.size() > 5 ||
+  if (inst.operands.size() < 3 || inst.operands.size() > 5 ||
       !has_typed_operands(inst, inst.operands.size()))
     return unsupported(inst, "unexpected predication or operand count");
   const operand *destination = get_operand(inst, 0, operand_kind::kRegister);
@@ -597,14 +610,13 @@ step_result execute_hgmma_shared_shared_f32(const instruction &inst,
        c_base->index > kZeroRegister - output_registers) ||
       descriptors->descriptor_register > kZeroUniformRegister - 3)
     return unsupported(inst, "unsupported shared/shared HGMMA operand form");
-  if (state.active_mask != 0xffffffffu)
-    return unsupported(inst, "HGMMA requires a converged full warp");
+  const uint32_t write_mask = executing_lane_mask(inst, state);
+  if (write_mask == 0) {
+    advance(inst, state);
+    return {step_status::kAdvanced, {}};
+  }
   if (context.memory == nullptr)
     return unsupported(inst, "HGMMA requires functional shared memory");
-  for (unsigned lane = 0; lane < kWarpLanes; ++lane) {
-    if (!lane_executes(inst, state, lane))
-      return unsupported(inst, "divergent HGMMA execution is not implemented");
-  }
 
   const shared_descriptor descriptor_a = decode_shared_descriptor(
       read_uniform_register_pair(state, descriptors->descriptor_register));
@@ -671,8 +683,9 @@ step_result execute_hgmma_shared_shared_f32(const instruction &inst,
       for (unsigned k = 0; k < 16; ++k)
         accumulator =
             std::fma(matrix_a[row][k], matrix_b[k][column], accumulator);
-      state.write_register(lane, destination->index + output,
-                           float_bits(accumulator));
+      if ((write_mask & (uint32_t{1} << lane)) != 0)
+        state.write_register(lane, destination->index + output,
+                             float_bits(accumulator));
     }
   }
   advance(inst, state);
@@ -690,7 +703,7 @@ step_result execute_hgmma_register_shared_wide_f32(const instruction &inst,
                             : inst.opcode == "HGMMA.64x256x16.F32" ? 256
                                                                    : 0;
   const unsigned output_registers = n_extent / 2;
-  if (n_extent == 0 || inst.has_guard || inst.operands.size() < 4 ||
+  if (n_extent == 0 || inst.operands.size() < 4 ||
       inst.operands.size() > 6 ||
       !has_typed_operands(inst, inst.operands.size()))
     return unsupported(inst, "unsupported wide register/shared HGMMA form");
@@ -726,8 +739,11 @@ step_result execute_hgmma_register_shared_wide_f32(const instruction &inst,
       b_descriptor->descriptor_transpose_a ||
       b_descriptor->descriptor_register > kZeroUniformRegister - 3)
     return unsupported(inst, "invalid wide register/shared HGMMA operands");
-  if (state.active_mask != 0xffffffffu)
-    return unsupported(inst, "HGMMA requires a converged full warp");
+  const uint32_t write_mask = executing_lane_mask(inst, state);
+  if (write_mask == 0) {
+    advance(inst, state);
+    return {step_status::kAdvanced, {}};
+  }
   if (context.memory == nullptr)
     return unsupported(inst, "HGMMA requires functional shared memory");
   bool accumulates = c_base->index != kZeroRegister;
@@ -735,10 +751,6 @@ step_result execute_hgmma_register_shared_wide_f32(const instruction &inst,
       !read_predicate_operand(*scale_d, state, 0, accumulates))
     return unsupported(inst, "invalid wide register/shared scale-D predicate");
   accumulates = accumulates && c_base->index != kZeroRegister;
-  for (unsigned lane = 0; lane < kWarpLanes; ++lane) {
-    if (!lane_executes(inst, state, lane))
-      return unsupported(inst, "divergent HGMMA execution is not implemented");
-  }
 
   const shared_descriptor descriptor_b = decode_shared_descriptor(
       read_uniform_register_pair(state, b_descriptor->descriptor_register + 2));
@@ -798,8 +810,9 @@ step_result execute_hgmma_register_shared_wide_f32(const instruction &inst,
       for (unsigned k = 0; k < 16; ++k)
         accumulator =
             std::fma(matrix_a[row][k], matrix_b[k][column], accumulator);
-      state.write_register(lane, destination->index + output,
-                           float_bits(accumulator));
+      if ((write_mask & (uint32_t{1} << lane)) != 0)
+        state.write_register(lane, destination->index + output,
+                             float_bits(accumulator));
     }
   }
   advance(inst, state);
