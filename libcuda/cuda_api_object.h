@@ -266,6 +266,17 @@ class kernel_config {
   }
   bool is_cluster_launch() const { return m_is_cluster_launch; }
   dim3 cluster_dim() const { return m_cluster_dim; }
+  void set_preferred_cluster_dim(dim3 d) {
+    m_has_preferred_cluster_dim = true;
+    m_preferred_cluster_dim = d;
+  }
+  bool has_preferred_cluster_dim() const {
+    return m_has_preferred_cluster_dim;
+  }
+  dim3 preferred_cluster_dim() const { return m_preferred_cluster_dim; }
+  // -1: no launch override (use function preference).
+  void set_cluster_sched_policy(int p) { m_cluster_sched_policy = p; }
+  int cluster_sched_policy() const { return m_cluster_sched_policy; }
   unsigned ctas_per_cluster() const {
     if (!m_is_cluster_launch) return 1;
     unsigned p = m_cluster_dim.x * m_cluster_dim.y * m_cluster_dim.z;
@@ -280,6 +291,9 @@ class kernel_config {
   gpgpu_ptx_sim_arg_list_t m_args;
   bool m_is_cluster_launch;
   dim3 m_cluster_dim;
+  bool m_has_preferred_cluster_dim = false;
+  dim3 m_preferred_cluster_dim = dim3(0, 0, 0);
+  int m_cluster_sched_policy = -1;
 };
 
 class cuda_runtime_api {

@@ -594,3 +594,146 @@ TEST_F(ClusterLaunchApiTest, PredOffWait_FallsThrough) {
   EXPECT_EQ(h[1], 1);
   cudaFree(flag);
 }
+
+
+namespace {
+// out[block] = {cluster_nctarank, cluster_ctarank, %smid}
+__global__ void cluster_shape_kernel(int *out) {
+  if (threadIdx.x != 0) return;
+  unsigned n = 0, rank = 0, smid = 0;
+  asm volatile("mov.u32 %0, %%cluster_nctarank;" : "=r"(n));
+  asm volatile("mov.u32 %0, %%cluster_ctarank;" : "=r"(rank));
+  asm volatile("mov.u32 %0, %%smid;" : "=r"(smid));
+  out[blockIdx.x * 3 + 0] = (int)n;
+  out[blockIdx.x * 3 + 1] = (int)rank;
+  out[blockIdx.x * 3 + 2] = (int)smid;
+}
+
+cudaError_t launch_shape(int grid, int regular, int preferred, int policy,
+                         int *d_out) {
+  cudaLaunchConfig_t config = {};
+  config.gridDim = dim3(grid);
+  config.blockDim = dim3(32);
+  cudaLaunchAttribute attrs[3] = {};
+  int nattr = 0;
+  if (regular > 0) {
+    attrs[nattr].id = cudaLaunchAttributeClusterDimension;
+    attrs[nattr].val.clusterDim.x = regular;
+    attrs[nattr].val.clusterDim.y = 1;
+    attrs[nattr].val.clusterDim.z = 1;
+    nattr++;
+  }
+  if (preferred > 0) {
+    attrs[nattr].id = cudaLaunchAttributePreferredClusterDimension;
+    attrs[nattr].val.preferredClusterDim.x = preferred;
+    attrs[nattr].val.preferredClusterDim.y = 1;
+    attrs[nattr].val.preferredClusterDim.z = 1;
+    nattr++;
+  }
+  if (policy >= 0) {
+    attrs[nattr].id = cudaLaunchAttributeClusterSchedulingPolicyPreference;
+    attrs[nattr].val.clusterSchedulingPolicyPreference =
+        (cudaClusterSchedulingPolicy)policy;
+    nattr++;
+  }
+  config.attrs = attrs;
+  config.numAttrs = nattr;
+  void *args[] = {&d_out};
+  return cudaLaunchKernelExC(&config, (const void *)cluster_shape_kernel,
+                             args);
+}
+
+std::vector<int> run_shape(int grid, int regular, int preferred, int policy,
+                           cudaError_t *err) {
+  int *d_out = nullptr;
+  EXPECT_EQ(cudaMalloc(&d_out, grid * 3 * sizeof(int)), cudaSuccess);
+  EXPECT_EQ(cudaMemset(d_out, 0xff, grid * 3 * sizeof(int)), cudaSuccess);
+  *err = launch_shape(grid, regular, preferred, policy, d_out);
+  std::vector<int> h(grid * 3, -1);
+  if (*err == cudaSuccess) {
+    EXPECT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+    EXPECT_EQ(cudaMemcpy(h.data(), d_out, h.size() * sizeof(int),
+                         cudaMemcpyDeviceToHost),
+              cudaSuccess);
+  } else {
+    (void)cudaGetLastError();
+  }
+  cudaFree(d_out);
+  return h;
+}
+}  // namespace
+
+TEST_F(ClusterLaunchApiTest, PreferredClusterDimChosenWhenItFits) {
+  SKIP_IF_N_CORES_PER_CLUSTER_LT(4);
+  cudaError_t err;
+  auto h = run_shape(4, 2, 4, -1, &err);
+  ASSERT_EQ(err, cudaSuccess);
+  for (int i = 0; i < 4; i++) {
+    EXPECT_EQ(h[i * 3], 4) << "block " << i;
+    EXPECT_EQ(h[i * 3 + 1], i) << "block " << i;
+  }
+}
+
+TEST_F(ClusterLaunchApiTest, PreferredClusterDimFallsBackWhenTooLarge) {
+  SKIP_IF_N_CORES_PER_CLUSTER_LT(2);
+  cudaError_t err;
+  // Preferred 16 exceeds the portable limit of 8: regular 2 is used.
+  auto h = run_shape(16, 2, 16, -1, &err);
+  ASSERT_EQ(err, cudaSuccess);
+  for (int i = 0; i < 16; i++) {
+    EXPECT_EQ(h[i * 3], 2) << "block " << i;
+    EXPECT_EQ(h[i * 3 + 1], i % 2) << "block " << i;
+  }
+}
+
+TEST_F(ClusterLaunchApiTest, PreferredClusterDimInvalidFormsFail) {
+  SKIP_IF_N_CORES_PER_CLUSTER_LT(4);
+  cudaError_t err;
+  run_shape(4, 2, 3, -1, &err);  // not a multiple of regular
+  EXPECT_NE(err, cudaSuccess);
+  run_shape(6, 2, 4, -1, &err);  // does not divide grid
+  EXPECT_NE(err, cudaSuccess);
+}
+
+TEST_F(ClusterLaunchApiTest, PreferredWithoutRegularIsNoOp) {
+  cudaError_t err;
+  auto h = run_shape(2, 0, 2, -1, &err);
+  ASSERT_EQ(err, cudaSuccess);
+  EXPECT_EQ(h[0], 1);
+  EXPECT_EQ(h[3], 1);
+}
+
+TEST_F(ClusterLaunchApiTest, SchedulingPolicyValidationAndPlacement) {
+  SKIP_IF_N_CORES_PER_CLUSTER_LT(4);
+  EXPECT_EQ(cudaFuncSetAttribute(
+                (const void *)cluster_shape_kernel,
+                cudaFuncAttributeClusterSchedulingPolicyPreference, 3),
+            cudaErrorInvalidValue);
+  (void)cudaGetLastError();
+  ASSERT_EQ(cudaFuncSetAttribute(
+                (const void *)cluster_shape_kernel,
+                cudaFuncAttributeClusterSchedulingPolicyPreference,
+                cudaClusterSchedulingPolicySpread),
+            cudaSuccess);
+  for (int policy : {cudaClusterSchedulingPolicySpread,
+                     cudaClusterSchedulingPolicyLoadBalancing,
+                     cudaClusterSchedulingPolicyDefault}) {
+    cudaError_t err;
+    auto h = run_shape(4, 4, 0, policy, &err);
+    ASSERT_EQ(err, cudaSuccess) << "policy " << policy;
+    // Cluster CTAs occupy distinct SMs under every policy.
+    for (int i = 0; i < 4; i++)
+      for (int j = i + 1; j < 4; j++)
+        EXPECT_NE(h[i * 3 + 2], h[j * 3 + 2])
+            << "policy " << policy << " blocks " << i << "," << j;
+  }
+  cudaError_t err;
+  run_shape(4, 4, 0, 3, &err);
+  EXPECT_NE(err, cudaSuccess);
+  // Restore default function preference for later tests.
+  ASSERT_EQ(cudaFuncSetAttribute(
+                (const void *)cluster_shape_kernel,
+                cudaFuncAttributeClusterSchedulingPolicyPreference,
+                cudaClusterSchedulingPolicyDefault),
+            cudaSuccess);
+}
