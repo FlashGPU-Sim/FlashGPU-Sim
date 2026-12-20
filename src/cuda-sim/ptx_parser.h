@@ -191,6 +191,13 @@ class ptx_recognizer {
   void maxnt_id(int x, int y, int z);
   void set_explicit_cluster();
   void set_req_cluster_dim(int x, int y, int z);
+  void set_max_cluster_rank(int n);
+  void set_blocks_are_clusters();
+  void set_min_per_cta_memory(int n);
+  void set_noreturn();
+  void set_abi_preserve(int n);
+  void set_abi_preserve_control(int n);
+  void set_maxnreg(int n);
   void parse_error_impl(const char *file, unsigned line, const char *msg, ...);
   void parse_assert_impl(int test_value, const char *file, unsigned line,
                          const char *msg, ...);

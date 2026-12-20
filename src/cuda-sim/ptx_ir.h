@@ -1720,6 +1720,23 @@ class function_info {
   void set_cluster_sched_policy(int p) { m_cluster_sched_policy = p; }
   int get_cluster_sched_policy() const { return m_cluster_sched_policy; }
 
+  // Entry/function directives recorded at parse time. These bound or
+  // describe execution; the launch path does not yet enforce them.
+  void set_max_cluster_rank(unsigned n) { m_max_cluster_rank = n; }
+  unsigned get_max_cluster_rank() const { return m_max_cluster_rank; }
+  void set_blocks_are_clusters(bool v) { m_blocks_are_clusters = v; }
+  bool blocks_are_clusters() const { return m_blocks_are_clusters; }
+  void set_min_per_cta_memory(unsigned n) { m_min_per_cta_memory = n; }
+  unsigned get_min_per_cta_memory() const { return m_min_per_cta_memory; }
+  void set_noreturn(bool v) { m_noreturn = v; }
+  bool is_noreturn() const { return m_noreturn; }
+  void set_abi_preserve(int n) { m_abi_preserve = n; }
+  int get_abi_preserve() const { return m_abi_preserve; }
+  void set_abi_preserve_control(int n) { m_abi_preserve_control = n; }
+  int get_abi_preserve_control() const { return m_abi_preserve_control; }
+  void set_maxnreg(unsigned n) { m_maxnreg = n; }
+  unsigned get_maxnreg() const { return m_maxnreg; }
+
   // backward pointer
   class gpgpu_context *gpgpu_ctx;
 
@@ -1735,6 +1752,13 @@ class function_info {
   bool m_cluster_dim_must_be_set;
   bool m_nonportable_cluster_size_allowed;
   int m_cluster_sched_policy;
+  unsigned m_max_cluster_rank;
+  bool m_blocks_are_clusters;
+  unsigned m_min_per_cta_memory;
+  bool m_noreturn;
+  int m_abi_preserve;
+  int m_abi_preserve_control;
+  unsigned m_maxnreg;
   unsigned m_uid;
   unsigned m_local_mem_framesize;
   bool m_entry_point;

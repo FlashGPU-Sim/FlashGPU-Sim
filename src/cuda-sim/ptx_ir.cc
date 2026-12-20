@@ -2073,6 +2073,13 @@ function_info::function_info(int entry_point, gpgpu_context *ctx) {
   m_cluster_dim_must_be_set = false;
   m_nonportable_cluster_size_allowed = false;
   m_cluster_sched_policy = 0;
+  m_max_cluster_rank = 0;
+  m_blocks_are_clusters = false;
+  m_min_per_cta_memory = 0;
+  m_noreturn = false;
+  m_abi_preserve = -1;
+  m_abi_preserve_control = -1;
+  m_maxnreg = 0;
 }
 
 unsigned function_info::print_insn(unsigned pc, FILE *fp) const {

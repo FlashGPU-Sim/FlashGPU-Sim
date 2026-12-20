@@ -1306,6 +1306,28 @@ void ptx_recognizer::set_req_cluster_dim(int x, int y, int z) {
   if (g_func_info) g_func_info->set_req_cluster_dim(x, y, z);
 }
 
+void ptx_recognizer::set_max_cluster_rank(int n) {
+  if (g_func_info) g_func_info->set_max_cluster_rank(n);
+}
+void ptx_recognizer::set_blocks_are_clusters() {
+  if (g_func_info) g_func_info->set_blocks_are_clusters(true);
+}
+void ptx_recognizer::set_min_per_cta_memory(int n) {
+  if (g_func_info) g_func_info->set_min_per_cta_memory(n);
+}
+void ptx_recognizer::set_noreturn() {
+  if (g_func_info) g_func_info->set_noreturn(true);
+}
+void ptx_recognizer::set_abi_preserve(int n) {
+  if (g_func_info) g_func_info->set_abi_preserve(n);
+}
+void ptx_recognizer::set_abi_preserve_control(int n) {
+  if (g_func_info) g_func_info->set_abi_preserve_control(n);
+}
+void ptx_recognizer::set_maxnreg(int n) {
+  if (g_func_info) g_func_info->set_maxnreg(n);
+}
+
 void ptx_recognizer::func_header(const char *a) {}  // intentional dummy
                                                     // function
 void ptx_recognizer::func_header_info(const char *a) {

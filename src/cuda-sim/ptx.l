@@ -297,9 +297,23 @@ breakaddr  TC; yylval->int_value = BREAKADDR_OP; return OPCODE;
 \.global.volatile TC; return GLOBAL_DIRECTIVE; //TODO: fix this!
 \.local  TC; return LOCAL_DIRECTIVE;
 \.loc[ \t][^\n]*  TC; /* skip .loc debug directive */
+\.loc_intermediate[ \t][^\n]*  TC; /* skip .loc_intermediate debug directive */
 \.maxnctapersm TC; return MAXNCTAPERSM_DIRECTIVE;
 \.maxnreg TC; return MAXNNREG_DIRECTIVE;
 \.maxntid TC; return MAXNTID_DIRECTIVE;
+\.maxclusterrank TC; return MAXCLUSTERRANK_DIRECTIVE;
+\.noreturn TC; return NORETURN_DIRECTIVE;
+\.common TC; return COMMON_DIRECTIVE;
+\.abi_preserve_control TC; return ABI_PRESERVE_CONTROL_DIRECTIVE;
+\.abi_preserve TC; return ABI_PRESERVE_DIRECTIVE;
+\.blocksareclusters TC; return BLOCKSARECLUSTERS_DIRECTIVE;
+\.minperctamemory TC; return MINPERCTAMEMORY_DIRECTIVE;
+\.language TC; return LANGUAGE_DIRECTIVE;
+\.metadata_section TC; return METADATA_SECTION_DIRECTIVE;
+\.metadata_domain TC; return METADATA_DOMAIN_DIRECTIVE;
+\.metadata_index TC; return METADATA_INDEX_DIRECTIVE;
+\.metadata_label TC; return METADATA_LABEL_DIRECTIVE;
+\.metadata TC; return METADATA_DIRECTIVE;
 \.minnctapersm TC; return MINNCTAPERSM_DIRECTIVE;
 \.param  TC; return PARAM_DIRECTIVE;
 \.pragma TC; return PRAGMA_DIRECTIVE;
@@ -669,7 +683,7 @@ breakaddr  TC; yylval->int_value = BREAKADDR_OP; return OPCODE;
 \n        TC; 
 }
 
-<INITIAL>{
+<INITIAL,IN_FUNC_DECL>{
 "\""  BEGIN(IN_STRING);
 }
 <IN_STRING>{
