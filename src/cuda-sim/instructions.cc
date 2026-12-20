@@ -1786,6 +1786,40 @@ std::pair<unsigned, unsigned> ptx_thread_info::cta_barrier_operands(
   return {barrier, get_operand_value(count, count, U32_TYPE, this, 1).u32};
 }
 
+unsigned ptx_thread_info::bar_warp_mask(const ptx_instruction &inst) {
+  const auto &mask = inst.dst();
+  return get_operand_value(mask, mask, U32_TYPE, this, 1).u32;
+}
+
+void bar_warp_impl(const ptx_instruction *pI, ptx_thread_info *thread) {
+  // bar.warp.sync membermask: warp-local synchronization. The SIMT stack
+  // (simt_stack::reconverge_barrier) holds every lane in membermask at the
+  // instruction until all non-exited member lanes have arrived with the
+  // same membermask, so by the time a lane executes this handler the
+  // participating lanes are reconverged and prior memory accesses by those
+  // lanes are visible. This handler only validates the form; executing
+  // with the executing lane outside membermask is undefined in PTX, so it
+  // fails closed instead of silently passing as the old NOP mapping did.
+  if (pI->barrier_op() != SYNC_OPTION || pI->get_num_operands() != 1) {
+    fprintf(stderr,
+            "bar.warp: only bar.warp.sync with one membermask operand is "
+            "supported\n");
+    abort();
+  }
+  const unsigned mask = thread->bar_warp_mask(*pI);
+  const unsigned warp_size =
+      thread->get_core() ? thread->get_core()->get_warp_size() : 32;
+  const unsigned lane = thread->get_hw_tid() % warp_size;
+  if ((warp_size < 32 && (mask >> warp_size) != 0) ||
+      !(mask & (1u << lane))) {
+    fprintf(stderr,
+            "bar.warp.sync: executing lane %u is not in membermask "
+            "0x%08x\n",
+            lane, mask);
+    abort();
+  }
+}
+
 void bar_impl(const ptx_instruction *pIin, ptx_thread_info *thread) {
   ptx_instruction *pI = const_cast<ptx_instruction *>(pIin);
   const auto &options = pI->get_options();

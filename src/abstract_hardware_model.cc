@@ -1149,13 +1149,33 @@ void simt_stack::reconverge_barrier(const simt_mask_t &thread_done,
     const auto sync_at = [this](address_type pc) -> const ptx_instruction * {
       const auto *inst = m_gpu->gpgpu_ctx->pc_to_instruction(pc);
       if (!inst) return nullptr;
+      if (inst->get_opcode() == BAR_WARP_OP)
+        return inst->bar_type == SYNC ? inst : nullptr;
       return inst->get_opcode() == BAR_OP &&
                      (inst->bar_type == SYNC || inst->bar_type == ARRIVE) &&
                      !inst->cluster_barrier ? inst : nullptr;
     };
     const auto *top = sync_at(m_stack.back().m_pc);
     if (!top) return;
-    const simt_mask_t required = ~thread_done;
+    const bool warp_barrier = top->get_opcode() == BAR_WARP_OP;
+    // bar.warp.sync synchronizes only the lanes in its membermask, and
+    // only with lanes executing bar.warp.sync with the same membermask
+    // value; a CTA barrier requires every non-exited lane. The group is
+    // taken from a lane in the top fragment, which is the fragment about
+    // to execute. Exited member lanes count as arrived, so they are not
+    // required. Lanes outside the membermask are never required and keep
+    // their own continuations below.
+    unsigned membermask = 0;
+    simt_mask_t required = ~thread_done;
+    if (warp_barrier) {
+      unsigned lane = 0;
+      while (!m_stack.back().m_active_mask.test(lane)) ++lane;
+      membermask = threads[lane]->bar_warp_mask(*top);
+      required.reset();
+      for (unsigned i = 0; i < m_warp_size; ++i)
+        if ((membermask & (1u << i)) && !thread_done.test(i))
+          required.set(i);
+    }
 
     std::map<address_type, simt_mask_t> sites;
     simt_mask_t waiting;
@@ -1163,7 +1183,9 @@ void simt_stack::reconverge_barrier(const simt_mask_t &thread_done,
       if (!required.test(lane)) continue;
       const auto *inst = sync_at(next_pc[lane]);
       if (inst && inst->get_opcode() == top->get_opcode() &&
-          threads[lane]->predicate_allows(*inst)) {
+          threads[lane]->predicate_allows(*inst) &&
+          (!warp_barrier ||
+           threads[lane]->bar_warp_mask(*inst) == membermask)) {
         sites[next_pc[lane]].set(lane);
         waiting.set(lane);
       }
@@ -1289,19 +1311,25 @@ void simt_stack::reconverge_barrier(const simt_mask_t &thread_done,
 
     // Issue each static instruction before any continuation. Only the last
     // issue for a named barrier registers the warp with the CTA barrier unit.
+    // A warp barrier registers nothing with the CTA barrier unit, so its
+    // issues are always fragments.
     std::set<std::pair<unsigned, unsigned>> arrivals;
     for (const auto &[pc, lanes] : sites) {
       const auto *inst = sync_at(pc);
       unsigned lane = 0;
       while (!lanes.test(lane)) ++lane;
-      const auto resource = threads[lane]->cta_barrier_operands(*inst);
       simt_stack_entry issue;
       issue.m_pc = pc;
       issue.m_recvg_pc = pc + inst->inst_size();
       issue.m_active_mask = lanes;
-      issue.m_type = arrivals.insert(resource).second
-                         ? STACK_ENTRY_TYPE_BARRIER_ARRIVAL
-                         : STACK_ENTRY_TYPE_BARRIER_FRAGMENT;
+      if (warp_barrier) {
+        issue.m_type = STACK_ENTRY_TYPE_BARRIER_FRAGMENT;
+      } else {
+        const auto resource = threads[lane]->cta_barrier_operands(*inst);
+        issue.m_type = arrivals.insert(resource).second
+                           ? STACK_ENTRY_TYPE_BARRIER_ARRIVAL
+                           : STACK_ENTRY_TYPE_BARRIER_FRAGMENT;
+      }
       m_stack.push_back(issue);
     }
     return;

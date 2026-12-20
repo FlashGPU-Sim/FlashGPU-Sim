@@ -1404,6 +1404,7 @@ inst_class_t classify_inst(const ptx_instruction *inst) {
   case SST_OP:
   case PMEVENT_OP:
   case BAR_OP:
+  case BAR_WARP_OP:
   case MBAR_OP:
   case MEMBAR_OP:
   case FENCE_OP:
@@ -2521,7 +2522,8 @@ bool is_memory_like(inst_class_t cls) {
 }
 
 bool is_barrier_inst(const sched_inst_t &inst) {
-  return inst.inst != NULL && inst.inst->get_opcode() == BAR_OP;
+  return inst.inst != NULL && (inst.inst->get_opcode() == BAR_OP ||
+                               inst.inst->get_opcode() == BAR_WARP_OP);
 }
 
 bool is_barrier_sensitive(const sched_inst_t &inst) {
