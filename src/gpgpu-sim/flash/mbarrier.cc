@@ -494,6 +494,39 @@ void inject_remote_mbar(shader_core_ctx *shader, unsigned src_cid,
 }
 } // namespace
 
+namespace flash_gpgpu_sim {
+void complete_tx_for_red_async(ptx_thread_info *thread, uint64_t raw_addr,
+                               uint32_t bytes) {
+  auto *core = dynamic_cast<shader_core_ctx *>(thread->get_core());
+  if (!core || bytes == 0) abort();
+  unsigned owner = thread->get_hw_sid();
+  addr_t offset = static_cast<uint32_t>(raw_addr);
+  if (decode_shared_generic(raw_addr, &owner, &offset)) {
+  } else if (raw_addr >= SHARED_MEM_SIZE_MAX &&
+             raw_addr / SHARED_MEM_SIZE_MAX <=
+                 core->get_config()->num_shader()) {
+    owner = static_cast<unsigned>(raw_addr / SHARED_MEM_SIZE_MAX - 1);
+    offset = raw_addr % SHARED_MEM_SIZE_MAX;
+  }
+  if (owner == thread->get_hw_sid()) {
+    core->try_complete_cluster_peer_mbarrier(
+        thread->get_hw_ctaid(), static_cast<uint32_t>(offset), bytes);
+    return;
+  }
+  tb_cluster_target_t tgt;
+  if (!resolve_tb_cluster_owner_sm(core, thread->get_hw_ctaid(), owner,
+                                   &tgt)) {
+    abort_tb_cluster_dead_owner(owner, thread->get_hw_sid(),
+                                thread->get_hw_ctaid(), raw_addr);
+    return;
+  }
+  const unsigned src_cid = core->get_config()->sid_to_cid(core->get_sid());
+  inject_remote_mbar(core, src_cid, tgt.local_sm, tgt.cta_slot,
+                     static_cast<uint32_t>(offset),
+                     cluster_mbar_op::COMPLETE_TX, bytes);
+}
+} // namespace flash_gpgpu_sim
+
 void handle_mbarrier_inst(const ptx_instruction *pIin,
                           ptx_thread_info *thread) {
   ptx_instruction *pI = const_cast<ptx_instruction *>(pIin);
@@ -650,11 +683,9 @@ void handle_mbarrier_inst(const ptx_instruction *pIin,
         ctaid, hw_tid, laneid, addr, expected_count);
   } else if (bar_op == TRY_WAIT_OPTION) {
 
-    assert(pI->parity_op() && "Only support parity op of mbarrier.try_wait");
-
     assert((pI->get_num_operands() == 3 || pI->get_num_operands() == 4) &&
-           "mbarrier.try_wait expects predicate, address, parity, and optional "
-           "suspendTimeHint");
+           "mbarrier.try_wait expects predicate, address, parityOrState, and "
+           "optional suspendTimeHint");
 
     const operand_info &addr_op = pI->src1();
     const operand_info &parity_op = pI->src2();
@@ -672,7 +703,17 @@ void handle_mbarrier_inst(const ptx_instruction *pIin,
       assert(is_shared_level(&addr32) && "Only support shared mbarrier");
       raw_addr = addr32;
     }
-    auto parity = get_u32_value(parity_op) & 1;
+    // The parity form carries a u32 parity; the state-token form carries
+    // the u64 phase token returned by arrive, whose bit 0 is the parity
+    // of the phase it names (mirrors mbarrier.test_wait).
+    const uint32_t parity =
+        pI->parity_op()
+            ? (get_u32_value(parity_op) & 1)
+            : (static_cast<uint32_t>(
+                   thread->get_operand_value(parity_op, parity_op, U64_TYPE,
+                                             thread, 0)
+                       .u64) &
+               1);
     const bool has_time_hint = pI->get_num_operands() == 4;
     const uint32_t time_hint_ns = has_time_hint ? get_u32_value(pI->src3()) : 0;
 

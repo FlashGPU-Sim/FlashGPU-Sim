@@ -96,6 +96,9 @@ struct dsm_lane_op_t {
   const ptx_instruction *pI = nullptr;
   unsigned type = 0;
   unsigned lane = 0;
+  // False for timing-only identity fabric ops (cluster red): the PTX
+  // callback performs the functional RMW, so it must not be suppressed.
+  bool fabric_performs_rmw = true;
 };
 
 } // namespace flash_gpgpu_sim

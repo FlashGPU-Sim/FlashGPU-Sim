@@ -10,6 +10,9 @@ sources = [
   "host_checks/ptx_integer_literal_test.cc",
   # Portable integration tests.
   "integration/leading_bit_test.cu",
+  "integration/ptx_red_test.cu",
+  "integration/ptx_mbarrier_test_wait_test.cu",
+  "integration/ptx_bf16_arith_test.cu",
   "integration/address_operand_test.cu",
   "integration/vector_operand_test.cu",
   "integration/vector_modifier_order_test.cu",

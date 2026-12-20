@@ -9,7 +9,7 @@
 //
 // Naming: physical packing is m SMs per GPC by n GPCs. TB cluster size is a
 // launch attribute. SM120_RTX5090 is 170x1 with DSM off, so multi-SM cases
-// skip there. SM90_H200 is the shipped config that can run them.
+// skip there. SM90_H100 and SM90_H200 are shipped configs that can run them.
 //
 // Every skip prints "WARNING: skipped Suite.Test: ..." on stdout and stderr
 // before GTEST_SKIP. GTEST's own [  SKIPPED ] line is easy to miss in a long
@@ -35,6 +35,10 @@ struct GpgpuSimTopology {
   bool dsm_enable = false;
   bool hetero_gpc = false;
   bool found_config = false;
+  // Modeled core clock from -gpgpu_clock_domains (MHz). This is the rate
+  // simulator cycles (clock64, event elapsed time) advance at; it can
+  // differ from the reported product boost clock (cudaDevAttrClockRate).
+  double core_clock_mhz = 0;
 };
 
 // Parse -gpgpu_n_clusters / -gpgpu_n_cores_per_cluster from gpgpusim.config.
@@ -68,6 +72,12 @@ inline GpgpuSimTopology read_gpgpusim_topology(
       unsigned v = 0;
       if (iss >> v) {
         topo.n_cores_per_cluster = v;
+      }
+    } else if (key == "-gpgpu_clock_domains") {
+      double core_mhz = 0;
+      char sep = 0;
+      if (iss >> core_mhz >> sep && sep == ':') {
+        topo.core_clock_mhz = core_mhz;
       }
     } else if (key == "-gpgpu_dsm_enable") {
       unsigned v = 0;
@@ -135,7 +145,7 @@ inline void warn_topology_skip(const std::string &msg) {
       std::ostringstream __skip;                                               \
       __skip << "Requires -gpgpu_n_cores_per_cluster >= " << (min_cores)       \
              << " (got " << __topo.n_cores_per_cluster                         \
-             << "). Use SM90_H200.";                            \
+             << "). Use a DSM-enabled config (e.g. SM90_H100).";                            \
       SKIP_WITH_REASON(__skip.str());                                          \
     }                                                                          \
   } while (0)
@@ -147,7 +157,7 @@ inline void warn_topology_skip(const std::string &msg) {
     if (__topo.found_config && !__topo.dsm_enable) {                           \
       std::ostringstream __skip;                                               \
       __skip << "Requires -gpgpu_dsm_enable 1. "                               \
-                "Use SM90_H200.";                                   \
+                "Use a DSM-enabled config (e.g. SM90_H100).";                                   \
       SKIP_WITH_REASON(__skip.str());                                          \
     }                                                                          \
   } while (0)
@@ -159,7 +169,7 @@ inline void warn_topology_skip(const std::string &msg) {
     const auto __topo = ::flash_test::read_gpgpusim_topology();                \
     if (!__topo.hetero_gpc) {                                                  \
       std::ostringstream __skip;                                               \
-      __skip << "Requires mixed -gpgpu_gpc_sms. Use SM90_H200 "     \
+      __skip << "Requires mixed -gpgpu_gpc_sms. Use a heterogeneous config (e.g. SM90_H100) "     \
                 "(found="                                                      \
              << __topo.found_config << " hetero=" << __topo.hetero_gpc         \
              << " sms=" << __topo.total_sms                                    \
@@ -177,7 +187,7 @@ inline void warn_topology_skip(const std::string &msg) {
       std::ostringstream __skip;                                               \
       __skip << "Requires -gpgpu_n_clusters >= " << (min_clusters)             \
              << " (got " << __topo.n_clusters                                  \
-             << "). Use SM90_H200.";                            \
+             << "). Use a DSM-enabled config (e.g. SM90_H100).";                            \
       SKIP_WITH_REASON(__skip.str());                                          \
     }                                                                          \
   } while (0)
