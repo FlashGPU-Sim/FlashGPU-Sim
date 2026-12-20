@@ -283,6 +283,11 @@ class ptx_recognizer;
 %token	TENSORMAP_OPTION;
 %token	READ_OPTION;
 %token	BULK_GROUP_OPTION;
+%token	MMIO_OPTION;
+%token	CP_MASK_OPTION;
+%token	MULTIMEM_OPTION;
+%token	BULK_OPTION;
+%token	REDUCE_OPTION;
 %token	CLUSTER_OPTION;
 %token	MULTICAST_CLUSTER_OPTION;
 %token	INVAL_OPTION;
@@ -735,6 +740,11 @@ option: type_spec
 	| TENSORMAP_OPTION { recognizer->add_option(TENSORMAP_OPTION); }
 	| READ_OPTION { recognizer->add_option(READ_OPTION); }
 	| BULK_GROUP_OPTION { recognizer->add_option(BULK_GROUP_OPTION); }
+	| MMIO_OPTION { recognizer->add_option(MMIO_OPTION); }
+	| CP_MASK_OPTION { recognizer->add_option(CP_MASK_OPTION); }
+	| MULTIMEM_OPTION { recognizer->add_option(MULTIMEM_OPTION); }
+	| BULK_OPTION { recognizer->add_option(BULK_OPTION); }
+	| REDUCE_OPTION { recognizer->add_option(REDUCE_OPTION); }
 	| CLUSTER_OPTION { recognizer->add_option(CLUSTER_OPTION); }
 	| MULTICAST_CLUSTER_OPTION { recognizer->add_option(MULTICAST_CLUSTER_OPTION); }
 	| INVAL_OPTION { recognizer->add_option(INVAL_OPTION); }
