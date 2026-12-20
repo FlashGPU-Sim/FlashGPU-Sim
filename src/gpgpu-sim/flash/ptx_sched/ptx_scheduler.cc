@@ -1440,6 +1440,7 @@ inst_class_t classify_inst(const ptx_instruction *inst) {
   case BREV_OP:
   case CLZ_OP:
   case CNOT_OP:
+  case CREATEPOLICY_OP:
   case CVTA_OP:
   case DP4A_OP:
   case ISSPACEP_OP:

@@ -1417,6 +1417,10 @@ ptx_instruction::ptx_instruction(
   m_geom_spec = 0;
   m_vector_spec = 0;
   m_atomic_spec = 0;
+  m_noftz = false;
+  m_createpolicy_kind = -1;
+  m_createpolicy_primary = 7;
+  m_createpolicy_secondary = 7;
   m_membar_level = 0;
   m_inst_size = 8;  // bytes
   int rr = 0;
@@ -1684,7 +1688,61 @@ ptx_instruction::ptx_instruction(
         // fence.sc.* : sequential-consistency order; scope is a later option.
         break;
       case FTZ_OPTION:
+        if (opcode == ATOM_OP || opcode == RED_OP) {
+          printf(
+              "GPGPU-Sim PTX: ERROR ** atom/red .ftz is not supported "
+              "(only .noftz f32 add/min/max)\n");
+          fflush(stdout);
+          exit(1);
+        }
         break;
+      case NOFTZ_OPTION:
+        m_noftz = true;
+        break;
+      case FRACTIONAL_OPTION:
+      case RANGE_OPTION: {
+        const int kind = last_ptx_inst_option == RANGE_OPTION ? 1 : 0;
+        if (opcode != CREATEPOLICY_OP || m_createpolicy_kind != -1) {
+          printf(
+              "GPGPU-Sim PTX: ERROR ** .fractional/.range is only valid "
+              "once, on createpolicy\n");
+          fflush(stdout);
+          exit(1);
+        }
+        m_createpolicy_kind = kind;
+        break;
+      }
+      case EVICT_NORMAL_OPTION:
+      case EVICT_FIRST_OPTION:
+      case EVICT_LAST_OPTION:
+      case EVICT_UNCHANGED_OPTION:
+      case EVICT_NO_ALLOCATE_OPTION: {
+        if (opcode != CREATEPOLICY_OP) {
+          printf(
+              "GPGPU-Sim PTX: ERROR ** .L2::evict_* is only valid on "
+              "createpolicy\n");
+          fflush(stdout);
+          exit(1);
+        }
+        const unsigned priority =
+            last_ptx_inst_option == EVICT_NORMAL_OPTION    ? 0
+            : last_ptx_inst_option == EVICT_FIRST_OPTION   ? 1
+            : last_ptx_inst_option == EVICT_LAST_OPTION    ? 2
+            : last_ptx_inst_option == EVICT_UNCHANGED_OPTION ? 3
+                                                             : 4;
+        if (m_createpolicy_primary == 7) {
+          m_createpolicy_primary = priority;
+        } else if (m_createpolicy_secondary == 7) {
+          m_createpolicy_secondary = priority;
+        } else {
+          printf(
+              "GPGPU-Sim PTX: ERROR ** createpolicy takes at most two "
+              "eviction priorities\n");
+          fflush(stdout);
+          exit(1);
+        }
+        break;
+      }
       case EXIT_OPTION:
         m_exit = true;
         break;
@@ -1809,6 +1867,44 @@ ptx_instruction::ptx_instruction(
     }
   }
   m_scalar_type = scalar_type;
+
+  // Fail closed outside the supported createpolicy / atom / red subset
+  // instead of silently dropping a modifier that changes semantics.
+  {
+    auto reject = [&](const char *what) {
+      printf("GPGPU-Sim PTX: ERROR ** unsupported %s\n", what);
+      fflush(stdout);
+      exit(1);
+    };
+    const int scalar = m_scalar_type.empty() ? -1 : m_scalar_type.front();
+    if (opcode == CREATEPOLICY_OP) {
+      if (m_createpolicy_kind < 0 || m_createpolicy_primary == 7 ||
+          scalar != B64_TYPE || m_noftz || m_vector_spec != 0) {
+        reject("createpolicy form (need .fractional/.range, an "
+               ".L2::evict_* priority, and .b64)");
+      }
+      const size_t want = m_createpolicy_kind == 0 ? 2 : 4;
+      if (m_operands.size() != want) {
+        reject("createpolicy operand count");
+      }
+    }
+    if (m_noftz && opcode != ATOM_OP && opcode != RED_OP) {
+      reject(".noftz outside atom/red");
+    }
+    if (opcode == ATOM_OP || opcode == RED_OP) {
+      const bool f32_rmw = scalar == F32_TYPE &&
+                           (m_atomic_spec == ATOMIC_ADD ||
+                            m_atomic_spec == ATOMIC_MIN ||
+                            m_atomic_spec == ATOMIC_MAX);
+      if (m_noftz && !f32_rmw) {
+        reject("atom/red .noftz form (only f32 add/min/max)");
+      }
+      if (m_vector_spec != 0 &&
+          !(m_vector_spec == V2_TYPE && f32_rmw)) {
+        reject("vector atom/red form (only .v2.f32 add/min/max)");
+      }
+    }
+  }
 
   /**
    * TMA instructions has no scalar type. Make it b64 by default.

@@ -143,6 +143,7 @@ callp   TC; BEGIN(NOT_OPCODE); yylval->int_value = CALLP_OP; return OPCODE;
 clz	TC; yylval->int_value = CLZ_OP; return OPCODE;
 cnot	TC; yylval->int_value = CNOT_OP; return OPCODE;
 cos	TC; yylval->int_value = COS_OP; return OPCODE;
+createpolicy	TC; yylval->int_value = CREATEPOLICY_OP; return OPCODE;
 cvt	TC; yylval->int_value = CVT_OP; return OPCODE;
 cvta	TC; yylval->int_value = CVTA_OP; return OPCODE;
 div	TC; yylval->int_value = DIV_OP; return OPCODE;
@@ -464,6 +465,9 @@ breakaddr  TC; yylval->int_value = BREAKADDR_OP; return OPCODE;
 \.rp	TC; return RP_OPTION;
 
 \.ftz	TC; return FTZ_OPTION;
+\.noftz	TC; return NOFTZ_OPTION;
+\.fractional	TC; return FRACTIONAL_OPTION;
+\.range	TC; return RANGE_OPTION;
 
 \.neg	TC; return NEG_OPTION;
 
@@ -566,6 +570,11 @@ breakaddr  TC; yylval->int_value = BREAKADDR_OP; return OPCODE;
 \.relaxed TC; return RELAXED_OPTION;
 \.acquire TC; return ACQUIRE_OPTION;
 \.gpu TC; return GPU_OPTION;
+\.L2::evict_normal TC; return EVICT_NORMAL_OPTION;
+\.L2::evict_first TC; return EVICT_FIRST_OPTION;
+\.L2::evict_last TC; return EVICT_LAST_OPTION;
+\.L2::evict_unchanged TC; return EVICT_UNCHANGED_OPTION;
+\.L2::evict_no_allocate TC; return EVICT_NO_ALLOCATE_OPTION;
 \.L2::128B TC; return L2_OPTION;
 \.L2::cache_hint TC; return L2_CACHE_HINT_OPTION;
 \.L2 TC; return L2_OPTION;
