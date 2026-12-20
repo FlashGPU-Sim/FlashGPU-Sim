@@ -184,6 +184,7 @@ ptx_thread_info::ptx_thread_info(kernel_info_t &kernel) : m_kernel(kernel) {
   m_last_was_call = false;
   m_enable_debug_trace = false;
   m_local_mem_stack_pointer = 0;
+  m_dynamic_stack_end = 0;
   m_gpu = NULL;
   m_last_set_operand_value = ptx_reg_t();
 }
@@ -513,6 +514,53 @@ static void print_reg(std::string name, ptx_reg_t value, symbol_table *symtab) {
   print_reg(stdout, name, value, symtab);
 }
 
+unsigned ptx_thread_info::dynamic_stack_end() const {
+  unsigned framesize = m_func_info ? m_func_info->local_mem_framesize() : 0;
+  return m_dynamic_stack_end > framesize ? m_dynamic_stack_end : framesize;
+}
+
+unsigned ptx_thread_info::alloca_local(unsigned long long size,
+                                       unsigned align) {
+  if (align == 0) align = 1;
+  if ((align & (align - 1)) != 0 || align > (1u << 23)) {
+    printf("GPGPU-Sim PTX: ERROR ** alloca alignment %u is not a power "
+           "of two up to 2^23\n",
+           align);
+    abort();
+  }
+  unsigned long long end = dynamic_stack_end();
+  unsigned long long aligned = (end + align - 1) & ~(align - 1ULL);
+  unsigned long long new_end = aligned + size;
+  // The per-thread local window is LOCAL_MEM_SIZE_MAX bytes; a frame
+  // that already exceeds it keeps its static extent but cannot grow.
+  unsigned long long bound = LOCAL_MEM_SIZE_MAX;
+  unsigned long long frame_extent =
+      static_cast<unsigned long long>(m_local_mem_stack_pointer) +
+      (m_func_info ? m_func_info->local_mem_framesize() : 0);
+  if (frame_extent > bound) bound = frame_extent;
+  if (new_end < aligned ||
+      static_cast<unsigned long long>(m_local_mem_stack_pointer) + new_end >
+          bound) {
+    printf("GPGPU-Sim PTX: ERROR ** alloca of %llu bytes exceeds the "
+           "per-thread local memory window\n",
+           size);
+    abort();
+  }
+  m_dynamic_stack_end = static_cast<unsigned>(new_end);
+  return static_cast<unsigned>(aligned);
+}
+
+void ptx_thread_info::stackrestore_local(unsigned saved) {
+  unsigned framesize = m_func_info ? m_func_info->local_mem_framesize() : 0;
+  if (saved < framesize) {
+    printf("GPGPU-Sim PTX: ERROR ** stackrestore to %u would deallocate "
+           "static frame locals (framesize %u)\n",
+           saved, framesize);
+    abort();
+  }
+  m_dynamic_stack_end = saved;
+}
+
 void ptx_thread_info::callstack_push(unsigned pc, unsigned rpc,
                                      const symbol *return_var_src,
                                      const symbol *return_var_dst,
@@ -526,7 +574,12 @@ void ptx_thread_info::callstack_push(unsigned pc, unsigned rpc,
   m_regs.push_back(reg_map_t());
   m_debug_trace_regs_modified.push_back(reg_map_t());
   m_debug_trace_regs_read.push_back(reg_map_t());
-  m_local_mem_stack_pointer += m_func_info->local_mem_framesize();
+  // The callee frame starts past the caller's static frame and any
+  // live alloca region, so neither can be clobbered by the call.
+  m_callstack.back().m_dynamic_stack_end = dynamic_stack_end();
+  m_callstack.back().m_frame_advance = dynamic_stack_end();
+  m_local_mem_stack_pointer += m_callstack.back().m_frame_advance;
+  m_dynamic_stack_end = 0;
 }
 
 // ptxplus version of callstack_push.
@@ -543,7 +596,10 @@ void ptx_thread_info::callstack_push_plus(unsigned pc, unsigned rpc,
   // m_regs.push_back( reg_map_t() );
   // m_debug_trace_regs_modified.push_back( reg_map_t() );
   // m_debug_trace_regs_read.push_back( reg_map_t() );
-  m_local_mem_stack_pointer += m_func_info->local_mem_framesize();
+  m_callstack.back().m_dynamic_stack_end = dynamic_stack_end();
+  m_callstack.back().m_frame_advance = dynamic_stack_end();
+  m_local_mem_stack_pointer += m_callstack.back().m_frame_advance;
+  m_dynamic_stack_end = 0;
 }
 
 bool ptx_thread_info::callstack_pop() {
@@ -566,8 +622,12 @@ bool ptx_thread_info::callstack_pop() {
   m_RPC = m_callstack.back().m_RPC;
   m_func_info = m_callstack.back().m_func_info;
   if (m_func_info) {
-    assert(m_local_mem_stack_pointer >= m_func_info->local_mem_framesize());
-    m_local_mem_stack_pointer -= m_func_info->local_mem_framesize();
+    // Undo exactly the advance recorded at the call, which also
+    // deallocates the callee's alloca region on function exit, and
+    // restore the caller's dynamic stack end.
+    assert(m_local_mem_stack_pointer >= m_callstack.back().m_frame_advance);
+    m_local_mem_stack_pointer -= m_callstack.back().m_frame_advance;
+    m_dynamic_stack_end = m_callstack.back().m_dynamic_stack_end;
   }
   m_callstack.pop_back();
   m_regs.pop_back();
@@ -601,8 +661,12 @@ bool ptx_thread_info::callstack_pop_plus() {
   m_RPC = m_callstack.back().m_RPC;
   m_func_info = m_callstack.back().m_func_info;
   if (m_func_info) {
-    assert(m_local_mem_stack_pointer >= m_func_info->local_mem_framesize());
-    m_local_mem_stack_pointer -= m_func_info->local_mem_framesize();
+    // Undo exactly the advance recorded at the call, which also
+    // deallocates the callee's alloca region on function exit, and
+    // restore the caller's dynamic stack end.
+    assert(m_local_mem_stack_pointer >= m_callstack.back().m_frame_advance);
+    m_local_mem_stack_pointer -= m_callstack.back().m_frame_advance;
+    m_dynamic_stack_end = m_callstack.back().m_dynamic_stack_end;
   }
   m_callstack.pop_back();
   // m_regs.pop_back();
