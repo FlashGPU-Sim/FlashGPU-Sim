@@ -205,6 +205,16 @@ unsigned long long ptx_thread_info::get_builtin_u64(int builtin_id,
     case CLOCK64_REG:
       // Return full 64-bit cycle counter for %clock64 special register
       return m_gpu->gpu_sim_cycle + m_gpu->gpu_tot_sim_cycle;
+    case PM64_REG:
+      // Performance counters are not modeled; no events are counted.
+      return 0;
+    case CURRENT_GRAPH_EXEC_REG:
+      // Kernels do not execute as part of a device graph here.
+      return 0;
+    case PERCTA_MEMORY_OFFSET_REG:
+      // No per-CTA global memory region is allocated (the size
+      // register likewise reads 0, as on a driver without support).
+      return 0;
     case GLOBALTIMER_REG: {
       const unsigned long long cycles =
           m_gpu->gpu_sim_cycle + m_gpu->gpu_tot_sim_cycle;
@@ -225,6 +235,9 @@ unsigned ptx_thread_info::get_builtin(int builtin_id, unsigned dim_mod) {
   switch ((builtin_id & 0xFFFF)) {
     case CLOCK_REG:
       return (unsigned)(m_gpu->gpu_sim_cycle + m_gpu->gpu_tot_sim_cycle);
+    case CLOCK_HI_REG:
+      return (unsigned)((m_gpu->gpu_sim_cycle + m_gpu->gpu_tot_sim_cycle) >>
+                        32);
     case CLOCK64_REG:
       // Return lower 32 bits of 64-bit cycle counter
       // For full 64-bit value, use get_builtin_u64()
@@ -310,7 +323,22 @@ unsigned ptx_thread_info::get_builtin(int builtin_id, unsigned dim_mod) {
       feature_not_implemented("%nwarpid");
       return 0;
     case PM_REG:
-      feature_not_implemented("%pm");
+    case PM64_REG:
+      // Performance counters are not modeled; no events are counted.
+      return 0;
+    case RESERVED_SMEM_OFFSET_REG:
+      // No reserved shared-memory carve-out is modeled, so begin, end,
+      // cap, and the indexed offsets all read 0.
+      return 0;
+    case CURRENT_GRAPH_EXEC_REG:
+    case PERCTA_MEMORY_OFFSET_REG:
+    case PERCTA_MEMORY_SIZE_REG:
+      return 0;
+    case LOCALITY_DOMAIN_ID_REG:
+      // A single locality domain is modeled.
+      return 0;
+    case LOCALITY_DOMAIN_SUPPLEMENTAL_SM_REG:
+      // Every SM belongs to the guaranteed minimum set.
       return 0;
     case SMID_REG:
       return m_hw_sid;
