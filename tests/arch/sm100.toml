@@ -8,6 +8,7 @@ sources = [
   "host_checks/ptx_tensor_coords_test.cc",
   "unit/ptx_control_predecode_test.cc",
   "host_checks/ptx_integer_literal_test.cc",
+  "host_checks/cuda_graph_stream_graphics_remainder_test.cc",
   # Portable integration tests.
   "integration/leading_bit_test.cu",
   "integration/address_operand_test.cu",
