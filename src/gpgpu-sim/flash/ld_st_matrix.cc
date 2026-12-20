@@ -33,6 +33,165 @@ static LdMatrixShapeSpec get_shape_spec(int matrix_shape) {
   }
 }
 
+
+// ldmatrix .m8n16 / .m16n16 (PTX ISA 9.5): 8-bit destination elements,
+// optionally expanded from packed 6-bit/4-bit source rows.
+//   ldmatrix.sync.aligned.m8n16.x{1,2,4}{.ss}.b8x16.{b6x16_p32,b4x16_p64}
+//   ldmatrix.sync.aligned.m8n16.x{1,2,4}{.ss}.s8.s4
+//   ldmatrix.sync.aligned.m16n16.x{1,2}.trans{.ss}.b8
+//   ldmatrix.sync.aligned.m16n16.x{1,2}.trans{.ss}.b8x16.{b6x16_p32,b4x16_p64}
+// A group of four consecutive lanes loads one 16-element row: lane%4
+// selects four consecutive columns.  For .m8n16 the group index
+// (lane/4) is the row and each matrix takes one destination register.
+// For .m16n16 each lane loads two rows, group and group+8, into two
+// destination registers per matrix.  Row addresses come from lanes
+// matrix*rows + row (8 lanes per .m8n16 matrix, 16 per .m16n16).
+// .trans (mandatory for .m16n16) loads the matrix column-major: the
+// fragment element (row, col) is read from source row col, element
+// index row.  Packed source rows are little-endian contiguous:
+// .b6x16_p32 is 16 6-bit elements in a 16-byte row, .b4x16_p64 is 16
+// nibbles in a 16-byte row, and .s4 is 16 signed nibbles in 8 bytes,
+// sign-extended to .s8.
+static bool handle_ldmatrix_wide_inst(const ptx_instruction *pI, core_t *core,
+                                      warp_inst_t &inst, bool is_load) {
+  int shape = -1;
+  for (auto option : pI->get_options()) {
+    if (option == M8N16_OPTION || option == M16N16_OPTION) shape = option;
+  }
+  if (shape == -1) return false;
+  // Warp-collective: the functional executor calls this once per active
+  // lane, but the handler computes every lane's fragment.  Run it only
+  // for the first active lane; re-running would read address registers
+  // that register allocation may have reused for the destination.
+  for (unsigned lane = 0; lane < core->get_warp_size(); lane++) {
+    if (inst.active(lane)) {
+      if (inst.current_lane() != lane) return true;
+      break;
+    }
+  }
+  auto fail = [&](const char *what) {
+    fprintf(stderr, "ldmatrix: unsupported %s in %s\n", what,
+            pI->to_string().c_str());
+    fflush(stderr);
+    abort();
+  };
+  if (!is_load) fail("stmatrix .m8n16/.m16n16 shape");
+
+  bool is_sync = false, is_aligned = false, is_transpose = false;
+  bool dst_b8x16 = false;
+  int src_fmt = -1;  // 6 = b6x16_p32, 4 = b4x16_p64
+  int num_matrixs = -1;
+  for (auto option : pI->get_options()) {
+    switch (option) {
+    case SYNC_OPTION: is_sync = true; break;
+    case ALIGNED_OPTION: is_aligned = true; break;
+    case TRANS_OPTION: is_transpose = true; break;
+    case M8N16_OPTION:
+    case M16N16_OPTION: break;
+    case X1_OPTION: num_matrixs = 1; break;
+    case X2_OPTION: num_matrixs = 2; break;
+    case X4_OPTION: num_matrixs = 4; break;
+    case TCGEN05_B8X16_OPTION: dst_b8x16 = true; break;
+    case TCGEN05_B6X16_P32_OPTION: src_fmt = 6; break;
+    case TCGEN05_B4X16_P64_OPTION: src_fmt = 4; break;
+    case CTA_OPTION: break;
+    default:
+      // Scalar type tokens can also appear in the option list.
+      if (option != B8_TYPE && option != S8_TYPE && option != S4_TYPE)
+        fail("option");
+      break;
+    }
+  }
+  if (!is_sync || !is_aligned) fail("form without .sync.aligned");
+  if (num_matrixs == -1) fail("form without .x1/.x2/.x4");
+  const bool m16 = shape == M16N16_OPTION;
+  if (m16 && !is_transpose) fail(".m16n16 form without .trans");
+  if (!m16 && is_transpose) fail(".m8n16.trans form");
+  if (m16 && num_matrixs > 2) fail(".m16n16.x4 form");
+
+  const std::list<int> scalar_type_list = pI->get_scalar_type();
+  std::vector<int> scalar_types(scalar_type_list.begin(),
+                                scalar_type_list.end());
+  const bool packed = dst_b8x16 && src_fmt != -1;
+  const bool s8_s4 = scalar_types.size() == 2 &&
+                     scalar_types[0] == S8_TYPE && scalar_types[1] == S4_TYPE;
+  const bool plain_b8 = scalar_types.size() == 1 &&
+                        scalar_types[0] == B8_TYPE;
+  if (packed && !scalar_types.empty()) fail("dst_fmt/src_fmt with scalar type");
+  if (dst_b8x16 != (src_fmt != -1)) fail("dst_fmt/src_fmt pairing");
+  if (!packed && !s8_s4 && !plain_b8) fail("element format");
+  if (s8_s4 && m16) fail(".m16n16.s8.s4 form");
+  if (plain_b8 && !m16) fail(".m8n8/.m8n16 plain .b8 form");
+
+  const int rows = m16 ? 16 : 8;
+  const int regs_per_matrix = m16 ? 2 : 1;
+  const int num_regs = num_matrixs * regs_per_matrix;
+  if (pI->get_num_operands() != 2) fail("operand count");
+  if (static_cast<int>(pI->dst().get_vect_nelem()) != num_regs)
+    fail("destination register count");
+
+  inst.space.set_type(shared_space);
+  int tid_lane0 = ((core->get_gpu()->is_functional_sim() || inst.empty())
+                      ? inst.warp_id_func()
+                                                        : inst.warp_id()) *
+                  core->get_warp_size();
+  auto get_u32_value = [](ptx_thread_info *thread, const operand_info &op) {
+    return thread->get_operand_value(op, op, U32_TYPE, thread, 0).u32;
+  };
+
+  // Fetch one destination byte: fragment element (row, col) of matrix.
+  auto fetch = [&](int matrix, int row, int col) -> uint32_t {
+    const int source_row = is_transpose ? col : row;
+    const int element = is_transpose ? row : col;
+    auto address_thread =
+        core->get_thread_info()[tid_lane0 + matrix * rows + source_row];
+    const uint32_t base = get_u32_value(address_thread, pI->src1());
+    auto *smem = core->get_thread_info()[tid_lane0]->m_shared_mem;
+    if (plain_b8) {
+      uint8_t byte = 0;
+      smem->read(base + element, 1, reinterpret_cast<char *>(&byte));
+      return byte;
+    }
+    if (s8_s4) {
+      uint8_t byte = 0;
+      smem->read(base + element / 2, 1, reinterpret_cast<char *>(&byte));
+      int nibble = (byte >> (4 * (element % 2))) & 0xf;
+      if (nibble & 0x8) nibble -= 0x10;
+      return static_cast<uint32_t>(nibble) & 0xff;
+    }
+    // Packed 6-bit/4-bit elements, little-endian contiguous in a
+    // 16-byte source row; the padding bits are ignored.
+    uint8_t row_bytes[16] = {};
+    smem->read(base, 16, reinterpret_cast<char *>(row_bytes));
+    const int bit = src_fmt * element;
+    uint32_t value = 0;
+    for (int b = 0; b < src_fmt; b++) {
+      const int pos = bit + b;
+      value |= static_cast<uint32_t>((row_bytes[pos / 8] >> (pos % 8)) & 1)
+               << b;
+    }
+    return value;
+  };
+
+  for (unsigned lane_id = 0; lane_id < core->get_warp_size(); lane_id++) {
+    auto thread = core->get_thread_info()[tid_lane0 + lane_id];
+    const int group = lane_id / 4;
+    const int col_base = (lane_id % 4) * 4;
+    ptx_reg_t result_regs[4] = {};
+    for (int matrix = 0; matrix < num_matrixs; matrix++) {
+      for (int half = 0; half < regs_per_matrix; half++) {
+        const int row = m16 ? group + 8 * half : group;
+        uint32_t packed_reg = 0;
+        for (int e = 0; e < 4; e++)
+          packed_reg |= fetch(matrix, row, col_base + e) << (8 * e);
+        result_regs[matrix * regs_per_matrix + half].u32 = packed_reg;
+      }
+    }
+    thread->set_vector_operand_values(pI->dst(), result_regs, num_regs);
+  }
+  return true;
+}
+
 // Common implementation for ldmatrix and stmatrix
 template <MatrixDirection Direction>
 static void handle_ld_st_matrix_inst_impl(const ptx_instruction *pI,
@@ -45,8 +204,11 @@ static void handle_ld_st_matrix_inst_impl(const ptx_instruction *pI,
   // the shared-memory LD/ST timing path.
   inst.space.set_type(shared_space);
 
+  if (handle_ldmatrix_wide_inst(pI, core, inst, is_load)) return;
+
   // We need the thread for DPRINTF.
-  int tid_lane0 = (core->get_gpu()->is_functional_sim() ? inst.warp_id_func()
+  int tid_lane0 = ((core->get_gpu()->is_functional_sim() || inst.empty())
+                      ? inst.warp_id_func()
                                                         : inst.warp_id()) *
                   core->get_warp_size();
   auto thread = core->get_thread_info()[tid_lane0];
