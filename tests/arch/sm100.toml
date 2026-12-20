@@ -11,6 +11,7 @@ sources = [
   # Portable integration tests.
   "integration/leading_bit_test.cu",
   "integration/address_operand_test.cu",
+  "integration/cuda_device_runtime_remainder_test.cu",
   "integration/vector_operand_test.cu",
   "integration/vector_modifier_order_test.cu",
   "integration/funnel_shift_test.cu",

@@ -464,6 +464,7 @@ class ptx_thread_info {
   dim3 get_ctaid() const { return m_ctaid; }
   dim3 get_tid() const { return m_tid; }
   dim3 get_ntid() const { return m_ntid; }
+  dim3 get_nctaid() const { return m_nctaid; }
   int get_flat_tid() const {
     return m_tid.x + m_ntid.x * (m_tid.y + m_ntid.y * m_tid.z);
   }

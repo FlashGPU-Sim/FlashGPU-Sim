@@ -2597,6 +2597,29 @@ void call_impl(const ptx_instruction *pI, ptx_thread_info *thread) {
     target_func->gpgpu_ctx->device_runtime->gpgpusim_cuda_streamCreateWithFlags(
         pI, thread, target_func);
     return;
+  } else if (fname == "cudaCGGetIntrinsicHandle" ||
+             fname == "cudaCGSynchronize" ||
+             fname == "cudaCGSynchronizeGrid" || fname == "cudaCGGetSize" ||
+             fname == "cudaCGGetRank" ||
+             fname == "cudaGraphKernelNodeSetEnabled" ||
+             fname == "cudaGraphKernelNodeSetGridDim" ||
+             fname == "cudaGraphKernelNodeSetParam" ||
+             fname == "cudaGraphKernelNodeUpdatesApply" ||
+             fname == "__cudaCDP2GetParameterBuffer" ||
+             fname == "cudaGetParameterBuffer" ||
+             fname == "__cudaCDP2LaunchDevice_ptsz" ||
+             fname == "__cudaCDP2LaunchDevice" ||
+             fname == "cudaLaunchDevice") {
+    // Device-runtime remainder: cooperative-groups intrinsics,
+    // device-side graph kernel-node updates, and the CDP2
+    // parameter-buffer/launch spellings behind cudaGetParameterBuffer
+    // and cudaLaunchDevice.  cudaGetCurrentGraphExec,
+    // cudaGridDependencySynchronize and
+    // cudaTriggerProgrammaticLaunchCompletion compile to PTX
+    // (%current_graph_exec / griddepcontrol), not calls.
+    target_func->gpgpu_ctx->device_runtime->gpgpusim_cuda_device_remainder(
+        pI, thread, target_func);
+    return;
   }
 #endif
 

@@ -324,4 +324,172 @@ void cuda_device_runtime::launch_all_device_kernels() {
     launch_one_device_kernel();
   }
 }
+
+// ---------------------------------------------------------------------------
+// Device-runtime remainder: cooperative-groups intrinsics
+// (cudaCGGetIntrinsicHandle/cudaCGGetSize/cudaCGGetRank/
+// cudaCGSynchronize/cudaCGSynchronizeGrid), device-side graph
+// kernel-node updates (cudaGraphKernelNodeSetEnabled/
+// cudaGraphKernelNodeSetGridDim/cudaGraphKernelNodeSetParam/
+// cudaGraphKernelNodeUpdatesApply), and the CDP2 spellings behind
+// cudaGetParameterBuffer (__cudaCDP2GetParameterBuffer) and
+// cudaLaunchDevice (__cudaCDP2LaunchDevice_ptsz).
+//
+// CG size/rank are answered from the executing thread's grid/block
+// geometry.  A grid-wide CG barrier and device-side graph node
+// updates are not modeled: they return cudaErrorNotSupported (801)
+// with a printed reason naming the entry point, so device code sees
+// the failure instead of silently continuing unsynchronized.
+// ---------------------------------------------------------------------------
+void cuda_device_runtime::gpgpusim_cuda_device_remainder(
+    const ptx_instruction *pI, ptx_thread_info *thread,
+    const function_info *target_func) {
+  const std::string fname = target_func->get_name();
+  DEV_RUNTIME_REPORT("Calling " << fname);
+  unsigned n_return = target_func->has_return();
+  unsigned n_args = target_func->num_args();
+
+  auto read_arg = [&](unsigned arg, void *dst, unsigned size) {
+    const operand_info &actual_param_op =
+        pI->operand_lookup(n_return + 1 + arg);
+    const symbol *formal_param = target_func->get_arg(arg);
+    assert(formal_param->is_param_local());
+    assert(actual_param_op.is_param_local());
+    assert(formal_param->get_size_in_bytes() >= size);
+    thread->m_local_mem->read(actual_param_op.get_symbol()->get_address(),
+                              size, dst);
+  };
+  auto write_return = [&](const void *src, unsigned size) {
+    if (!n_return) return;
+    const operand_info &actual_return_op = pI->operand_lookup(0);
+    assert(actual_return_op.is_param_local());
+    thread->m_local_mem->write(
+        actual_return_op.get_symbol()->get_address(), size, src, NULL, NULL);
+  };
+  auto write_u32_through_ptr = [&](unsigned arg, unsigned int value) {
+    unsigned long long generic_addr = 0;
+    read_arg(arg, &generic_addr, sizeof(generic_addr));
+    if (generic_addr == 0) return;
+    addr_t local_addr = generic_to_local(thread->get_hw_sid(),
+                                         thread->get_hw_tid(), generic_addr);
+    thread->m_local_mem->write(local_addr, sizeof(value), &value, NULL, NULL);
+  };
+  const cudaError_t kNotSupported = (cudaError_t)801;
+  cudaError_t error = cudaSuccess;
+
+  if (fname == "cudaCGGetIntrinsicHandle") {
+    unsigned int scope = 0;
+    if (n_args >= 1) read_arg(0, &scope, sizeof(scope));
+    // cudaCGScopeGrid == 1 is the only modeled scope; its handle is 1.
+    unsigned long long handle = (scope == 1) ? 1 : 0;
+    write_return(&handle, sizeof(handle));
+    return;
+  }
+  if (fname == "cudaCGGetSize" || fname == "cudaCGGetRank") {
+    unsigned long long handle = 0;
+    if (n_args >= 3) read_arg(2, &handle, sizeof(handle));
+    if (handle != 1) {
+      error = cudaErrorInvalidValue;
+    } else if (fname == "cudaCGGetSize") {
+      dim3 ntid = thread->get_ntid();
+      dim3 nctaid = thread->get_nctaid();
+      unsigned int num_threads = ntid.x * ntid.y * ntid.z * nctaid.x *
+                                 nctaid.y * nctaid.z;
+      unsigned int num_grids = 1;
+      write_u32_through_ptr(0, num_threads);
+      write_u32_through_ptr(1, num_grids);
+    } else {
+      unsigned int thread_rank =
+          (unsigned int)thread->get_flat_ctaid() *
+              (thread->get_ntid().x * thread->get_ntid().y *
+               thread->get_ntid().z) +
+          (unsigned int)thread->get_flat_tid();
+      unsigned int grid_rank = 0;
+      write_u32_through_ptr(0, thread_rank);
+      write_u32_through_ptr(1, grid_rank);
+    }
+    write_return(&error, sizeof(error));
+    return;
+  }
+  if (fname == "__cudaCDP2GetParameterBuffer" ||
+      fname == "cudaGetParameterBuffer") {
+    // (size_t alignment, size_t size) -> void *
+    unsigned long long alignment = 0, size = 0;
+    if (n_args >= 2) {
+      read_arg(0, &alignment, sizeof(alignment));
+      read_arg(1, &size, sizeof(size));
+    }
+    (void)alignment;  // gpu_malloc allocations are 256B aligned
+    void *buffer = thread->get_gpu()->gpu_malloc((size_t)size);
+    write_return(&buffer, sizeof(buffer));
+    return;
+  }
+  if (fname == "__cudaCDP2LaunchDevice_ptsz" ||
+      fname == "__cudaCDP2LaunchDevice" || fname == "cudaLaunchDevice") {
+    // (void *func, void *parameterBuffer, dim3 grid, dim3 block,
+    //  unsigned int sharedMem, cudaStream_t stream) -> cudaError_t
+    void *func = NULL;
+    void *parameter_buffer = NULL;
+    dim3 grid_dim, block_dim;
+    unsigned int shared_mem = 0;
+    struct CUstream_st *child_stream = NULL;
+    if (n_args >= 6) {
+      read_arg(0, &func, sizeof(func));
+      read_arg(1, &parameter_buffer, sizeof(parameter_buffer));
+      read_arg(2, &grid_dim, sizeof(grid_dim));
+      read_arg(3, &block_dim, sizeof(block_dim));
+      read_arg(4, &shared_mem, sizeof(shared_mem));
+      read_arg(5, &child_stream, sizeof(child_stream));
+    }
+    if (func == NULL || parameter_buffer == NULL) {
+      error = cudaErrorInvalidValue;
+      write_return(&error, sizeof(error));
+      return;
+    }
+    // Record the launch config where cudaLaunchDeviceV2 looks for it,
+    // then queue the child grid exactly as the V2 path does.
+    device_launch_config_t config(grid_dim, block_dim, shared_mem,
+                                  (function_info *)func);
+    g_cuda_device_launch_param_map[parameter_buffer] = config;
+    function_info *entry = config.entry;
+    if (!entry->is_pdom_set()) {
+      if (entry->get_function_size() > 0) entry->do_pdom();
+      entry->set_pdom();
+    }
+    gpgpu_t *gpu = thread->get_gpu();
+    kernel_info_t *device_grid = new kernel_info_t(
+        config.grid_dim, config.block_dim, entry, gpu->getNameArrayMapping(),
+        gpu->getNameInfoMapping());
+    device_grid->launch_cycle = gpu->gpu_sim_cycle + gpu->gpu_tot_sim_cycle;
+    kernel_info_t &parent_grid = thread->get_kernel();
+    device_grid->set_parent(&parent_grid, thread->get_ctaid(),
+                            thread->get_tid());
+    memory_space *param_mem = device_grid->get_param_memory();
+    unsigned arg_size = entry->get_args_aligned_size();
+    for (unsigned n = 0; n < arg_size; n += 4) {
+      unsigned int oneword = 0;
+      gpu->get_global_memory()->read((size_t)parameter_buffer + n, 4,
+                                     &oneword);
+      param_mem->write(n, 4, &oneword, NULL, NULL);
+    }
+    if (child_stream == 0)
+      child_stream = parent_grid.get_default_stream_cta(thread->get_ctaid());
+    g_cuda_device_launch_op.push_back(
+        device_launch_operation_t(device_grid, child_stream));
+    g_cuda_device_launch_param_map.erase(parameter_buffer);
+    write_return(&error, sizeof(error));
+    return;
+  }
+  // cudaCGSynchronize, cudaCGSynchronizeGrid,
+  // cudaGraphKernelNodeSetEnabled, cudaGraphKernelNodeSetGridDim,
+  // cudaGraphKernelNodeSetParam, cudaGraphKernelNodeUpdatesApply:
+  // fail closed by name.
+  printf("GPGPU-Sim PTX: %s is not supported in the simulator "
+         "(returning cudaErrorNotSupported)\n",
+         fname.c_str());
+  fflush(stdout);
+  error = kNotSupported;
+  write_return(&error, sizeof(error));
+}
+
 #endif
