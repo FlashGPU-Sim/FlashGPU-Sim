@@ -92,3 +92,5 @@ The barrier and TMA integration groups exercise phase transitions and
 asynchronous completion. The unit suite includes
 [`mbarrier_retry_timing_test.cc`](../../../tests/src/unit/mbarrier_retry_timing_test.cc)
 for deterministic wait timing.
+
+Layout v1 mbarriers track a payload report per primary phase and a conditional phase that advances only when the completed report is zero; `check_layout` and `.phase_type::primary/.phase_type::conditional` waits expose both. Fabric completions record reports through `fabric_report_complete`.

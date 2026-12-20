@@ -1371,6 +1371,8 @@ class barrier_set_t {
   // no mbarrier at addr; retain completions that precede expect_tx.
   void try_complete_tx_if_pending(unsigned cta_id, uint32_t mbarrier_addr,
                                   uint32_t completed_tx_count);
+  void fabric_report_complete(unsigned cta_id, uint32_t mbarrier_addr,
+                              uint32_t completed_tx_count, uint8_t report);
 
   // Remote arrive / expect_tx applied on the owner CTA (DSM fabric path).
   void remote_arrive(unsigned cta_id, uint32_t mbarrier_addr,
@@ -1500,6 +1502,9 @@ class barrier_set_t {
       bool has_time_hint = false;
       uint32_t time_hint_ns = 0;
       uint64_t deadline_cycle = 0;
+      bool phase_conditional = false;
+      bool has_report = false;
+      uint8_t report = 0;
     };
 
     unsigned hw_cta_id = 0;
@@ -3356,6 +3361,10 @@ class shader_core_ctx : public core_t {
   void try_complete_cluster_peer_mbarrier(unsigned hw_cta_id,
                                           uint32_t mbarrier_addr,
                                           uint32_t completed_tx_count);
+  void fabric_report_complete_mbarrier(unsigned hw_cta_id,
+                                       uint32_t mbarrier_addr,
+                                       uint32_t completed_tx_count,
+                                       uint8_t report);
   // Remote mbarrier ops delivered via the DSM fabric (owner CTA is local).
   void remote_mbarrier_arrive(unsigned hw_cta_id, uint32_t mbarrier_addr,
                               uint32_t arrival_count);

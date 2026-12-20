@@ -731,6 +731,16 @@ void ptx_recognizer::add_double_operand(const char *d1, const char *d2) {
   g_operands.push_back(operand_info(s1, s2, gpgpu_ctx));
 }
 
+void ptx_recognizer::add_triple_operand(const char *d1, const char *d2,
+                                        const char *d3) {
+  const symbol *s1 = g_current_symbol_table->lookup(d1);
+  const symbol *s2 = g_current_symbol_table->lookup(d2);
+  const symbol *s3 = g_current_symbol_table->lookup(d3);
+  parse_assert(s1 != NULL && s2 != NULL && s3 != NULL,
+               "component(s) missing declarations.");
+  g_operands.push_back(operand_info(s1, s2, s3, gpgpu_ctx));
+}
+
 void ptx_recognizer::add_1vector_operand(const char *d1) {
   // handles the single element vector operand ({%v1}) found in tex.1d
   // instructions

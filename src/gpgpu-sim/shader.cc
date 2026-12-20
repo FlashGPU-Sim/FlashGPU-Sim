@@ -1075,6 +1075,14 @@ void shader_core_ctx::try_complete_cluster_peer_mbarrier(
                                         completed_tx_count);
 }
 
+void shader_core_ctx::fabric_report_complete_mbarrier(
+    unsigned hw_cta_id, uint32_t mbarrier_addr, uint32_t completed_tx_count,
+    uint8_t report) {
+  if (!is_cta_slot_active(hw_cta_id)) return;
+  m_barriers.fabric_report_complete(hw_cta_id, mbarrier_addr,
+                                   completed_tx_count, report);
+}
+
 void shader_core_ctx::remote_mbarrier_arrive(unsigned hw_cta_id,
                                              uint32_t mbarrier_addr,
                                              uint32_t arrival_count) {

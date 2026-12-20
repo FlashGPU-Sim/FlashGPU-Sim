@@ -182,6 +182,7 @@ class ptx_recognizer {
   void target_header2(char *a, char *b);
   void target_header3(char *a, char *b, char *c);
   void add_double_operand(const char *d1, const char *d2);
+  void add_triple_operand(const char *d1, const char *d2, const char *d3);
   void change_memory_addr_space(const char *identifier);
   void change_operand_lohi(int lohi);
   void change_double_operand_type(int addr_type);
