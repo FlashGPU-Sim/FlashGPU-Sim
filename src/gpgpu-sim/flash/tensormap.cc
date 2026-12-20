@@ -147,7 +147,7 @@ void tensormap_descriptor_t::print() const {
   append_checked("  interleave: %s (%u), swizzle: %s (%u), oobFill: %s (%u)\n",
                  interleave_to_string(fields.interleave), fields.interleave,
                  swizzle_to_string(fields.swizzle), fields.swizzle,
-                 oobfill_to_string(fields.oobFill), fields.oobFill);
+                 oobfill_to_string(fields.oobFill & 1u), fields.oobFill & 1u);
 
   append_checked("  tile_size_bytes: %u\n", get_tile_size_bytes());
   append_checked("  raw_u64:");
@@ -204,6 +204,9 @@ void handle_tensormap_inst(const ptx_instruction *pI, ptx_thread_info *thread) {
   bool is_swizzle_mode = false;
   bool is_swizzle_atomicity = false;
   bool is_fill_mode = false;
+  bool is_query = false;
+  bool is_alloc_class_large = false;
+  int alloc_class = 0;  // 0 none, 1 small, 2 large, 3 same
 
   for (auto op : options) {
     switch (op) {
@@ -249,6 +252,21 @@ void handle_tensormap_inst(const ptx_instruction *pI, ptx_thread_info *thread) {
     case FILL_MODE_OPTION:
       is_fill_mode = true;
       break;
+    case QUERY_OPTION:
+      is_query = true;
+      break;
+    case ALLOC_CLASS_LARGE_OPTION:
+      is_alloc_class_large = true;
+      break;
+    case ALLOC_SMALL_OPTION:
+      alloc_class = 1;
+      break;
+    case ALLOC_LARGE_OPTION:
+      alloc_class = 2;
+      break;
+    case ALLOC_SAME_OPTION:
+      alloc_class = 3;
+      break;
     default:
       break;
     }
@@ -271,6 +289,13 @@ void handle_tensormap_inst(const ptx_instruction *pI, ptx_thread_info *thread) {
       // tensormap.replace.tile.global_address [dst], value
       uint64_t value = get_operand_u64(thread, pI->src1());
       desc.fields.globalAddress = value;
+      // PTX 9.5: .alloc_small/.alloc_large set the allocation class,
+      // .alloc_same preserves it, and a bare global_address replace
+      // resets it to small.
+      if (alloc_class == 2)
+        desc.fields.oobFill |= 2u;
+      else if (alloc_class != 3)
+        desc.fields.oobFill &= ~2u;
       GPPRINTF_INST_EXEC(
           TMA, "tensormap.replace.tile.global_address [0x%x] = 0x%llx\n",
           tensormap_addr, (unsigned long long)value);
@@ -361,10 +386,17 @@ void handle_tensormap_inst(const ptx_instruction *pI, ptx_thread_info *thread) {
     } else if (is_fill_mode) {
       // tensormap.replace.tile.fill_mode [dst], value
       uint32_t value = get_operand_u32(thread, pI->src1());
-      desc.fields.oobFill = value;
+      desc.fields.oobFill = (desc.fields.oobFill & 2u) | value;
       GPPRINTF_INST_EXEC(TMA, "tensormap.replace.tile.fill_mode [0x%x] = %u\n",
                          tensormap_addr, value);
 
+    } else if (alloc_class == 1 || alloc_class == 2) {
+      // tensormap.replace.tile.{alloc_small,alloc_large} [dst] --
+      // allocation-class-only replace, no value operand.
+      if (alloc_class == 2)
+        desc.fields.oobFill |= 2u;
+      else
+        desc.fields.oobFill &= ~2u;
     } else {
       printf("GPGPU-Sim ERROR: unrecognized tensormap.replace.tile field\n");
       pI->print_insn();
@@ -374,6 +406,29 @@ void handle_tensormap_inst(const ptx_instruction *pI, ptx_thread_info *thread) {
     // Write modified descriptor back to shared memory
     desc.write_to_shared(shared_mem, tensormap_addr, thread, pI);
 
+  } else if (is_query && is_alloc_class_large) {
+    // tensormap.query.alloc_class_large{.ss}.b1024 p, [addr]
+    memory_space *src_mem = shared_mem;
+    uint64_t tensormap_addr = 0;
+    if (pI->get_space() == global_space) {
+      src_mem = thread->get_global_memory();
+      tensormap_addr = get_operand_u64(thread, pI->src1());
+    } else if (pI->get_space() == const_space ||
+               pI->get_space() == param_space_unclassified ||
+               pI->get_space() == param_space_kernel) {
+      printf("GPGPU-Sim ERROR: tensormap.query.alloc_class_large "
+             ".const/.param form not modelled (fail-closed)\n");
+      pI->print_insn();
+      abort();
+    } else {
+      tensormap_addr = get_operand_u32(thread, pI->src1());
+    }
+    tensormap_descriptor_t desc;
+    src_mem->read(tensormap_addr, TENSORMAP_DESCRIPTOR_SIZE, desc.raw_bytes);
+    ptx_reg_t result;
+    // Predicate registers store true as 0 in this simulator.
+    result.pred = (desc.fields.oobFill & 2u) != 0 ? 0 : 1;
+    thread->set_operand_value(pI->dst(), result, PRED_TYPE, thread, pI);
   } else if (is_cp_fenceproxy) {
     // tensormap.cp_fenceproxy.global.shared::cta... [dst_global], [src_shared],
     // size Copy tensormap from shared to global memory with fence

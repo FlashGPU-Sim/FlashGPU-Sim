@@ -259,6 +259,11 @@ class ptx_recognizer;
 %token	REPLACE_OPTION;
 %token	TILE_OPTION;
 %token	GLOBAL_ADDRESS_OPTION;
+%token	QUERY_OPTION;
+%token	ALLOC_CLASS_LARGE_OPTION;
+%token	ALLOC_SMALL_OPTION;
+%token	ALLOC_LARGE_OPTION;
+%token	ALLOC_SAME_OPTION;
 %token	RANK_OPTION;
 %token	BOX_DIM_OPTION;
 %token	GLOBAL_DIM_OPTION;
@@ -710,6 +715,11 @@ option: type_spec
 	| REPLACE_OPTION { recognizer->add_option(REPLACE_OPTION); }
 	| TILE_OPTION { recognizer->add_option(TILE_OPTION); }
 	| GLOBAL_ADDRESS_OPTION { recognizer->add_option(GLOBAL_ADDRESS_OPTION); }
+	| QUERY_OPTION { recognizer->add_option(QUERY_OPTION); }
+	| ALLOC_CLASS_LARGE_OPTION { recognizer->add_option(ALLOC_CLASS_LARGE_OPTION); }
+	| ALLOC_SMALL_OPTION { recognizer->add_option(ALLOC_SMALL_OPTION); }
+	| ALLOC_LARGE_OPTION { recognizer->add_option(ALLOC_LARGE_OPTION); }
+	| ALLOC_SAME_OPTION { recognizer->add_option(ALLOC_SAME_OPTION); }
 	| RANK_OPTION { recognizer->add_option(RANK_OPTION); }
 	| BOX_DIM_OPTION { recognizer->add_option(BOX_DIM_OPTION); }
 	| GLOBAL_DIM_OPTION { recognizer->add_option(GLOBAL_DIM_OPTION); }
