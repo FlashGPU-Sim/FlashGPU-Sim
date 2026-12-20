@@ -458,11 +458,13 @@ breakaddr  TC; yylval->int_value = BREAKADDR_OP; return OPCODE;
 \.rmi	TC; return RMI_OPTION;
 \.rpi	TC; return RPI_OPTION;
 
+\.rna	TC; return RNA_OPTION;
 \.rn	TC; return RN_OPTION;
 \.rz	TC; return RZ_OPTION;
 \.rm	TC; return RM_OPTION;
 \.rp	TC; return RP_OPTION;
 
+\.2pi	TC; return TWO_PI_OPTION;
 \.ftz	TC; return FTZ_OPTION;
 
 \.neg	TC; return NEG_OPTION;
@@ -566,12 +568,15 @@ breakaddr  TC; yylval->int_value = BREAKADDR_OP; return OPCODE;
 \.relaxed TC; return RELAXED_OPTION;
 \.acquire TC; return ACQUIRE_OPTION;
 \.gpu TC; return GPU_OPTION;
+\.L1::32B TC; return L1_32B_OPTION;
+\.valid_addr TC; return VALID_ADDR_OPTION;
 \.L2::128B TC; return L2_OPTION;
 \.L2::cache_hint TC; return L2_CACHE_HINT_OPTION;
 \.L2 TC; return L2_OPTION;
 \.aligned TC; return ALIGNED_OPTION;
 \.b1024 TC; return B1024_TYPE;
 ::generic TC; return GENERIC_OPTION;
+\.proxy::readonly TC; return PROXY_READONLY_OPTION;
 \.proxy TC; return PROXY_OPTION;
 \.async TC; return ASYNC_OPTION;
 \.tensormap TC; return TENSORMAP_OPTION;
