@@ -40,6 +40,25 @@ TEST_F(SassirNumbersTest, RejectsNegativeUnsignedBitPatterns) {
     EXPECT_DEATH(decode(text), ":3: invalid raw lo:") << text;
 }
 
+TEST_F(SassirNumbersTest, RejectsUnsupportedArchitecturesByExactSpelling) {
+  // sm75-sm89 and sm100/sm103 images must fail closed naming the part,
+  // never decode as if they were sm90/sm120.
+  for (const char *arch : {"sm75", "sm80", "sm86", "sm89", "sm100", "sm103"}) {
+    {
+      std::ofstream out(path);
+      out << "SASSIR\t1\nKERNEL\tk\t" << arch
+          << "\t16\nINST\t0\t0\t0\t1\tNOP\t\t\t0\t1\t0\t0\t0\t0\n"
+             "ENDINST\nENDKERNEL\n";
+    }
+    const std::string expected =
+        std::string("unsupported SASS architecture '") + arch + "'";
+    EXPECT_DEATH(
+        flash_gpgpu_sim::sass::sassir_decoder{}.decode_kernel(path, "k"),
+        expected)
+        << arch;
+  }
+}
+
 TEST_F(SassirNumbersTest, AcceptsFullUnsignedRangeAndSignedTokenSentinel) {
   const auto image = decode("0xffffffffffffffff");
   ASSERT_EQ(image.instructions.size(), 1u);

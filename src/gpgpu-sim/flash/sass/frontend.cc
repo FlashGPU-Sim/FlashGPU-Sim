@@ -400,8 +400,17 @@ void frontend::add_kernel(kernel decoded_kernel) {
     panic("cannot add an unnamed SASS kernel");
   if ((decoded_kernel.arch != architecture::kSm90 &&
        decoded_kernel.arch != architecture::kSm120) ||
-      decoded_kernel.instruction_bytes != kInstructionBytes)
-    panic("frontend currently accepts only 16-byte SM90/SM120 SASS");
+      decoded_kernel.instruction_bytes != kInstructionBytes) {
+    std::ostringstream error;
+    error << "unsupported SASS image for kernel " << decoded_kernel.name
+          << ": architecture '"
+          << (decoded_kernel.arch_name.empty()
+                  ? architecture_name(decoded_kernel.arch)
+                  : decoded_kernel.arch_name.c_str())
+          << "', instruction size " << decoded_kernel.instruction_bytes
+          << " bytes; frontend accepts only 16-byte sm90/sm120 SASS";
+    panic(error.str());
+  }
   std::sort(decoded_kernel.instructions.begin(),
             decoded_kernel.instructions.end(),
             [](const instruction &left, const instruction &right) {
@@ -461,11 +470,36 @@ step_result frontend::step(const std::string &kernel_name, warp_state &state,
   }
   const kernel *image = find_kernel(kernel_name);
   const instruction *inst = fetch(kernel_name, state.pc);
-  if (inst == nullptr)
-    return {step_status::kMissingPc, "no static SASS instruction at warp pc"};
-  if (!inst->decoded)
-    return {step_status::kUnsupported,
-            "the configured SASS decoder could not decode instruction"};
+  if (inst == nullptr) {
+    std::ostringstream detail;
+    detail << "no static SASS instruction in kernel " << kernel_name
+           << " at warp pc 0x" << std::hex << state.pc;
+    return {step_status::kMissingPc, detail.str()};
+  }
+  if (!inst->decoded) {
+    std::ostringstream detail;
+    detail << "the configured SASS decoder could not decode the "
+           << architecture_name(image->arch) << " instruction at pc 0x"
+           << std::hex << inst->pc << " (raw lo=0x" << inst->raw.lo
+           << " hi=0x" << inst->raw.hi << ")";
+    return {step_status::kUnsupported, detail.str()};
+  }
+  // Hopper warp-group matrix families have no sm120 form. Registration is
+  // already split by architecture, but fail closed here too so a frontend
+  // carrying the wrong architecture's semantics can never execute one with
+  // the other part's rules.
+  if (image->arch == architecture::kSm120) {
+    const std::string base = inst->opcode.substr(0, inst->opcode.find('.'));
+    if (base == "HGMMA" || base == "QGMMA" || base == "IGMMA" ||
+        base == "BGMMA" || base == "WARPGROUP") {
+      std::ostringstream detail;
+      detail << "unsupported sm120 SASS opcode " << inst->opcode << " at pc 0x"
+             << std::hex << inst->pc
+             << ": warp-group matrix instructions are sm90-only in this "
+                "frontend";
+      return {step_status::kUnsupported, detail.str()};
+    }
+  }
   if (orders_deferred_cta_barrier(
           *inst, image == nullptr ? architecture::kUnknown : image->arch)) {
     const bool has_pending_barrier =
@@ -479,9 +513,19 @@ step_result frontend::step(const std::string &kernel_name, warp_state &state,
               "warp consumer is waiting on a deferred CTA barrier"};
   }
   const auto handler = semantics_.find(inst->opcode);
-  if (handler == semantics_.end())
-    return {step_status::kUnsupported,
-            "no functional semantics for SASS opcode " + inst->opcode};
+  if (handler == semantics_.end()) {
+    std::ostringstream detail;
+    detail << "no functional semantics for " << architecture_name(image->arch)
+           << " SASS opcode " << inst->opcode << " at pc 0x" << std::hex
+           << inst->pc;
+    if (!inst->predicate_text.empty() || !inst->operand_text.empty())
+      detail << " (" << inst->predicate_text
+             << (inst->predicate_text.empty() ? "" : " ")
+             << inst->operand_text << ")";
+    detail << "; the exact form fails closed instead of acquiring guessed "
+              "or NOP semantics";
+    return {step_status::kUnsupported, detail.str()};
+  }
   context.kernel_image = image;
   context.clear_instruction_effects();
   const panic_context diagnostic(inst->opcode, inst->pc, true);

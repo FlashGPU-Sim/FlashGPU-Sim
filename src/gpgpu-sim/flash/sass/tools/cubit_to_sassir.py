@@ -24,7 +24,7 @@ from nvdisasm_to_sassir import (
 )
 
 
-def raw_control(hi: int) -> dict[str, int | bool]:
+def raw_control(hi: int, arch: str) -> dict[str, int | bool]:
     packed = (hi >> 41) & 0x1FFFF
     return {
         "stall": packed & 0xF,
@@ -32,11 +32,19 @@ def raw_control(hi: int) -> dict[str, int | bool]:
         "write_bar": (packed >> 5) & 0x7,
         "read_bar": (packed >> 8) & 0x7,
         "wait_mask": (packed >> 11) & 0x3F,
-        "reuse_mask": (hi >> 58) & 0x7,
+        # sm90 encodes a 4-bit reuse mask; sm120 encodes 3 bits. Writing
+        # the sm120 width for an sm90 image silently dropped bit 3 and
+        # then failed the decoder's raw-control cross-check.
+        "reuse_mask": (hi >> 58) & (0xF if arch == "sm90" else 0x7),
     }
 
 
 def export(cubin: Path, kernel_name: str, arch: str, output: TextIO) -> tuple[int, int]:
+    if arch not in ("sm90", "sm120"):
+        raise RuntimeError(
+            f"unsupported SASS architecture: {arch} "
+            "(only sm90 and sm120 images are supported)"
+        )
     try:
         import cubit  # type: ignore[import-not-found]
     except ImportError as error:
@@ -57,7 +65,7 @@ def export(cubin: Path, kernel_name: str, arch: str, output: TextIO) -> tuple[in
     decoded_count = 0
     unknown_count = 0
     for pc, lo, hi in instructions(data, section):
-        control = raw_control(hi)
+        control = raw_control(hi, arch)
         decoded = None
         try:
             decoded = cubit.decode(lo, hi, pc)
@@ -120,7 +128,7 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("cubin", type=Path)
     parser.add_argument("kernel")
     parser.add_argument("-o", "--output", type=Path)
-    parser.add_argument("--arch", default="sm120")
+    parser.add_argument("--arch", default="sm120", choices=("sm90", "sm120"))
     return parser.parse_args()
 
 
