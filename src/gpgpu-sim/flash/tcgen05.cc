@@ -390,7 +390,13 @@ void handle_tcgen05_mma_inst(const ptx_instruction *pI,
     return;
   tcgen05_assert_cta_group1(pI);
   assert(pI->get_num_operands() >= 5);
-  assert(tcgen05_has_option(pI, TCGEN05_KIND_F16_OPTION));
+  // Documented PTX spells BF16 tcgen05 inputs as .kind::f16 with BF16
+  // A/B types in idesc; .kind::bf16 is accepted as an alias for that
+  // form and validated against idesc below.
+  const bool kind_f16 = tcgen05_has_option(pI, TCGEN05_KIND_F16_OPTION);
+  const bool kind_bf16 = tcgen05_has_option(pI, TCGEN05_KIND_BF16_OPTION);
+  assert(kind_f16 != kind_bf16 &&
+         "tcgen05.mma requires exactly one of .kind::f16/.kind::bf16");
 
   const operand_info &d_tmem = pI->operand_lookup(0);
   const operand_info &a_desc_op = pI->operand_lookup(1);
@@ -423,6 +429,8 @@ void handle_tcgen05_mma_inst(const ptx_instruction *pI,
   flash_gpgpu_sim::tcgen05_mma_descriptor_t mma_desc =
       flash_gpgpu_sim::tcgen05_decode_f16_mma_descriptor(
           tcgen05_read_operand(pI, thread, 3).u32, tcgen05_cta_group(pI));
+  if (kind_bf16)
+    flash_gpgpu_sim::tcgen05_validate_kind_bf16_descriptor(mma_desc);
   inst_t::tcgen05_dyn_info_t perf_info;
   perf_info.mma_work = 2ULL * mma_desc.m * mma_desc.n * mma_desc.k;
   const_cast<ptx_instruction *>(pI)->set_tcgen05_dyn_info(thread->get_laneid(),

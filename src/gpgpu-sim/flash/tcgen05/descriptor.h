@@ -38,6 +38,11 @@ struct tcgen05_mma_descriptor_t {
 tcgen05_shared_descriptor_t tcgen05_decode_shared_descriptor(uint64_t desc);
 tcgen05_mma_descriptor_t tcgen05_decode_f16_mma_descriptor(uint32_t idesc,
                                                            unsigned cta_group);
+// .kind::bf16 is accepted as an alias for the documented .kind::f16 form
+// with BF16 A/B input types in the instruction descriptor. Validate that
+// pairing so the alias cannot silently reinterpret f16 inputs as bf16.
+void tcgen05_validate_kind_bf16_descriptor(
+    const tcgen05_mma_descriptor_t &desc);
 
 } // namespace flash_gpgpu_sim
 
