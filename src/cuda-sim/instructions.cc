@@ -2652,6 +2652,35 @@ void callp_impl(const ptx_instruction *pI, ptx_thread_info *thread) {
   thread->set_npc(target_pc);
 }
 
+void clmad_impl(const ptx_instruction *pI, ptx_thread_info *thread) {
+  // clmad.mode.u64 d, a, b, c: carryless (GF(2)) multiply-add. The
+  // 128-bit carryless product of a and b XORs b shifted left by i for
+  // every set bit i of a; .lo/.hi selects one 64-bit half of that
+  // product, which is then XORed with the accumulator c.
+  const operand_info &dst = pI->dst();
+  unsigned i_type = pI->get_type();
+  if (i_type != U64_TYPE || pI->get_num_operands() != 4 ||
+      pI->is_lo() == pI->is_hi()) {
+    printf("Execution error: clmad requires .lo or .hi with .u64 type\n");
+    assert(0);
+  }
+  ptx_reg_t a = thread->get_operand_value(pI->src1(), dst, i_type, thread, 1);
+  ptx_reg_t b = thread->get_operand_value(pI->src2(), dst, i_type, thread, 1);
+  ptx_reg_t c = thread->get_operand_value(pI->src3(), dst, i_type, thread, 1);
+
+  unsigned __int128 product = 0;
+  for (unsigned i = 0; i < 64; i++) {
+    if ((a.u64 >> i) & 1ULL) {
+      product ^= static_cast<unsigned __int128>(b.u64) << i;
+    }
+  }
+  ptx_reg_t d;
+  d.u64 = (pI->is_hi() ? static_cast<unsigned long long>(product >> 64)
+                        : static_cast<unsigned long long>(product)) ^
+          c.u64;
+  thread->set_operand_value(dst, d, i_type, thread, pI);
+}
+
 void clz_impl(const ptx_instruction *pI, ptx_thread_info *thread) {
   ptx_reg_t a, d;
   const operand_info &dst = pI->dst();

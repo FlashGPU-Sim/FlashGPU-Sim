@@ -141,6 +141,7 @@ wgmma\.wait_group	TC; yylval->int_value = WGMMA_WAIT_GROUP_OP; return OPCODE;
 call	TC; BEGIN(NOT_OPCODE); yylval->int_value = CALL_OP; return OPCODE; // blocking opcode token in case the callee has the same name as an opcode
 callp   TC; BEGIN(NOT_OPCODE); yylval->int_value = CALLP_OP; return OPCODE;
 clz	TC; yylval->int_value = CLZ_OP; return OPCODE;
+clmad	TC; yylval->int_value = CLMAD_OP; return OPCODE;
 cnot	TC; yylval->int_value = CNOT_OP; return OPCODE;
 cos	TC; yylval->int_value = COS_OP; return OPCODE;
 cvt	TC; yylval->int_value = CVT_OP; return OPCODE;
