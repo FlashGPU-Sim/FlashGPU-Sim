@@ -245,14 +245,16 @@ arch/sm120.toml $(ARCH_SASSIR_SCRIPT)
 UNIT_SIM_LIB_DIR := $(abspath ../lib/$(GPGPUSIM_CONFIG))
 UNIT_SIM_BUILD_DIR := $(abspath ../build/$(GPGPUSIM_CONFIG))
 
-$(OBJ_DIR)/sm90/unit/argument_buffer_ownership_test.cc.o \
-$(OBJ_DIR)/sm100/unit/argument_buffer_ownership_test.cc.o \
-$(OBJ_DIR)/sm120/unit/argument_buffer_ownership_test.cc.o: \
-  INCLUDES += -I$(UNIT_SIM_BUILD_DIR)/cuda-sim
-$(OBJ_DIR)/sm90/unit/argument_buffer_ownership_test.cc.o \
-$(OBJ_DIR)/sm100/unit/argument_buffer_ownership_test.cc.o \
-$(OBJ_DIR)/sm120/unit/argument_buffer_ownership_test.cc.o: \
-  $(SRC_DIR)/cuda-sim/ptx_ir.h $(UNIT_SIM_BUILD_DIR)/cuda-sim/ptx.tab.h
+# The frame-copy test constructs kernel_info_t with the simulator's layout.
+ARG_BUFFER_TEST_OBJECTS := $(foreach arch,$(ARCHITECTURES),\
+  $(OBJ_DIR)/$(arch)/unit/argument_buffer_ownership_test.cc.o)
+$(ARG_BUFFER_TEST_OBJECTS): INCLUDES += -I$(UNIT_SIM_BUILD_DIR)/cuda-sim
+$(ARG_BUFFER_TEST_OBJECTS): GPGPUSIM_FLAGS += -DFLASH_GPGPU_SIM -DFLASH_GPGPU_SIM_OMP
+$(ARG_BUFFER_TEST_OBJECTS): \
+  $(SRC_DIR)/cuda-sim/ptx_ir.h $(UNIT_SIM_BUILD_DIR)/cuda-sim/ptx.tab.h \
+  $(SRC_DIR)/kernel_info.h $(SRC_DIR)/cuda-sim/ptx_sim.h \
+  ../libcuda/gpgpu_context.h $(UNIT_MK)
+
 $(BIN_DIR)/sm90/host_checks_tests $(BIN_DIR)/sm100/host_checks_tests \
 $(BIN_DIR)/sm120/host_checks_tests \
 $(BIN_DIR)/sm90/unit_tests $(BIN_DIR)/sm100/unit_tests $(BIN_DIR)/sm120/unit_tests: \
