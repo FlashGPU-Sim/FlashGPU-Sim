@@ -591,23 +591,31 @@ step_result execute_utmastg(const instruction &inst, warp_state &state,
     const size_t tile_offset =
         static_cast<size_t>(element * tensor_map.element_bytes);
     if (reduce_add) {
-      std::lock_guard<std::mutex> lock(global_atomic_mutex);
-      std::array<uint8_t, sizeof(float)> destination{};
-      if (!context.memory->read(memory_space::kGlobal, global_address,
-                                destination.data(), destination.size()))
-        return memory_fault(inst, memory_space::kGlobal, global_address,
-                            destination.size());
       const uint32_t data_type =
           tensor_map.element_type == tensor_map_element_type::kFloat32Ftz
               ? TMA_DTYPE_F32_FTZ
               : TMA_DTYPE_F32;
-      apply_tma_tensor_reduction(tma_reduction_op_t::ADD, data_type,
-                                 destination.data(), tile.data() + tile_offset,
-                                 destination.size());
-      if (!context.memory->write(memory_space::kGlobal, global_address,
-                                 destination.data(), destination.size()))
-        return memory_fault(inst, memory_space::kGlobal, global_address,
-                            destination.size());
+      std::array<uint8_t, sizeof(float)> source{};
+      std::memcpy(source.data(), tile.data() + tile_offset, source.size());
+      functional_memory *memory = context.memory;
+      const step_result effect = apply_global_atomic(
+          [memory, &inst, global_address, data_type, source] {
+            std::array<uint8_t, sizeof(float)> destination{};
+            if (!memory->read(memory_space::kGlobal, global_address,
+                              destination.data(), destination.size()))
+              return memory_fault(inst, memory_space::kGlobal, global_address,
+                                  destination.size());
+            apply_tma_tensor_reduction(tma_reduction_op_t::ADD, data_type,
+                                       destination.data(), source.data(),
+                                       destination.size());
+            if (!memory->write(memory_space::kGlobal, global_address,
+                               destination.data(), destination.size()))
+              return memory_fault(inst, memory_space::kGlobal, global_address,
+                                  destination.size());
+            return step_result{step_status::kAdvanced, {}};
+          });
+      if (effect.status != step_status::kAdvanced)
+        return effect;
     } else if (!context.memory->write(memory_space::kGlobal, global_address,
                                       tile.data() + tile_offset,
                                       tensor_map.element_bytes)) {
@@ -741,22 +749,29 @@ step_result execute_ublkred_global_shared_add_f32(const instruction &inst,
     return unsupported(inst, "UBLKRED addresses must be 16-byte aligned");
 
   std::vector<uint8_t> source(bytes);
-  std::vector<uint8_t> destination(bytes);
   if (!context.memory->read(memory_space::kShared, shared_address,
                             source.data(), source.size()))
     return memory_fault(inst, memory_space::kShared, shared_address,
                         source.size());
-  std::lock_guard<std::mutex> lock(global_atomic_mutex);
-  if (!context.memory->read(memory_space::kGlobal, global_address,
-                            destination.data(), destination.size()))
-    return memory_fault(inst, memory_space::kGlobal, global_address,
-                        destination.size());
-  apply_tma_tensor_reduction(tma_reduction_op_t::ADD, TMA_DTYPE_F32,
-                             destination.data(), source.data(), bytes);
-  if (!context.memory->write(memory_space::kGlobal, global_address,
-                             destination.data(), destination.size()))
-    return memory_fault(inst, memory_space::kGlobal, global_address,
-                        destination.size());
+  functional_memory *memory = context.memory;
+  const step_result effect = apply_global_atomic(
+      [memory, &inst, global_address, source = std::move(source)] {
+        std::vector<uint8_t> destination(source.size());
+        if (!memory->read(memory_space::kGlobal, global_address,
+                          destination.data(), destination.size()))
+          return memory_fault(inst, memory_space::kGlobal, global_address,
+                              destination.size());
+        apply_tma_tensor_reduction(tma_reduction_op_t::ADD, TMA_DTYPE_F32,
+                                   destination.data(), source.data(),
+                                   source.size());
+        if (!memory->write(memory_space::kGlobal, global_address,
+                           destination.data(), destination.size()))
+          return memory_fault(inst, memory_space::kGlobal, global_address,
+                              destination.size());
+        return step_result{step_status::kAdvanced, {}};
+      });
+  if (effect.status != step_status::kAdvanced)
+    return effect;
   functional_tma_effect timing_effect;
   timing_effect.destination_address = global_address;
   timing_effect.source_address = shared_address;
