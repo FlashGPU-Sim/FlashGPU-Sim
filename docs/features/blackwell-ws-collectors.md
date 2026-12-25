@@ -1,5 +1,9 @@
 # Blackwell WS B collectors
 
+> Historical extraction scope. For the assembled public draft #71, use the
+> [current functional coverage](blackwell-functional-coverage.md) and
+> [integration review](blackwell-integration-review.md).
+
 This private extension adds explicit `.collector::b0..b3::{fill,use,lastuse,discard}`
 to the existing single-CTA F16/BF16 `tcgen05.mma.ws` path. Default WS continues
 to mean buffer 0 discard. It does not enable Rubin ordinary-MMA B collectors.

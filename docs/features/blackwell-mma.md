@@ -1,5 +1,9 @@
 # Blackwell MMA extraction (private draft)
 
+> Historical extraction scope. For the assembled public draft #71, use the
+> [current functional coverage](blackwell-functional-coverage.md) and
+> [integration review](blackwell-integration-review.md).
+
 `feature/blackwell-mma` extends the independently qualified TMEM feature. It
 moves arithmetic, operand layouts and scale/accumulator storage together with
 PTX/SASS adapters and complete CUDA launch fixtures. No public PR is open.

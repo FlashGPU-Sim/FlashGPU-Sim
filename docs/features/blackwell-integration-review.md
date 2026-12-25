@@ -165,3 +165,13 @@ output trees. The runtime hash matches the frozen qualification above.
 These follow-up changes affect test orchestration and documentation only; the
 frozen production runtime above is unchanged. Large generated calibration data
 and the generic TMA backend remain separate from this targeted cleanup.
+
+## Functional follow-up
+
+The [current functional coverage review](blackwell-functional-coverage.md)
+records a second pass over execution boundaries and remaining ISA/resource
+limitations. In particular, PTX TMEM SHIFT is now rejected instead of silently
+executing a no-op, and PTX remote unicast commit is rejected before stripping
+barrier ownership. These are explicit unsupported boundaries, not newly
+implemented instruction forms. Fresh validation belongs to this follow-up
+runtime; the frozen results above retain their original version boundary.

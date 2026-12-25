@@ -31,6 +31,7 @@
 // POSSIBILITY OF SUCH DAMAGE.
 
 #include "tcgen05.h"
+#include "panic.h"
 #include "tcgen05/copy.h"
 #include "tcgen05/ptx_internal.h"
 
@@ -347,8 +348,35 @@ void handle_tcgen05_commit_inst(const ptx_instruction *pI,
   if (tcgen05_cta_group(pI) == 2)
     (void)tcgen05_ptx_targets(pI, thread);
   inst_t::mbarrier_info_t info;
-  info.bar_id = shared_cluster_offset(
-      tcgen05_eval_address(pI->operand_lookup(0), thread));
+  const auto &operand = pI->operand_lookup(0);
+  uint64_t address =
+      thread->get_operand_value(operand, operand, B64_TYPE, thread, 0).u64;
+  // Shared offsets are frequently held in .b32/.u32 registers. Their unused
+  // union high bits must not be interpreted as a generic shared pointer.
+  if (operand.get_symbol() && operand.get_symbol()->is_reg()) {
+    const int type = operand.get_symbol()->type()->get_key().scalar_type();
+    if (type == B32_TYPE || type == U32_TYPE || type == S32_TYPE)
+      address = static_cast<uint32_t>(address);
+  }
+  unsigned owner_sm = 0;
+  addr_t offset = 0;
+  if (decode_shared_generic(address, &owner_sm, &offset)) {
+    if (!multicast && owner_sm != thread->get_hw_sid())
+      panic("TCGen05 remote unicast commit is not supported");
+  } else {
+    if (address >> 32)
+      panic("TCGen05 commit requires a shared-memory address");
+    const unsigned rank = shared_cluster_rank(address);
+    auto *core = dynamic_cast<shader_core_ctx *>(thread->get_core());
+    const unsigned local_rank =
+        core ? core->get_cta_cluster_rank(thread->get_hw_ctaid()) : 0;
+    // Check ownership before stripping it. Otherwise an unsupported remote
+    // unicast silently signals the issuer's barrier at the same offset.
+    if (!multicast && rank != local_rank)
+      panic("TCGen05 remote unicast commit is not supported");
+    offset = shared_cluster_offset(address);
+  }
+  info.bar_id = offset;
   info.bar_count = 1;
   assert(info.bar_id < SHARED_MEM_SIZE_MAX && !(info.bar_id % 8) &&
          "TCGen05 commit currently requires a local shared offset");
@@ -502,9 +530,11 @@ void handle_tcgen05_cp_inst(const ptx_instruction *pI,
 
 void handle_tcgen05_shift_inst(const ptx_instruction *pI,
                                ptx_thread_info *thread) {
-  tcgen05_assert_cta_group1(pI);
-  assert(pI->get_num_operands() >= 1);
+  (void)pI;
   (void)thread;
+  // Unlike a fence, SHIFT modifies TMEM. Charging latency without moving its
+  // rows silently produces wrong results; retain an explicit feature boundary.
+  panic("tcgen05.shift data movement is not supported");
 }
 
 void handle_tcgen05_fence_inst(const ptx_instruction *pI,

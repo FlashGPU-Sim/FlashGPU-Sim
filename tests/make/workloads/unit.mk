@@ -607,3 +607,16 @@ $(OBJ_DIR)/sm120/support/sass_functional_common.cc.o: \
 # This fixture constructs instruction objects directly, including default fields.
 $(foreach arch,sm90 sm100 sm120,$(OBJ_DIR)/$(arch)/unit/instruction_classification_test.cc.o): \
   $(SRC_DIR)/abstract_hardware_model.h
+
+# Exercise TCGen05 boundary handlers using real PTX and simulator object layouts.
+$(OBJ_DIR)/sm100/host_checks/tcgen05_boundary_test.cc.o: \
+  INCLUDES += -I.. -I../libcuda -I$(UNIT_SIM_BUILD_DIR)/cuda-sim
+$(OBJ_DIR)/sm100/host_checks/tcgen05_boundary_test.cc.o: \
+  GPGPUSIM_FLAGS += -DFLASH_GPGPU_SIM -DFLASH_GPGPU_SIM_OMP
+$(OBJ_DIR)/sm100/host_checks/tcgen05_boundary_test.cc.o: \
+  $(UNIT_MK) $(TEST_SRC_DIR)/host_checks/parser_context.h \
+  $(SRC_DIR)/kernel_info.h $(SRC_DIR)/cuda-sim/ptx_sim.h \
+  $(SRC_DIR)/gpgpu-sim/flash/tcgen05.h \
+  $(SRC_DIR)/gpgpu-sim/flash/tb_cluster.h \
+  $(SRC_DIR)/abstract_hardware_model.h \
+  $(UNIT_SIM_BUILD_DIR)/cuda-sim/ptx.tab.h

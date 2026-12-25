@@ -1,5 +1,9 @@
 # Blackwell paired-CTA extraction (private draft)
 
+> Historical extraction scope. For the assembled public draft #71, use the
+> [current functional coverage](blackwell-functional-coverage.md) and
+> [integration review](blackwell-integration-review.md).
+
 `feature/blackwell-paired-cta` extends `feature/blackwell-mma`. Backend changes,
 PTX/SASS adapters, and complete numerical launch fixtures travel together.
 This branch does not introduce Rubin or change production presets.

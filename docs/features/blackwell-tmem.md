@@ -1,5 +1,9 @@
 # Blackwell TMEM data movement: shared backend and both frontends
 
+> Historical extraction scope. For the assembled public draft #71, use the
+> [current functional coverage](blackwell-functional-coverage.md) and
+> [integration review](blackwell-integration-review.md).
+
 This feature is a functional unit, not a backend-only preparation PR. It brings
 allocation, register transfers, shared-memory copies and their completion path
 together with PTX/SASS CUDA launch tests. The private preparation branch is

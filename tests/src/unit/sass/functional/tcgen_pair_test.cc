@@ -107,6 +107,19 @@ TEST(Tcgen05PairAdapter, InvalidCommitOwnerDoesNotArrive) {
   EXPECT_EQ(f.run().status, step_status::kUnsupported);
   EXPECT_EQ(f.cta[0].mbarrier_pending_arrivals(128), 1u);
 }
+TEST(Tcgen05PairAdapter, RemoteUnicastCommitRejectsWithoutArrivingEitherCta) {
+  for (unsigned issuer : {0u, 1u}) {
+    PairFixture f("UTCBAR", "[UR0], URZ", issuer);
+    for (auto &cta : f.cta)
+      ASSERT_TRUE(cta.initialize_mbarrier(128, 1));
+    f.state.write_uniform_register(0, ((issuer ^ 1u) << 24) | 128);
+    EXPECT_EQ(f.run().status, step_status::kUnsupported);
+    EXPECT_EQ(f.state.pc, 0u);
+    for (const auto &cta : f.cta)
+      EXPECT_EQ(cta.mbarrier_pending_arrivals(128), 1u);
+    EXPECT_FALSE(f.context.mbarrier_effects[0].valid);
+  }
+}
 TEST(Tcgen05PairAdapter, OverCompletingWarpDoesNotPartiallyStore) {
   PairFixture f("STAS", "[R0.64], R8");
   ASSERT_TRUE(f.cta[1].initialize_mbarrier(128, 1));
