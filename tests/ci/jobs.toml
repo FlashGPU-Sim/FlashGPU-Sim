@@ -45,12 +45,25 @@ tests = [
   { name = "unit", group = "unit" },
   { name = "host-checks", group = "host_checks" },
   { name = "core-regressions", group = "core" },
-  { name = "integration", group = "integration" },
   { name = "blackwell", group = "blackwell", gtest_filter = "BlackwellVectorLdstIntegrationTest.*", post_check = "tests/scripts/check_vector_v8_transactions.py" },
   { name = "barrier", group = "barrier" },
-  { name = "tma", group = "tma", gtest_filter = "*-*CPAsyncMethod*" },
   { name = "mma", group = "mma" },
   { name = "trace", group = "trace", profile = "gpt2" },
+]
+
+# These suites consumed about 41 and 21 minutes including their builds in CI.
+# Run them separately so core + integration + TMA cannot exhaust one job's
+# 80-minute budget before MMA and trace run. Keep selections and gates intact.
+[jobs.sm120-integration]
+arch = "sm120"
+tests = [
+  { name = "integration", group = "integration" },
+]
+
+[jobs.sm120-tma]
+arch = "sm120"
+tests = [
+  { name = "tma", group = "tma", gtest_filter = "*-*CPAsyncMethod*" },
 ]
 
 [jobs.sm100-core]
@@ -58,6 +71,7 @@ arch = "sm100"
 # Predecode fixtures contain PTX 9.0; use the same pinned toolkit as the
 # Blackwell dual-frontend jobs, including the runtime SASS-guide assembler.
 cuda = "13.3"
+pre_checks = ["tests/scripts/test_opcode_build_dependencies.py"]
 tests = [
   { name = "unit", group = "unit" },
   { name = "host-checks", group = "host_checks" },

@@ -378,6 +378,9 @@ unsigned source_width(const instruction &source, size_t index) {
   if (base == "STG" && has_modifier(source.opcode, "256") &&
       (index == 1 || index == 2))
     return 4;
+  if ((base == "I2F" || base == "UI2F") && index == 1 &&
+      has_modifier(source.opcode, "U64"))
+    return 2;
   if ((base == "ST" || base == "STG" || base == "STS" || base == "STL") &&
       index == 1)
     return std::max(1u, memory_width(source.opcode) / 4);

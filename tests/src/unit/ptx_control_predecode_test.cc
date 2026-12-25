@@ -4,8 +4,8 @@
 #include <fstream>
 #include <string>
 
-#include "libcuda/gpgpu_context.h"
-#include "ptx.tab.h"
+#include "../../../libcuda/gpgpu_context.h"
+#include "cuda-sim/opcodes.h"
 
 CUctx_st *GPGPUSim_Context(gpgpu_context *ctx);
 

@@ -30,10 +30,12 @@ void print_at_guard(unsigned rank) {
   _exit(0);
 }
 TEST(TensorMapDiagnostics, InvalidRanksNeverReadBeyondDescriptor) {
+  ::testing::FLAGS_gtest_death_test_style = "threadsafe";
   for (unsigned rank : {5u, 2581408u, std::numeric_limits<unsigned>::max()})
     EXPECT_EXIT(print_at_guard(rank), ::testing::ExitedWithCode(0), "") << rank;
 }
 TEST(TensorMapDiagnostics, ValidRanksRemainPrintable) {
+  ::testing::FLAGS_gtest_death_test_style = "threadsafe";
   for (unsigned rank=0; rank<5; ++rank)
     EXPECT_EXIT(print_at_guard(rank), ::testing::ExitedWithCode(0), "") << rank;
 }

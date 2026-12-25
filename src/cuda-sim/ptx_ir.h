@@ -32,6 +32,7 @@
 #include "../abstract_hardware_model.h"
 
 #include <assert.h>
+#include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <list>
@@ -1832,10 +1833,17 @@ class arg_buffer_t {
     } else {
       m_is_param = true;
       m_is_reg = false;
-      m_param_value.resize(sizeof(ptx_reg_t));
-      // new (m_param_value) ptx_reg_t(source_value);
-      memcpy(m_param_value.data(), &source_value, sizeof(ptx_reg_t));
-      m_param_bytes = sizeof(ptx_reg_t);
+      // Copy only the destination slot. A full register union can overwrite
+      // the next local variable in the caller's frame on return.
+      const unsigned bytes = dst_sym->get_size_in_bytes();
+      if (bytes == 0 || bytes > sizeof(source_value)) {
+        fprintf(stderr,
+                "GPGPU-Sim PTX: invalid register copy into %u-byte param '%s'\n",
+                bytes, dst_sym->name().c_str());
+        abort();
+      }
+      m_param_value.resize(bytes);
+      memcpy(m_param_value.data(), &source_value, bytes);
     }
   }
   arg_buffer_t(const symbol *dst_sym, const operand_info &src_op,
@@ -1871,7 +1879,6 @@ class arg_buffer_t {
       m_is_param = true;
       m_is_reg = false;
       m_param_value.resize(array_size);
-      m_param_bytes = array_size;
       memcpy(m_param_value.data(), source_param_value_array, array_size);
     }
   }
@@ -1888,7 +1895,7 @@ class arg_buffer_t {
   }
   size_t get_param_buffer_size() const {
     assert(m_is_param);
-    return m_param_bytes;
+    return m_param_value.size();
   }
 
   const symbol *get_dst() const { return m_dst; }
@@ -1909,7 +1916,6 @@ class arg_buffer_t {
 
   // source is param
   std::vector<unsigned char> m_param_value;
-  unsigned m_param_bytes = 0;
 };
 
 typedef std::list<arg_buffer_t> arg_buffer_list_t;

@@ -3999,6 +3999,10 @@ void gpgpu_sim::cycle() {
           gpu_occupancy.aggregate_theoretical_warp_slots);
     }
 #endif
+    // Commit cross-core functional RMWs only after every cluster has issued.
+    // Use the same boundary with one host thread and without OpenMP.
+    for (unsigned i = 0; i < m_shader_config->n_simt_clusters; ++i)
+      m_cluster[i]->commit_functional_effects();
     const uint64_t clc_now = gpu_tot_sim_cycle + gpu_sim_cycle;
     for (unsigned i = 0; i < m_shader_config->n_simt_clusters; ++i)
       for (unsigned j = 0; j < m_cluster[i]->num_cores(); ++j)

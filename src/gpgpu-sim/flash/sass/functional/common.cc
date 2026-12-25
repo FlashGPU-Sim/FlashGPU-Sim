@@ -1,5 +1,7 @@
 #include "../../bfloat_conversion.h"
 #include "../../fp16_conversion.h"
+#include "../../functional_effects.h"
+#include "../../panic.h"
 #include "internal.h"
 
 #include <cmath>
@@ -9,6 +11,19 @@
 namespace flash_gpgpu_sim {
 namespace sass {
 namespace functional_detail {
+
+std::mutex global_atomic_mutex;
+
+step_result apply_global_atomic(std::function<step_result()> operation) {
+  if (functional_effect_queue::defer([operation] {
+        const step_result result = operation();
+        if (result.status != step_status::kAdvanced)
+          panic(result.detail);
+      }))
+    return {step_status::kAdvanced, {}};
+  std::lock_guard<std::mutex> lock(global_atomic_mutex);
+  return operation();
+}
 
 step_result unsupported(const instruction &inst, const std::string &reason) {
   std::ostringstream detail;

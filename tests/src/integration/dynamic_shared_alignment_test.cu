@@ -36,6 +36,8 @@ TEST(DynamicSharedAlignment, DeclaredAlignmentAcrossLaunchSizes) {
     ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
     unsigned host[4];
     ASSERT_EQ(cudaMemcpy(host, device, sizeof(host), cudaMemcpyDeviceToHost), cudaSuccess);
+    // An unset base of zero passes the modulo check but overlaps the prefix.
+    EXPECT_GE(host[0], sizeof(unsigned));
     EXPECT_EQ(host[0] % 1024, 0u);
     EXPECT_EQ(host[1], 0x12345678u);
     EXPECT_EQ(host[2], bytes ? 7u : 0u);
