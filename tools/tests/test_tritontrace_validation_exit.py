@@ -8,6 +8,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+import os
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from TritonTrace.harness import HarnessGenerator
@@ -97,6 +98,67 @@ class GeneratedHarnessExitTest(unittest.TestCase):
             self.assertNotEqual(result.returncode, 0, result.stdout + result.stderr)
             self.assertIn("Validation FAILED for arg[0]", result.stdout)
             self.assertIn("Validation PASSED for arg[1]", result.stdout)
+
+    def test_sweep_records_failed_launch_and_continues(self):
+        script = (Path(__file__).resolve().parents[2] /
+                  "tests/dsl/triton/validation/sweep_tests.sh")
+        bash = shutil.which("bash")
+        if not bash:
+            self.skipTest("Bash is unavailable")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            repo = root / "repo"
+            validation_dir = repo / "tests/dsl/triton/validation"
+            validation_dir.mkdir(parents=True)
+            script = validation_dir / "sweep_tests.sh"
+            shutil.copy2(
+                Path(__file__).resolve().parents[2] /
+                "tests/dsl/triton/validation/sweep_tests.sh", script
+            )
+            config_dir = repo / "configs/SM120_RTX5090"
+            config_dir.mkdir(parents=True)
+            source_config_dir = (Path(__file__).resolve().parents[2] /
+                                 "configs/SM120_RTX5090")
+            for name in ("gpgpusim.config", "config_ampere_islip.icnt",
+                         "sass_primary_hints.rules"):
+                shutil.copy2(source_config_dir / name, config_dir / name)
+            (repo / "setup_environment").write_text(
+                "export GPGPUSIM_SETUP_ENVIRONMENT_WAS_RUN=1\n"
+            )
+            tracking = root / "tracking" / "test_tma_gemm"
+            for value, body in (
+                (128, "echo 'Validation FAILED for arg[0]'; exit 1"),
+                (256, "echo 'Validation PASSED for arg[0]'; exit 0"),
+            ):
+                launcher_dir = tracking / f"size_{value}" / "launchers"
+                launcher_dir.mkdir(parents=True)
+                launcher = launcher_dir / "kernel_tma_gemm_launch1"
+                launcher.write_text(f"#!/usr/bin/env bash\n{body}\n")
+                launcher.chmod(0o755)
+
+            cuda = root / "cuda"
+            cuda.mkdir()
+
+            env = os.environ.copy()
+            env["CUDA_INSTALL_PATH"] = str(cuda)
+            env["TRITON_TRACKING_ROOT"] = str(root / "tracking")
+            env.pop("GPGPUSIM_POWER_MODEL", None)
+            result = subprocess.run(
+                [bash, str(script), "tma_gemm", "run", "128", "256"],
+                env=env, capture_output=True, text=True, timeout=30,
+            )
+
+            self.assertNotEqual(result.returncode, 0, result.stdout + result.stderr)
+            self.assertIn("Running GPGPU-Sim for size=256", result.stdout,
+                          result.stdout + result.stderr)
+            summary = tracking / "results" / "sim-log" / "summary.csv"
+            self.assertTrue(summary.exists(), result.stdout + result.stderr)
+            rows = summary.read_text().splitlines()
+            self.assertTrue(any(row.startswith("128,128,128,") and row.endswith(",FAILED")
+                                for row in rows), rows)
+            self.assertTrue(any(row.startswith("256,256,256,") and row.endswith(",PASSED")
+                                for row in rows), rows)
 
 
 if __name__ == "__main__":
