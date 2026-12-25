@@ -34,6 +34,8 @@
 #define SHADER_H
 
 #include "flash/shared_fence_ordering.h"
+#include "flash/functional_effects.h"
+
 #include <assert.h>
 #include <math.h>
 #include <stdint.h>
@@ -878,6 +880,7 @@ class opndcoll_rfu_t {  // operand collector based register file unit
  private:
   void process_banks() { m_arbiter.reset_alloction(); }
 
+  void init_collector_units(const core_config *config);
   void dispatch_ready_cu();
   void allocate_cu(unsigned port);
   void allocate_reads();
@@ -4012,6 +4015,7 @@ class exec_shader_core_ctx : public shader_core_ctx {
 };
 
 class simt_core_cluster {
+  flash_gpgpu_sim::functional_effect_queue m_functional_effects;
  public:
   simt_core_cluster(class gpgpu_sim *gpu, unsigned cluster_id,
                     const shader_core_config *config,
@@ -4019,6 +4023,7 @@ class simt_core_cluster {
                     memory_stats_manager_t *mstats);
 
   void core_cycle();
+  void commit_functional_effects() { m_functional_effects.commit(); }
   void icnt_cycle();
   // Advance intra-GPC DSM fabric. Call after core_cycle.
   void dsm_cycle();

@@ -365,23 +365,29 @@ void function_info::recognize_dynamic_shared_mem() {
 }
 
 void function_info::alloc_dyn_shared_mem(int shared_mem_size) {
-  // Handle dynamic shared memory for extern shared symbols
-    printf("GPGPU-Sim PTX: Setting up dynamic shared memory: size=%d bytes\n",
-      shared_mem_size);
+  // A kernel can take the extern symbol's address even on a zero-byte launch.
+  if (!shared_mem_size && !m_local_dyn_shared_mem_symbol) return;
+  printf("GPGPU-Sim PTX: Setting up dynamic shared memory: size=%d bytes\n",
+         shared_mem_size);
 
   symbol_table *symtab = get_symtab();
 
   if (m_local_dyn_shared_mem_symbol) {
     addr_t addr = symtab->get_shared_next();
-    // Simple address padding for alignment
+    // Keep the legacy size-based padding for small power-of-two allocations.
     unsigned alignto = 128;
-    if (shared_mem_size < 128 &&
+    if (shared_mem_size > 0 && shared_mem_size < 128 &&
         (shared_mem_size & (shared_mem_size - 1)) == 0) {
       alignto = shared_mem_size;
     }
-    addr_t addr_pad = alignto ? ((alignto - (addr % alignto)) % alignto) : 0;
-        printf("GPGPU-Sim PTX: Allocating local dyn shared mem symbol %s from "
-          "0x%llx to 0x%llx (size %d)\n",
+    // The symbol's declared alignment applies to every launch.
+    const int declared_alignment =
+        m_local_dyn_shared_mem_symbol->type()->get_key().get_alignment_spec();
+    if (declared_alignment > 0)
+      alignto = std::max(alignto, static_cast<unsigned>(declared_alignment));
+    addr_t addr_pad = (alignto - (addr % alignto)) % alignto;
+    printf("GPGPU-Sim PTX: Allocating local dyn shared mem symbol %s from "
+           "0x%llx to 0x%llx (size %d)\n",
            m_local_dyn_shared_mem_symbol->name().c_str(), addr + addr_pad,
            addr + addr_pad + shared_mem_size, shared_mem_size);
     m_local_dyn_shared_mem_symbol->set_address(addr + addr_pad);
@@ -752,7 +758,8 @@ std::string cuda_sim::ptx_get_insn_str(address_type pc) {
 
 void ptx_instruction::set_fp_or_int_archop() {
   oprnd_type = UN_OP;
-  if ((m_opcode == MEMBAR_OP) || (m_opcode == SSY_OP) || (m_opcode == BRA_OP) ||
+  if ((m_opcode == TRAP_OP) || (m_opcode == BRKPT_OP) ||
+      (m_opcode == MEMBAR_OP) || (m_opcode == SSY_OP) || (m_opcode == BRA_OP) ||
       (m_opcode == BAR_OP) || (m_opcode == RET_OP) || (m_opcode == RETP_OP) ||
       (m_opcode == NOP_OP) || (m_opcode == EXIT_OP) || (m_opcode == CALLP_OP) ||
       (m_opcode == CALL_OP) || (m_opcode == TENSORMAP_OP) || (m_opcode == FENCE_OP) ||
@@ -793,7 +800,8 @@ void ptx_instruction::set_fp_or_int_archop() {
 
 void ptx_instruction::set_mul_div_or_other_archop() {
   sp_op = OTHER_OP;
-  if ((m_opcode != MEMBAR_OP) && (m_opcode != SSY_OP) && (m_opcode != BRA_OP) &&
+  if ((m_opcode != TRAP_OP) && (m_opcode != BRKPT_OP) &&
+      (m_opcode != MEMBAR_OP) && (m_opcode != SSY_OP) && (m_opcode != BRA_OP) &&
       (m_opcode != BAR_OP) && (m_opcode != EXIT_OP) && (m_opcode != NOP_OP) &&
       (m_opcode != RETP_OP) && (m_opcode != RET_OP) && (m_opcode != CALLP_OP) &&
       (m_opcode != CALL_OP) && (m_opcode != TENSORMAP_OP) && (m_opcode != FENCE_OP) &&

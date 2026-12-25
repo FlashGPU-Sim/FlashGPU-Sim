@@ -43,6 +43,7 @@ tests = [
 arch = "sm120"
 tests = [
   { name = "unit", group = "unit" },
+  { name = "host-checks", group = "host_checks" },
   { name = "core-regressions", group = "core" },
   { name = "blackwell", group = "blackwell", gtest_filter = "BlackwellVectorLdstIntegrationTest.*", post_check = "tests/scripts/check_vector_v8_transactions.py" },
   { name = "barrier", group = "barrier" },
@@ -50,8 +51,9 @@ tests = [
   { name = "trace", group = "trace", profile = "gpt2" },
 ]
 
-# These groups take roughly 35 and 20 minutes on slower hosted runners.
-# Keep their selections intact while avoiding the combined 80-minute step limit.
+# These suites consumed about 41 and 21 minutes including their builds in CI.
+# Run them separately so core + integration + TMA cannot exhaust one job's
+# 80-minute budget before MMA and trace run. Keep selections and gates intact.
 [jobs.sm120-integration]
 arch = "sm120"
 tests = [
@@ -66,8 +68,10 @@ tests = [
 
 [jobs.sm100-core]
 arch = "sm100"
+pre_checks = ["tests/scripts/test_opcode_build_dependencies.py"]
 tests = [
   { name = "unit", group = "unit" },
+  { name = "host-checks", group = "host_checks" },
   { name = "integration", group = "integration" },
   { name = "barrier", group = "barrier" },
   { name = "tma", group = "tma" },
@@ -77,6 +81,7 @@ tests = [
 arch = "sm90"
 tests = [
   { name = "unit", group = "unit" },
+  { name = "host-checks", group = "host_checks" },
   { name = "integration", group = "integration", post_check = "tests/scripts/check_cp_async_size.py" },
   { name = "barrier", group = "barrier" },
   { name = "wgmma", group = "wgmma" },
