@@ -4,6 +4,7 @@ config = "SM90_H100"
 
 [workloads]
 sources = [
+  "unit/instruction_classification_test.cc",
   "host_checks/tensormap_diagnostic_test.cc",
   "host_checks/ptx_tensor_coords_test.cc",
   "host_checks/ptx_integer_literal_test.cc",
