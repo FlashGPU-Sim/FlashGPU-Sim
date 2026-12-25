@@ -34,6 +34,7 @@
 #include "../../../shader.h"
 #include "../../frontend/execution_frontend.h"
 #include "../../panic.h"
+#include "../../tb_cluster.h"
 #include "../runtime/runtime_adapter.h"
 #include "timing_runtime.h"
 #include <climits>
@@ -71,10 +72,28 @@ public:
         inst.warp_id(), inst,
         core_.m_gpu->gpu_tot_sim_cycle + core_.m_gpu->gpu_sim_cycle,
         core_.m_gpu->get_config().get_core_freq());
-    for (const auto &initial : inst.native_mbarrier_initializations)
-      core_.m_barriers.initialize_native_stored_barrier(
-          core_.m_warp[inst.warp_id()]->get_cta_id(), inst.warp_id(),
-          initial.bar_id, initial.bar_count, initial.bar_parity);
+    for (const auto &initial : inst.native_mbarrier_initializations) {
+      auto *owner = &core_;
+      unsigned warp = inst.warp_id();
+      unsigned cta = core_.m_warp[warp]->get_cta_id();
+      if (initial.target_cta_rank != UINT32_MAX) {
+        tb_cluster_target_t target;
+        if (!resolve_tb_cluster_rank(&core_, cta, initial.target_cta_rank,
+                                     &target))
+          panic("stored mbarrier import targets a nonresident CTA");
+        owner = dynamic_cast<exec_shader_core_ctx *>(target.core);
+        if (!owner)
+          panic("stored mbarrier import requires an execution frontend");
+        cta = target.cta_slot;
+        const auto warps = owner->active_warp_mask(cta);
+        for (warp = 0; warp < warps.size() && !warps.test(warp); ++warp) {
+        }
+        if (warp == warps.size())
+          panic("stored mbarrier import target has no active warp");
+      }
+      owner->m_barriers.initialize_native_stored_barrier(
+          cta, warp, initial.bar_id, initial.bar_count, initial.bar_parity);
+    }
     if (result.instruction_refill_delay != 0) {
       // A target can be fetched two cycles before issue. Start the refill
       // after the native control delay so the configured value remains an

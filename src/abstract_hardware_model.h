@@ -1190,7 +1190,13 @@ public:
     return mbarrier_info[laneid];
   }
   // Initial state decoded from a native shared-memory barrier store.
-  std::vector<mbarrier_info_t> native_mbarrier_initializations;
+  struct native_mbarrier_initialization_t {
+    unsigned bar_id = (unsigned)-1;
+    unsigned bar_count = 0;
+    bool bar_parity = false;
+    unsigned target_cta_rank = (unsigned)-1;
+  };
+  std::vector<native_mbarrier_initialization_t> native_mbarrier_initializations;
   void reset_mbarrier_info() {
     for (unsigned i = 0; i < MAX_WARP_SIZE; i++) {
       mbarrier_info[i].reset();

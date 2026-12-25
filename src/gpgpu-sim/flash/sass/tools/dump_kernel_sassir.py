@@ -63,9 +63,9 @@ def extract_kernel_cubin(
     nvdisasm: Path,
     directory: Path,
 ) -> Path:
-    if arch not in ("sm90", "sm120"):
+    if arch not in ("sm90", "sm100", "sm103", "sm120"):
         raise RuntimeError(f"unsupported SASS architecture: {arch}")
-    requested_sm = {"sm90": (9, 0), "sm120": (12, 0)}[arch]
+    requested_sm = {"sm90": (9, 0), "sm100": (10, 0), "sm103": (10, 3), "sm120": (12, 0)}[arch]
     cubins = listed_cubins(cuobjdump, binary)
     # __cudaRegisterFatBinary handles identify runtime fatbin registrations;
     # they are not cuobjdump's ELF ordinals. In particular, CUDA 13 may emit

@@ -171,7 +171,9 @@ step_result execute_utmaldg(const instruction &inst, warp_state &state,
             (!context.cluster->ctas[rank] || !context.cluster->memories[rank]))
           return unsupported(inst, "gather4 target CTA is not resident");
         if (completions & (1u << rank)) {
-          execution_context owner_context = context;
+          execution_context owner_context;
+          owner_context.cta = context.cta;
+          owner_context.memory = context.memory;
           if (context.cluster) {
             owner_context.cta = context.cluster->ctas[rank];
             owner_context.memory = context.cluster->memories[rank];
@@ -179,6 +181,13 @@ step_result execute_utmaldg(const instruction &inst, warp_state &state,
           if (!ensure_mbarrier_imported(mbarrier_address, owner_context))
             return unsupported(inst,
                                "gather4 target mbarrier is uninitialized");
+          // Functional initialization must reach the timing barrier manager
+          // too, including when the completion owner is a peer CTA.
+          for (auto initial : owner_context.imported_mbarriers) {
+            if (context.cluster)
+              initial.target_cta_rank = rank;
+            context.imported_mbarriers.push_back(initial);
+          }
         }
       }
   }

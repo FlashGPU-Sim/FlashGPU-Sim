@@ -1073,10 +1073,11 @@ void project_mbarrier_effects(const execution_context &context,
   target.reset_mbarrier_info();
   target.native_mbarrier_initializations.clear();
   for (const auto &initial : context.imported_mbarriers) {
-    inst_t::mbarrier_info_t info;
+    warp_inst_t::native_mbarrier_initialization_t info;
     info.bar_id = initial.address;
     info.bar_count = initial.count;
     info.bar_parity = initial.parity;
+    info.target_cta_rank = initial.target_cta_rank;
     target.native_mbarrier_initializations.push_back(info);
   }
   const bool try_wait = target.get_mbarrier_static_info().operation ==
