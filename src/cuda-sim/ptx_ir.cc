@@ -1761,6 +1761,11 @@ ptx_instruction::ptx_instruction(
       case TENSORMAP_OPTION:
       case READ_OPTION:
       case BULK_GROUP_OPTION:
+      case MMIO_OPTION:
+      case CP_MASK_OPTION:
+      case MULTIMEM_OPTION:
+      case BULK_OPTION:
+      case REDUCE_OPTION:
       case CLUSTER_OPTION:
       case MULTICAST_CLUSTER_OPTION:
       case M8N8_OPTION:
@@ -1815,7 +1820,9 @@ ptx_instruction::ptx_instruction(
    * cp.reduce.async.bulk uses the same opcode path but carries a scalar
    * reduction type such as .f32, so preserve it when present.
    */
-  if (opcode == TMA_OP || opcode == TMA_PREFETCH_OP) {
+  if (opcode == TMA_OP || opcode == TMA_PREFETCH_OP ||
+      opcode == MULTIMEM_CP_OP ||
+      (opcode == ST_OP && m_scalar_type.empty())) {  // st.bulk: no type
     if (m_scalar_type.empty()) {
       m_scalar_type.push_back(B64_TYPE);
     }

@@ -79,6 +79,11 @@ class ptx_recognizer;
 
 using half_float::half;
 
+static bool ptx_has_option(const ptx_instruction *pI, int option) {
+  const auto &options = pI->get_options();
+  return std::find(options.begin(), options.end(), option) != options.end();
+}
+
 static void normalize_scoped_shared_space(memory_space_t &space,
                                           const ptx_instruction *pI) {
   if (space != generic_space) return;
@@ -3997,6 +4002,16 @@ void ld_exec(const ptx_instruction *pI, ptx_thread_info *thread) {
 
   decode_space(space, thread, src1, mem, addr);
 
+  if (ptx_has_option(pI, MMIO_OPTION) &&
+      (space != global_space || !ptx_has_option(pI, SYS_OPTION) ||
+       !(ptx_has_option(pI, ACQUIRE_OPTION) ||
+         ptx_has_option(pI, RELAXED_OPTION)))) {
+    printf("GPGPU-Sim ERROR: ld.mmio requires "
+           ".{acquire,relaxed}.sys global form (fail-closed)\n");
+    fflush(stdout);
+    abort();
+  }
+
   size_t size;
   int t;
   data.u64 = 0;
@@ -4048,6 +4063,187 @@ void ld_exec(const ptx_instruction *pI, ptx_thread_info *thread) {
   }
   thread->m_last_effective_address = addr;
   thread->m_last_memory_space = space;
+}
+
+// multimem.cp.async.bulk / cp.reduce.async.bulk, multimem.st.async and
+// multimem.red.async.  This tree has no multicast virtual-memory layer,
+// so the address is treated as a single global location: copies and
+// reductions land there synchronously (bulk group complete on commit).
+// Form validation is the full PTX form; unsupported forms fail closed.
+namespace {
+[[noreturn]] void multimem_fatal(const char *what) {
+  printf("GPGPU-Sim ERROR: multimem %s (fail-closed)\n", what);
+  fflush(stdout);
+  abort();
+}
+size_t multimem_elem_bytes(unsigned type) {
+  switch (type) {
+    case U64_TYPE: case S64_TYPE: case B64_TYPE: case F64_TYPE: return 8;
+    case F16_TYPE: case BF16_TYPE: case U16_TYPE: case S16_TYPE:
+    case B16_TYPE: return 2;
+    default: return 4;
+  }
+}
+uint64_t multimem_reduce_elem(unsigned op, unsigned type, uint64_t a,
+                              uint64_t b) {
+  const size_t elem = multimem_elem_bytes(type);
+  if (type == F32_TYPE) {
+    float fa, fb;
+    uint32_t ua = (uint32_t)a, ub = (uint32_t)b;
+    std::memcpy(&fa, &ua, 4);
+    std::memcpy(&fb, &ub, 4);
+    float r = op == ATOMIC_ADD ? fa + fb
+              : op == ATOMIC_MIN ? std::min(fa, fb)
+                                 : std::max(fa, fb);
+    uint32_t ur;
+    std::memcpy(&ur, &r, 4);
+    return ur;
+  }
+  if (type == F64_TYPE) {
+    double fa, fb;
+    std::memcpy(&fa, &a, 8);
+    std::memcpy(&fb, &b, 8);
+    double r = op == ATOMIC_ADD ? fa + fb
+               : op == ATOMIC_MIN ? std::min(fa, fb)
+                                  : std::max(fa, fb);
+    uint64_t ur;
+    std::memcpy(&ur, &r, 8);
+    return ur;
+  }
+  if (type == S32_TYPE || type == S64_TYPE) {
+    int64_t sa = elem == 4 ? (int32_t)a : (int64_t)a;
+    int64_t sb = elem == 4 ? (int32_t)b : (int64_t)b;
+    int64_t r = op == ATOMIC_ADD ? sa + sb
+                : op == ATOMIC_MIN ? std::min(sa, sb)
+                                   : std::max(sa, sb);
+    return elem == 4 ? (uint32_t)r : (uint64_t)r;
+  }
+  uint64_t r = op == ATOMIC_ADD ? a + b
+               : op == ATOMIC_MIN ? std::min(a, b)
+               : op == ATOMIC_MAX ? std::max(a, b)
+               : op == ATOMIC_AND ? a & b
+               : op == ATOMIC_OR  ? a | b
+                                  : a ^ b;
+  return elem == 4 ? (uint32_t)r : r;
+}
+}  // namespace
+
+void multimem_cp_impl(const ptx_instruction *pI, ptx_thread_info *thread) {
+  if (!ptx_has_option(pI, ASYNC_OPTION) || !ptx_has_option(pI, BULK_OPTION) ||
+      !ptx_has_option(pI, BULK_GROUP_OPTION))
+    multimem_fatal("cp requires .async.bulk.bulk_group");
+  const bool reduce = ptx_has_option(pI, REDUCE_OPTION);
+  const bool cp_mask = ptx_has_option(pI, CP_MASK_OPTION);
+  if (pI->get_num_operands() < 3) multimem_fatal("cp too few operands");
+  const operand_info &dst = pI->dst();
+  const operand_info &src = pI->src1();
+  uint64_t dst_addr =
+      thread->get_operand_value(dst, dst, U64_TYPE, thread, 1).u64;
+  uint32_t src_addr =
+      thread->get_operand_value(src, src, U32_TYPE, thread, 1).u32;
+  uint64_t size =
+      thread->get_operand_value(pI->src2(), pI->src2(), U64_TYPE, thread, 1)
+          .u64;
+  if (size == 0 || size % 16 != 0 || (dst_addr & 15) || (src_addr & 15))
+    multimem_fatal("cp size/alignment must be nonzero multiples of 16");
+  uint16_t bytemask = 0xffff;
+  if (cp_mask) {
+    if (reduce) multimem_fatal("cp .cp_mask on cp.reduce form");
+    if (pI->get_num_operands() < 4)
+      multimem_fatal("cp .cp_mask missing byteMask");
+    bytemask =
+        thread->get_operand_value(pI->src3(), pI->src3(), U32_TYPE, thread, 1)
+            .u32 &
+        0xffff;
+  }
+  std::vector<uint8_t> buf(size);
+  thread->m_shared_mem->read(src_addr, size, buf.data());
+  memory_space_t space = global_space;
+  memory_space *mem = NULL;
+  addr_t eff = (addr_t)dst_addr;
+  decode_space(space, thread, dst, mem, eff);
+  if (reduce) {
+    const size_t elem = multimem_elem_bytes(pI->get_type());
+    std::vector<uint8_t> old(size);
+    mem->read(eff, size, old.data());
+    for (uint64_t off = 0; off < size; off += elem) {
+      uint64_t a = 0, b = 0;
+      std::memcpy(&a, old.data() + off, elem);
+      std::memcpy(&b, &buf[off], elem);
+      uint64_t r;
+      if (pI->get_atomic() == ATOMIC_INC ||
+          pI->get_atomic() == ATOMIC_DEC) {
+        uint32_t bound = (uint32_t)b, v = (uint32_t)a;
+        r = pI->get_atomic() == ATOMIC_INC
+                ? (v >= bound ? 0 : v + 1)
+                : (v == 0 || v > bound ? bound : v - 1);
+      } else {
+        r = multimem_reduce_elem(pI->get_atomic(), pI->get_type(), a, b);
+      }
+      std::memcpy(old.data() + off, &r, elem);
+    }
+    mem->write(eff, size, old.data(), thread, pI);
+  } else if (cp_mask) {
+    for (uint64_t chunk = 0; chunk < size / 16; chunk++)
+      for (int byte = 0; byte < 16; byte++)
+        if (bytemask & (1u << byte))
+          mem->write(eff + chunk * 16 + byte, 1, &buf[chunk * 16 + byte],
+                     thread, pI);
+  } else {
+    mem->write(eff, size, buf.data(), thread, pI);
+  }
+  thread->m_last_effective_address = eff;
+  thread->m_last_memory_space = global_space;
+}
+
+void multimem_st_impl(const ptx_instruction *pI, ptx_thread_info *thread) {
+  if (ptx_has_option(pI, ASYNC_OPTION) &&
+      !(ptx_has_option(pI, RELEASE_OPTION) &&
+        (ptx_has_option(pI, GPU_OPTION) ||
+         ptx_has_option(pI, SYS_OPTION))))
+    multimem_fatal("st.async requires .release.{gpu,sys}");
+  const operand_info &dst = pI->dst();
+  uint64_t addr =
+      thread->get_operand_value(dst, dst, U64_TYPE, thread, 1).u64;
+  uint64_t value = thread->get_operand_value(pI->src1(), pI->src1(),
+                                             pI->get_type(), thread, 1)
+                       .u64;
+  memory_space_t space = global_space;
+  memory_space *mem = NULL;
+  addr_t eff = (addr_t)addr;
+  decode_space(space, thread, dst, mem, eff);
+  mem->write(eff, multimem_elem_bytes(pI->get_type()), &value, thread, pI);
+  thread->m_last_effective_address = eff;
+  thread->m_last_memory_space = global_space;
+}
+
+void multimem_red_impl(const ptx_instruction *pI, ptx_thread_info *thread) {
+  if (ptx_has_option(pI, ASYNC_OPTION) &&
+      !(ptx_has_option(pI, RELEASE_OPTION) &&
+        (ptx_has_option(pI, GPU_OPTION) ||
+         ptx_has_option(pI, SYS_OPTION)) &&
+        pI->get_atomic() == ATOMIC_ADD &&
+        (pI->get_type() == U32_TYPE || pI->get_type() == S32_TYPE ||
+         pI->get_type() == U64_TYPE)))
+    multimem_fatal("red.async requires .release.{gpu,sys}.add.{u32,s32,u64}");
+  const operand_info &dst = pI->dst();
+  uint64_t addr =
+      thread->get_operand_value(dst, dst, U64_TYPE, thread, 1).u64;
+  uint64_t value = thread->get_operand_value(pI->src1(), pI->src1(),
+                                             pI->get_type(), thread, 1)
+                       .u64;
+  memory_space_t space = global_space;
+  memory_space *mem = NULL;
+  addr_t eff = (addr_t)addr;
+  decode_space(space, thread, dst, mem, eff);
+  const size_t elem = multimem_elem_bytes(pI->get_type());
+  uint64_t old = 0;
+  mem->read(eff, elem, &old);
+  uint64_t r =
+      multimem_reduce_elem(pI->get_atomic(), pI->get_type(), old, value);
+  mem->write(eff, elem, &r, thread, pI);
+  thread->m_last_effective_address = eff;
+  thread->m_last_memory_space = global_space;
 }
 
 void ld_impl(const ptx_instruction *pI, ptx_thread_info *thread) {
@@ -5567,7 +5763,37 @@ void rcp_impl(const ptx_instruction *pI, ptx_thread_info *thread) {
 }
 
 void red_impl(const ptx_instruction *pI, ptx_thread_info *thread) {
-  inst_not_implemented(pI);
+  // red.async{.mmio}.release.{gpu,sys}{.global}.add.{u32,s32,u64,s64}
+  // [a], b;  Other red forms remain not implemented in this tree.
+  if (!(ptx_has_option(pI, ASYNC_OPTION) &&
+        ptx_has_option(pI, RELEASE_OPTION) &&
+        (ptx_has_option(pI, GPU_OPTION) ||
+         ptx_has_option(pI, SYS_OPTION)) &&
+        pI->get_num_operands() == 2 &&
+        pI->get_atomic() == ATOMIC_ADD &&
+        (pI->get_type() == U32_TYPE || pI->get_type() == S32_TYPE ||
+         pI->get_type() == U64_TYPE || pI->get_type() == S64_TYPE))) {
+    inst_not_implemented(pI);
+    return;
+  }
+  const operand_info &dst = pI->dst();
+  uint64_t addr =
+      thread->get_operand_value(dst, dst, U64_TYPE, thread, 1).u64;
+  uint64_t value = thread->get_operand_value(pI->src1(), pI->src1(),
+                                             pI->get_type(), thread, 1)
+                       .u64;
+  memory_space_t space = global_space;
+  memory_space *mem = NULL;
+  addr_t eff = (addr_t)addr;
+  decode_space(space, thread, dst, mem, eff);
+  const size_t elem = multimem_elem_bytes(pI->get_type());
+  uint64_t old = 0;
+  mem->read(eff, elem, &old);
+  uint64_t r = old + value;
+  if (elem == 4) r = (uint32_t)r;
+  mem->write(eff, elem, &r, thread, pI);
+  thread->m_last_effective_address = eff;
+  thread->m_last_memory_space = global_space;
 }
 
 void rem_impl(const ptx_instruction *pI, ptx_thread_info *thread) {
@@ -6645,6 +6871,37 @@ void ssy_impl(const ptx_instruction *pI, ptx_thread_info *thread) {
 }
 
 void st_impl(const ptx_instruction *pI, ptx_thread_info *thread) {
+  // st.bulk{.weak}{.shared::cta} [a], size, initval;  (initval must be 0)
+  if (ptx_has_option(pI, BULK_OPTION) &&
+      !ptx_has_option(pI, BULK_GROUP_OPTION)) {
+    const operand_info &dst = pI->dst();
+    uint64_t addr =
+        thread->get_operand_value(dst, dst, U64_TYPE, thread, 1).u64;
+    uint64_t size =
+        thread->get_operand_value(pI->src1(), pI->src1(), U64_TYPE, thread, 1)
+            .u64;
+    uint64_t initval =
+        thread->get_operand_value(pI->src2(), pI->src2(), U64_TYPE, thread, 1)
+            .u64;
+    memory_space_t space = pI->get_space();
+    normalize_scoped_shared_space(space, pI);
+    memory_space *mem = NULL;
+    addr_t eff = (addr_t)addr;
+    decode_space(space, thread, dst, mem, eff);
+    if (initval != 0 || size == 0 || size % 8 != 0 || size > 16777216 ||
+        space != shared_space) {
+      printf("GPGPU-Sim ERROR: st.bulk requires shared::cta, size a "
+             "nonzero multiple of 8 up to 16777216, initval 0 "
+             "(fail-closed)\n");
+      fflush(stdout);
+      abort();
+    }
+    std::vector<uint8_t> zeros(size, 0);
+    mem->write(eff & 0xFFFFFFFFULL, size, zeros.data(), thread, pI);
+    thread->m_last_effective_address = eff;
+    thread->m_last_memory_space = space;
+    return;
+  }
   const operand_info &dst = pI->dst();
   const operand_info &src1 = pI->src1();  // may be scalar or vector of regs
   unsigned type = pI->get_type();
@@ -6662,6 +6919,32 @@ void st_impl(const ptx_instruction *pI, ptx_thread_info *thread) {
   addr_t addr = addr_reg.u64;
 
   decode_space(space, thread, dst, mem, addr);
+
+  const bool st_async = ptx_has_option(pI, ASYNC_OPTION);
+  if (ptx_has_option(pI, MMIO_OPTION) && space != global_space) {
+    printf("GPGPU-Sim ERROR: st.mmio requires global form (fail-closed)\n");
+    fflush(stdout);
+    abort();
+  }
+  if (st_async && !ptx_has_option(pI, TMA_MBAR_COMPLETE_BYTES) &&
+      !(ptx_has_option(pI, RELEASE_OPTION) &&
+        (ptx_has_option(pI, GPU_OPTION) ||
+         ptx_has_option(pI, SYS_OPTION)) &&
+        space == global_space)) {
+    printf("GPGPU-Sim ERROR: st.async requires "
+           ".shared::cluster.mbarrier::complete_tx::bytes or "
+           ".release.{gpu,sys} global form (fail-closed)\n");
+    fflush(stdout);
+    abort();
+  }
+  if (st_async && ptx_has_option(pI, TMA_MBAR_COMPLETE_BYTES)) {
+    // No cluster mbarrier complete-tx path in this tree yet; fail
+    // closed rather than dropping the completion.
+    printf("GPGPU-Sim ERROR: st.async mbarrier::complete_tx::bytes "
+           "not implemented (fail-closed)\n");
+    fflush(stdout);
+    abort();
+  }
 
   size_t size;
   int t;

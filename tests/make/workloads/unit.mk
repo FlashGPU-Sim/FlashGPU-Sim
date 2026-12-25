@@ -523,3 +523,11 @@ $(OBJ_DIR)/sm120/core/ptx_mad_test.cc.o: \
 $(OBJ_DIR)/sm120/support/sass_functional_common.cc.o: \
   $(SRC_DIR)/gpgpu-sim/flash/functional_effects.h \
   $(SRC_DIR)/gpgpu-sim/flash/panic.h
+
+$(OBJ_DIR)/sm120/core/ptx_multimem_async_test.cc.o: \
+  INCLUDES += -I.. -I../libcuda -I$(UNIT_SIM_BUILD_DIR)/cuda-sim
+$(OBJ_DIR)/sm120/core/ptx_multimem_async_test.cc.o: \
+  $(wildcard ../libcuda/*.h) $(wildcard ../src/gpgpu-sim/*.h) \
+  ../src/kernel_info.h ../src/cuda-sim/ptx_sim.h ../src/cuda-sim/ptx_ir.h \
+  ../src/gpgpu-sim/flash/frontend/launch_types.h \
+  ../src/gpgpusim_entrypoint.h ../src/abstract_hardware_model.h $(UNIT_MK)
