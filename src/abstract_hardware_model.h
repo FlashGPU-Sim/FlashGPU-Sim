@@ -838,6 +838,7 @@ class inst_t {
     sp_op = OTHER_OP;
     op_pipe = UNKOWN_OP;
     mem_op = NOT_TEX;
+    memory_op = no_memory_op;
     const_cache_operand = 0;
     num_operands = 0;
     num_regs = 0;
