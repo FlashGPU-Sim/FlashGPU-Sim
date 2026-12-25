@@ -822,6 +822,7 @@ do_run() {
     local status=$?
     set -e
     end_wall="$(date +%s)"
+    echo "single_launch_process_exit_code $status" >> "$log_file"
     echo "single_launch_wall_time_sec $((end_wall - start_wall))" >> "$log_file"
 
     if [[ "$status" == "0" ]] && grep -q 'Validation PASSED' "$log_file"; then
@@ -1339,6 +1340,8 @@ extract_sim_metrics() {
         else
             validation="FAILED"
         fi
+    elif grep -q '^single_launch_process_exit_code [1-9]' "$log_file"; then
+        validation="FAILED"
     elif grep -q 'Validation PASSED' "$log_file"; then
         validation="PASSED"
     else

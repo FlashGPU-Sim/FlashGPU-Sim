@@ -129,6 +129,7 @@ class GeneratedHarnessExitTest(unittest.TestCase):
             tracking = root / "tracking" / "test_tma_gemm"
             for value, body in (
                 (128, "echo 'Validation FAILED for arg[0]'; exit 1"),
+                (192, "echo 'Validation PASSED for arg[0]'; exit 1"),
                 (256, "echo 'Validation PASSED for arg[0]'; exit 0"),
             ):
                 launcher_dir = tracking / f"size_{value}" / "launchers"
@@ -145,7 +146,7 @@ class GeneratedHarnessExitTest(unittest.TestCase):
             env["TRITON_TRACKING_ROOT"] = str(root / "tracking")
             env.pop("GPGPUSIM_POWER_MODEL", None)
             result = subprocess.run(
-                [bash, str(script), "tma_gemm", "run", "128", "256"],
+                [bash, str(script), "tma_gemm", "run", "128", "192", "256"],
                 env=env, capture_output=True, text=True, timeout=30,
             )
 
@@ -156,6 +157,8 @@ class GeneratedHarnessExitTest(unittest.TestCase):
             self.assertTrue(summary.exists(), result.stdout + result.stderr)
             rows = summary.read_text().splitlines()
             self.assertTrue(any(row.startswith("128,128,128,") and row.endswith(",FAILED")
+                                for row in rows), rows)
+            self.assertTrue(any(row.startswith("192,192,192,") and row.endswith(",FAILED")
                                 for row in rows), rows)
             self.assertTrue(any(row.startswith("256,256,256,") and row.endswith(",PASSED")
                                 for row in rows), rows)
