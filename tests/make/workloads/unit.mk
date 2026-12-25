@@ -603,3 +603,7 @@ $(OBJ_DIR)/sm120/core/ptx_mad_test.cc.o: \
 $(OBJ_DIR)/sm120/support/sass_functional_common.cc.o: \
   $(SRC_DIR)/gpgpu-sim/flash/functional_effects.h \
   $(SRC_DIR)/gpgpu-sim/flash/panic.h
+
+# This fixture constructs instruction objects directly, including default fields.
+$(foreach arch,sm90 sm100 sm120,$(OBJ_DIR)/$(arch)/unit/instruction_classification_test.cc.o): \
+  $(SRC_DIR)/abstract_hardware_model.h
