@@ -627,17 +627,23 @@ step_result execute_atomg_exchange(const instruction &inst, warp_state &state,
         location += term->negated ? uint64_t{0} - component : component;
       }
     }
-    uint32_t discarded = 0;
     const uint32_t value = state.read_register(lane, source->index);
     context.record_memory_access(lane, memory_space::kGlobal, location,
                                  sizeof(value), false);
-    std::lock_guard<std::mutex> lock(global_atomic_mutex);
-    if (!context.memory->read(memory_space::kGlobal, location, &discarded,
-                              sizeof(discarded)) ||
-        !context.memory->write(memory_space::kGlobal, location, &value,
-                               sizeof(value)))
-      return memory_fault(inst, memory_space::kGlobal, location,
-                          sizeof(uint32_t));
+    functional_memory *memory = context.memory;
+    const step_result effect =
+        apply_global_atomic([memory, &inst, location, value] {
+          uint32_t discarded = 0;
+          if (!memory->read(memory_space::kGlobal, location, &discarded,
+                            sizeof(discarded)) ||
+              !memory->write(memory_space::kGlobal, location, &value,
+                             sizeof(value)))
+            return memory_fault(inst, memory_space::kGlobal, location,
+                                sizeof(value));
+          return step_result{step_status::kAdvanced, {}};
+        });
+    if (effect.status != step_status::kAdvanced)
+      return effect;
   }
   advance(inst, state);
   return {step_status::kAdvanced, {}};
@@ -668,21 +674,29 @@ step_result execute_atomg_add(const instruction &inst, warp_state &state,
         static_cast<uint64_t>(address->address_offset);
     if ((location % alignof(uint32_t)) != 0)
       return unsupported(inst, "ATOMG.ADD address must be 4-byte aligned");
-    std::lock_guard<std::mutex> lock(global_atomic_mutex);
-    uint32_t old_value = 0;
-    if (!context.memory->read(memory_space::kGlobal, location, &old_value,
-                              sizeof(old_value)))
-      return memory_fault(inst, memory_space::kGlobal, location,
-                          sizeof(old_value));
-    const uint32_t new_value =
-        old_value + state.read_register(lane, source->index);
+    // Capture inputs at issue, including aliasing source/destination registers.
+    const uint32_t addend = state.read_register(lane, source->index);
+    const unsigned output = destination->index;
+    functional_memory *memory = context.memory;
     context.record_memory_access(lane, memory_space::kGlobal, location,
-                                 sizeof(new_value), false);
-    if (!context.memory->write(memory_space::kGlobal, location, &new_value,
-                               sizeof(new_value)))
-      return memory_fault(inst, memory_space::kGlobal, location,
-                          sizeof(new_value));
-    state.write_register(lane, destination->index, old_value);
+                                 sizeof(uint32_t), false);
+    const step_result effect = apply_global_atomic(
+        [memory, &inst, &state, lane, output, location, addend] {
+          uint32_t old_value = 0;
+          if (!memory->read(memory_space::kGlobal, location, &old_value,
+                            sizeof(old_value)))
+            return memory_fault(inst, memory_space::kGlobal, location,
+                                sizeof(old_value));
+          const uint32_t new_value = old_value + addend;
+          if (!memory->write(memory_space::kGlobal, location, &new_value,
+                             sizeof(new_value)))
+            return memory_fault(inst, memory_space::kGlobal, location,
+                                sizeof(new_value));
+          state.write_register(lane, output, old_value);
+          return step_result{step_status::kAdvanced, {}};
+        });
+    if (effect.status != step_status::kAdvanced)
+      return effect;
   }
   advance(inst, state);
   return {step_status::kAdvanced, {}};

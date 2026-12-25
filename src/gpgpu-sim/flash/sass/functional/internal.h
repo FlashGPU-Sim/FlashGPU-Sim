@@ -5,6 +5,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <functional>
 #include <mutex>
 #include <string>
 
@@ -15,6 +16,10 @@ namespace functional_detail {
 // Shared across CTA adapters and scalar/TMA global RMW implementations.
 // Host synchronization only: this does not model GPU timing resources.
 extern std::mutex global_atomic_mutex;
+
+// Timing execution defers to the cluster's end-of-cycle commit. Standalone
+// functional execution stays immediate and retains host RMW mutual exclusion.
+step_result apply_global_atomic(std::function<step_result()> operation);
 
 step_result unsupported(const instruction &inst, const std::string &reason);
 step_result memory_fault(const instruction &inst, memory_space space,

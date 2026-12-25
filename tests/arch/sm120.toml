@@ -5,9 +5,17 @@ config = "SM120_RTX5090"
 [workloads]
 sources = [
   "unit/ptx_timing_isolation_test.cc",
+  "unit/pipeline_dump_empty_threads_test.cc",
+  "unit/argument_buffer_ownership_test.cc",
+  "host_checks/tensormap_diagnostic_test.cc",
+  "unit/ptx_control_predecode_test.cc",
+  "host_checks/ptx_integer_literal_test.cc",
   "core/sass_frontend_lifecycle_test.cc",
   "core/predicated_atomic_test.cc",
   "core/kernel_stream_id_test.cc",
+  "core/packed_fma_rounding_test.cc",
+
+  "core/ptx_mad_test.cc",
   # Host-side simulator component tests.
   "unit/bulk_group_test.cc",
   "unit/issue_interval_timing_test.cc",
@@ -30,6 +38,7 @@ sources = [
   "unit/sass/functional/control_test.cc",
   "unit/sass/functional/matrix_test.cc",
   "unit/sass/functional/memory_test.cc",
+  "unit/sass/functional/atomic_order_test.cc",
   "unit/sass/functional/scalar_test.cc",
   "unit/sass/runtime/cta_executor_test.cc",
   "unit/sass/runtime/execution_test.cc",
@@ -60,9 +69,18 @@ sources = [
 
   # Portable integration tests.
   "integration/address_operand_test.cu",
+  "integration/leading_bit_test.cu",
   "integration/vector_operand_test.cu",
+  "integration/call_ownership_test.cu",
+  "integration/dynamic_shared_alignment_test.cu",
+  "integration/vector_modifier_order_test.cu",
+  "integration/funnel_shift_test.cu",
   "integration/ptx_fma_test.cu",
+  "integration/ptx_mad_test.cu",
   "integration/integer_multiply_test.cu",
+  "integration/signed_byte_load_test.cu",
+  "integration/warp_shuffle_alias_test.cu",
+  "integration/cta_reduction_negation_test.cu",
   "integration/float_minmax_three_input_test.cu",
   "integration/vector_add_test.cu",
   "integration/shared_memory_optin_test.cu",
@@ -80,6 +98,7 @@ sources = [
   "integration/mbarrier_cluster_test.cu",
   "integration/tma_cluster_multicast_test.cu",
   "integration/tma_cluster_unicast_test.cu",
+  "integration/tensor_coordinate_literal_test.cu",
   "integration/tma_multicast_mask_test.cu",
   "integration/tma_store_test.cu",
 

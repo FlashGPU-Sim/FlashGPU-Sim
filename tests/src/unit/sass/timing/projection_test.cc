@@ -1,4 +1,5 @@
 #include "../test_support.h"
+#include "gpgpu-sim/flash/native_register_file_timing.h"
 
 namespace {
 
@@ -228,6 +229,85 @@ TEST(SassTimingProjectionTest, PreservesImplicitWideSourceRegisters) {
         0, opcode, std::string(opcode) == "MOV.64" ? "R8,RZ" : "[UR4],RZ"));
     EXPECT_EQ(zero.get_register_file_source_count(), 0u);
     EXPECT_LE(zero.incount, 1u);  // Only the uniform store address may remain.
+  }
+}
+
+TEST(SassTimingProjectionTest, IncludesU64ConversionSourcePairs) {
+  struct conversion_case {
+    const char *opcode;
+    const char *operands;
+    std::vector<int> dependencies;
+    int destination;
+    bool vector_source;
+  };
+  // Canonical dependency indices are R+1 and UR+257.  Both words of a U64
+  // source pair must appear; the destination and reuse slot stay singular.
+  const conversion_case cases[] = {
+      {"I2F.U64.RP", "R2,R4.reuse", {5, 6}, 3, true},
+      {"I2F.U64.RP", "R2,UR4", {261, 262}, 3, false},
+      {"UI2F.U64.RP", "UR2,UR4", {261, 262}, 259, false},
+  };
+  for (const auto &entry : cases) {
+    SCOPED_TRACE(std::string(entry.opcode) + " " + entry.operands);
+    const timing_instruction projected(
+        official_instruction(0, entry.opcode, entry.operands));
+    EXPECT_EQ(std::vector<int>(projected.arch_reg.src,
+                              projected.arch_reg.src + projected.incount),
+              entry.dependencies);
+    ASSERT_EQ(projected.outcount, 1u);
+    EXPECT_EQ(projected.arch_reg.dst[0], entry.destination);
+    EXPECT_EQ(projected.get_register_file_source_count(),
+              entry.vector_source ? 2u : 0u);
+    if (entry.vector_source && projected.get_register_file_source_count() == 2) {
+      for (unsigned word = 0; word < 2; ++word) {
+        const auto &source = projected.get_register_file_source(word);
+        EXPECT_EQ(source.reg, 4u + word);
+        EXPECT_EQ(source.slot, 0u);
+        EXPECT_TRUE(source.retain);
+      }
+    }
+  }
+}
+
+TEST(SassTimingProjectionTest, U64ConversionWaitsForHighRegisterBank) {
+  using rf_t = flash_gpgpu_sim::native_register_file_timing;
+  using source_t = rf_t::source_t;
+  rf_t rf;
+  // Fill the odd bank's read window; the low source R4 uses the free even bank.
+  const auto occupied = rf.prepare(
+      {source_t{1, 0}, source_t{3, 1}, source_t{7, 2}}, 0);
+  ASSERT_TRUE(occupied.ready);
+  rf.commit(occupied);
+  ASSERT_TRUE(rf.prepare({source_t{4, 0}}, 1).ready);
+  const timing_instruction projected(
+      official_instruction(0, "I2F.U64.RP", "R2,R4"));
+  std::vector<source_t> sources;
+  for (unsigned i = 0; i < projected.get_register_file_source_count(); ++i) {
+    const auto &source = projected.get_register_file_source(i);
+    sources.push_back({source.reg, source.slot, source.retain});
+  }
+  EXPECT_FALSE(rf.prepare(sources, 1).ready);
+  rf.cycle();
+  EXPECT_TRUE(rf.prepare(sources, 1).ready);
+}
+
+TEST(SassTimingProjectionTest, ConversionPairsPreserveNarrowAndZeroSources) {
+  for (const auto &entry : std::vector<std::pair<const char *, const char *>>{
+           {"I2F.U32.RP", "R2,R4"}, {"I2F.U32.RP", "R2,UR4"},
+           {"UI2F.U32.RP", "UR2,UR4"}}) {
+    SCOPED_TRACE(std::string(entry.first) + " " + entry.second);
+    const timing_instruction projected(
+        official_instruction(0, entry.first, entry.second));
+    EXPECT_EQ(projected.incount, 1u);
+  }
+  for (const auto &entry : std::vector<std::pair<const char *, const char *>>{
+           {"I2F.U64.RP", "R2,RZ"}, {"I2F.U64.RP", "R2,URZ"},
+           {"UI2F.U64.RP", "UR2,URZ"}}) {
+    SCOPED_TRACE(std::string(entry.first) + " " + entry.second);
+    const timing_instruction projected(
+        official_instruction(0, entry.first, entry.second));
+    EXPECT_EQ(projected.incount, 0u);
+    EXPECT_EQ(projected.get_register_file_source_count(), 0u);
   }
 }
 
