@@ -401,3 +401,24 @@ TEST(Tcgen05TmemTest, OutputMasksSelectPhysicalLanesAcrossAccumulatorLayouts) {
       }
   }
 }
+
+TEST(Tcgen05TmemTest, ShiftValidatesBeforeChangingStorage) {
+  tcgen05_tmem_manager_t manager;
+  const auto base = manager.alloc(kScope0, 32);
+  const auto image = sequence(17, 128 * 32);
+  manager.write_matrix_words(kScope0, base, image, 128, 32);
+  for (uint32_t address : {base + (1u << 16), base + (128u << 16), base + 25}) {
+    EXPECT_FALSE(manager.shift_down(kScope0, address));
+    EXPECT_EQ(manager.read_matrix_words(kScope0, base, 128, 32), image);
+  }
+  EXPECT_FALSE(manager.shift_down(kScope1, base));
+  ASSERT_TRUE(manager.shift_down(kScope0, base + (32u << 16) + 8));
+  const auto actual = manager.read_matrix_words(kScope0, base, 128, 32);
+  for (unsigned row = 0; row < 128; ++row)
+    for (unsigned col = 0; col < 32; ++col) {
+      if (row == 32 && col >= 8 && col < 16) continue;
+      const unsigned src = row > 32 && row < 64 && col >= 8 && col < 16
+                               ? row - 1 : row;
+      EXPECT_EQ(actual[row * 32 + col], image[src * 32 + col]);
+    }
+}

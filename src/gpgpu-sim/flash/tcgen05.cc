@@ -358,22 +358,30 @@ void handle_tcgen05_commit_inst(const ptx_instruction *pI,
     if (type == B32_TYPE || type == U32_TYPE || type == S32_TYPE)
       address = static_cast<uint32_t>(address);
   }
+  auto *core = dynamic_cast<shader_core_ctx *>(thread->get_core());
   unsigned owner_sm = 0;
   addr_t offset = 0;
+  unsigned destination_rank =
+      core ? core->get_cta_cluster_rank(thread->get_hw_ctaid()) : 0;
   if (decode_shared_generic(address, &owner_sm, &offset)) {
-    if (!multicast && owner_sm != thread->get_hw_sid())
-      panic("TCGen05 remote unicast commit is not supported");
+    if (!multicast && owner_sm != thread->get_hw_sid()) {
+      tb_cluster_target_t target;
+      if (!resolve_tb_cluster_owner_sm(core, thread->get_hw_ctaid(), owner_sm,
+                                       &target))
+        panic("TCGen05 commit target is not resident in the cluster");
+      destination_rank = target.core->get_cta_cluster_rank(target.cta_slot);
+      info.tcgen_multicast_mask = 1u << destination_rank;
+    }
   } else {
     if (address >> 32)
       panic("TCGen05 commit requires a shared-memory address");
     const unsigned rank = shared_cluster_rank(address);
-    auto *core = dynamic_cast<shader_core_ctx *>(thread->get_core());
-    const unsigned local_rank =
-        core ? core->get_cta_cluster_rank(thread->get_hw_ctaid()) : 0;
-    // Check ownership before stripping it. Otherwise an unsupported remote
-    // unicast silently signals the issuer's barrier at the same offset.
-    if (!multicast && rank != local_rank)
-      panic("TCGen05 remote unicast commit is not supported");
+    if (!multicast && rank != destination_rank) {
+      tb_cluster_target_t target;
+      if (!resolve_tb_cluster_rank(core, thread->get_hw_ctaid(), rank, &target))
+        panic("TCGen05 commit target is not resident in the cluster");
+      info.tcgen_multicast_mask = 1u << rank;
+    }
     offset = shared_cluster_offset(address);
   }
   info.bar_id = offset;
@@ -530,11 +538,19 @@ void handle_tcgen05_cp_inst(const ptx_instruction *pI,
 
 void handle_tcgen05_shift_inst(const ptx_instruction *pI,
                                ptx_thread_info *thread) {
-  (void)pI;
-  (void)thread;
-  // Unlike a fence, SHIFT modifies TMEM. Charging latency without moving its
-  // rows silently produces wrong results; retain an explicit feature boundary.
-  panic("tcgen05.shift data movement is not supported");
+  assert(pI->get_num_operands() == 1);
+  const uint32_t address = tcgen05_eval_address(pI->operand_lookup(0), thread);
+  auto &manager = thread->get_gpu()->get_tcgen05_tmem_manager();
+  const auto targets = tcgen05_ptx_targets(pI, thread);
+  const auto decoded = tcgen05_decode_tmem_address(address);
+  if (decoded.lane >= 128 || decoded.lane % 32)
+    panic("TCGen05 SHIFT requires a 32-row aligned TMEM address");
+  for (const auto &target : targets)
+    if (!manager.contains_range({target.sm_id, target.cta_slot}, address, 8))
+      panic("TCGen05 SHIFT exceeds TMEM allocation");
+  for (const auto &target : targets)
+    if (!manager.shift_down({target.sm_id, target.cta_slot}, address))
+      panic("TCGen05 SHIFT invalid TMEM target");
 }
 
 void handle_tcgen05_fence_inst(const ptx_instruction *pI,

@@ -56,24 +56,15 @@ void commit(uint64_t address, bool cluster = true, bool narrow = false) {
                     effect.tcgen_multicast_mask == 0 ? 0 : 2);
 }
 
-TEST(Tcgen05BoundaryDeathTest, RejectsUnimplementedShiftInsteadOfNoop) {
+TEST(Tcgen05BoundaryDeathTest, RejectsNonresidentUnicastBeforeDiscardingOwner) {
   ::testing::FLAGS_gtest_death_test_style = "threadsafe";
-  EXPECT_DEATH({
-    auto *entry = parse("tcgen05.shift.cta_group::1.down [addr];");
-    flash_gpgpu_sim::handle_tcgen05_shift_inst(
-        entry->get_dyn_inst(entry->get_start_PC()), nullptr);
-  }, "tcgen05.shift.*not supported");
+  EXPECT_DEATH(commit(0x01000080), "commit target is not resident");
 }
 
-TEST(Tcgen05BoundaryDeathTest, RejectsRemoteUnicastBeforeDiscardingOwner) {
-  ::testing::FLAGS_gtest_death_test_style = "threadsafe";
-  EXPECT_DEATH(commit(0x01000080), "remote unicast.*not supported");
-}
-
-TEST(Tcgen05BoundaryDeathTest, RejectsRemoteGenericCommitBeforeTruncation) {
+TEST(Tcgen05BoundaryDeathTest, RejectsNonresidentGenericCommitBeforeTruncation) {
   ::testing::FLAGS_gtest_death_test_style = "threadsafe";
   EXPECT_DEATH(commit(shared_to_generic(1, 0x80), false),
-               "remote unicast.*not supported");
+               "commit target is not resident");
 }
 
 TEST(Tcgen05BoundaryDeathTest, RejectsNonshared64BitCommitInsteadOfLowWordAlias) {

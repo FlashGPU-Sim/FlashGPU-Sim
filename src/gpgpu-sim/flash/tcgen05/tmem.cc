@@ -79,6 +79,26 @@ uint32_t tcgen05_tmem_register_address(uint32_t base_address,
                                          column_offset * (packed ? 2 : 1));
 }
 
+bool tcgen05_tmem_manager_t::shift_down(const tcgen05_tmem_scope_t &scope,
+                                        uint32_t address) {
+  std::lock_guard<tcgen05_tmem_spinlock_t> lock(m_mutex);
+  const auto a = tcgen05_decode_tmem_address(address);
+  auto it = m_scopes.find(scope);
+  if (a.lane >= 128 || a.lane % 32 || it == m_scopes.end() ||
+      !find_accessible_allocation_containing(it->second, address, 8))
+    return false;
+  auto &words = it->second.words;
+  // Descending traversal preserves the source image without a second buffer.
+  for (unsigned row = 31; row > 0; --row)
+    for (unsigned col = 0; col < 8; ++col) {
+      const auto src = words.find(
+          tcgen05_encode_tmem_address(a.lane + row - 1, a.column + col));
+      const uint32_t value = src == words.end() ? 0 : src->second;
+      words[tcgen05_encode_tmem_address(a.lane + row, a.column + col)] = value;
+    }
+  return true;
+}
+
 void tcgen05_tmem_manager_t::init_native_backing(
     const tcgen05_tmem_scope_t &scope, uint32_t ncols) {
   std::lock_guard<tcgen05_tmem_spinlock_t> lock(m_mutex);

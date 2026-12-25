@@ -476,3 +476,24 @@ TEST(Tcgen05TimingTest, MultipleTmaReturnsCannotOverbookLandingCycles) {
   EXPECT_EQ(landing.take(5), (shared_bandwidth_t::bytes_t{0, 128}));
   EXPECT_EQ(landing.take(6), (shared_bandwidth_t::bytes_t{}));
 }
+
+TEST(Tcgen05TimingTest, RemoteShiftCommitWaitsForIssuerAndKeepsOneTarget) {
+  tcgen05_unit_t unit(config());
+  auto issuer = thread_stream(2, 4, 7);
+  unit.enqueue_thread_op(issuer, memory_op(TCGEN05_TIMING_SHIFT, 20), 0);
+  unit.commit(issuer, 0x180, 1u << 3);
+  auto other = issuer; other.lane_id = 8;
+  unit.commit(other, 0x188, 1u << 2);
+  unit.cycle(1);
+  auto events = unit.take_completion_events();
+  ASSERT_EQ(events.size(), 1u);
+  EXPECT_EQ(events[0].mbarrier_addr, 0x188u);
+  unit.cycle(19);
+  EXPECT_TRUE(unit.take_completion_events().empty());
+  unit.cycle(20);
+  events = unit.take_completion_events();
+  ASSERT_EQ(events.size(), 1u);
+  EXPECT_EQ(events[0].multicast_mask, 1u << 3);
+  EXPECT_EQ(events[0].hw_cta_id, 2u);
+  EXPECT_EQ(events[0].mbarrier_addr, 0x180u);
+}

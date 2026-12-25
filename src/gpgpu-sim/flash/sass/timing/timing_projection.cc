@@ -202,8 +202,8 @@ bool has_destination(const std::string &base) {
          base != "UTMAREDG" && base != "UTMAPF" && base != "UBLKCP" &&
          base != "UBLKRED" && base != "UTCCP" && base != "UTCHMMA" &&
          base != "UTCQMMA" && base != "UTCOMMA" && base != "UTCBAR" &&
-         base != "STTM" && base != "UVIRTCOUNT" && base != "LDGSTS" &&
-         base != "LDGDEPBAR" && base != "STAS";
+         base != "UTCSHIFT" && base != "STTM" && base != "UVIRTCOUNT" &&
+         base != "LDGSTS" && base != "LDGDEPBAR" && base != "STAS";
 }
 
 // Native output lists can contain a value and carry/status predicates. Keep
@@ -529,10 +529,11 @@ void classify(const instruction &source, const timing_profile &profile,
 
   using tcinfo = inst_t::tcgen05_static_info_t;
   if (base == "UTCHMMA" || base == "UTCQMMA" || base == "UTCOMMA" ||
-      base == "UTCCP" || base == "UTCBAR") {
-    target.tcgen05_info.operation = base == "UTCCP"    ? tcinfo::COPY
-                                    : base == "UTCBAR" ? tcinfo::COMMIT
-                                                       : tcinfo::MMA;
+      base == "UTCCP" || base == "UTCBAR" || base == "UTCSHIFT") {
+    target.tcgen05_info.operation = base == "UTCCP"      ? tcinfo::COPY
+                                    : base == "UTCSHIFT" ? tcinfo::SHIFT
+                                    : base == "UTCBAR"   ? tcinfo::COMMIT
+                                                         : tcinfo::MMA;
     target.tcgen05_info.cta_group = has_modifier(source.opcode, "2CTA") ? 2 : 1;
     if (base == "UTCCP") {
       target.tcgen05_info.timing_index =

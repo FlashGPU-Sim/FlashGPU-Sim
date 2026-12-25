@@ -114,6 +114,10 @@ public:
                  tcgen05_ws_half_signature signature,
                  std::vector<uint16_t> &values);
 
+  // Move eight words per row down within one 32-row warp region.
+  // The first row is unspecified by the ISA and is retained.
+  bool shift_down(const tcgen05_tmem_scope_t &scope, uint32_t address);
+
   void clear_cta(unsigned sm_id, unsigned cta_id);
   void reset();
 

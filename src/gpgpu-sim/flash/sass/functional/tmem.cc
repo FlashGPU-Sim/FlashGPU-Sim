@@ -72,6 +72,35 @@ step_result copy_shared(const instruction &inst, warp_state &state,
   return {step_status::kAdvanced, {}};
 }
 
+step_result shift(const instruction &inst, warp_state &state,
+                  execution_context &context) {
+  if (!any_lane_executes(inst, state)) {
+    advance(inst, state);
+    return {step_status::kAdvanced, {}};
+  }
+  uint32_t address;
+  if (!context.cta || !has_typed_operands(inst, 1) ||
+      !tmem_address(inst.operands[0], state, address) ||
+      (address >> 16) >= 128 || ((address >> 16) % 32))
+    return unsupported(inst, "invalid TMEM SHIFT address");
+  const bool paired = inst.opcode == "UTCSHIFT.2CTA.DOWN";
+  const unsigned first = context.cga_cta_id & ~1u;
+  if (paired && (!context.cluster || context.cluster->ctas.size() < first + 2))
+    return unsupported(inst, "paired SHIFT requires two resident CTAs");
+  functional_tcgen_state *targets[2] = {};
+  const unsigned count = paired ? 2 : 1;
+  for (unsigned i = 0; i < count; ++i) {
+    auto *cta = paired ? context.cluster->ctas[first + i] : context.cta;
+    if (!cta || !cta->tcgen || !cta->tcgen->contains(address, 8))
+      return unsupported(inst, "TMEM SHIFT exceeds a live allocation");
+    targets[i] = cta->tcgen.get();
+  }
+  for (unsigned i = 0; i < count; ++i)
+    targets[i]->memory.shift_down({0, 0}, address);
+  advance(inst, state);
+  return {step_status::kAdvanced, {}};
+}
+
 step_result commit(const instruction &inst, warp_state &state,
                    execution_context &context) {
   const bool multicast = inst.opcode.find(".MULTICAST") != std::string::npos;
@@ -101,8 +130,6 @@ step_result commit(const instruction &inst, warp_state &state,
   if (owner >= size || !mask || size > 16 || (mask >> size) ||
       (paired && (!context.cluster || size < (context.cga_cta_id & ~1u) + 2)))
     return unsupported(inst, "invalid UTCBAR cluster destinations");
-  if (!multicast && context.cluster && owner != context.cga_cta_id)
-    return unsupported(inst, "remote unicast UTCBAR is not qualified");
   for (unsigned rank = 0; rank < size; ++rank) {
     if (!(mask & (1u << rank)))
       continue;
@@ -134,7 +161,9 @@ step_result commit(const instruction &inst, warp_state &state,
   effect.valid = true;
   effect.address = address;
   effect.count = 1;
-  effect.multicast_mask = multicast ? mask : 0;
+  // A one-bit mask uses the same delayed cluster completion path as multicast.
+  effect.multicast_mask =
+      multicast || (context.cluster && owner != context.cga_cta_id) ? mask : 0;
   for (unsigned lane = 0; lane < kWarpLanes; ++lane)
     if ((state.active_mask & (1u << lane)) &&
         lane_executes(inst, state, lane)) {
@@ -320,6 +349,8 @@ step_result relinquish_pool(const instruction &inst, warp_state &state,
 }
 } // namespace
 void register_tmem_semantics(frontend &target) {
+  target.register_semantics("UTCSHIFT.DOWN", shift);
+  target.register_semantics("UTCSHIFT.2CTA.DOWN", shift);
   target.register_semantics("UTCBAR", commit);
   target.register_semantics("UTCBAR.MULTICAST", commit);
   target.register_semantics("UTCBAR.2CTA", commit);

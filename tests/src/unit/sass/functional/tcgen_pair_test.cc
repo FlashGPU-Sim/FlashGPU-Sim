@@ -107,19 +107,48 @@ TEST(Tcgen05PairAdapter, InvalidCommitOwnerDoesNotArrive) {
   EXPECT_EQ(f.run().status, step_status::kUnsupported);
   EXPECT_EQ(f.cta[0].mbarrier_pending_arrivals(128), 1u);
 }
-TEST(Tcgen05PairAdapter, RemoteUnicastCommitRejectsWithoutArrivingEitherCta) {
-  for (unsigned issuer : {0u, 1u}) {
+TEST(Tcgen05PairAdapter, RemoteUnicastSignalsOnlyTargetAndPreservesTimingRoute) {
+  for (unsigned issuer : {0u, 1u, 2u, 3u}) {
     PairFixture f("UTCBAR", "[UR0], URZ", issuer);
     for (auto &cta : f.cta)
       ASSERT_TRUE(cta.initialize_mbarrier(128, 1));
-    f.state.write_uniform_register(0, ((issuer ^ 1u) << 24) | 128);
-    EXPECT_EQ(f.run().status, step_status::kUnsupported);
-    EXPECT_EQ(f.state.pc, 0u);
-    for (const auto &cta : f.cta)
-      EXPECT_EQ(cta.mbarrier_pending_arrivals(128), 1u);
-    EXPECT_FALSE(f.context.mbarrier_effects[0].valid);
+    const unsigned target = issuer ^ 1u;
+    f.state.write_uniform_register(0, (target << 24) | 128);
+    ASSERT_EQ(f.run().status, step_status::kAdvanced);
+    for (unsigned i = 0; i < 4; ++i)
+      EXPECT_EQ(f.cta[i].mbarrier_phase(128), i == target ? 1u : 0u);
+    EXPECT_EQ(f.context.mbarrier_effects[0].multicast_mask, 1u << target);
   }
 }
+TEST(Tcgen05PairAdapter, ShiftTouchesOnlyItsPairedCtasAndQuarter) {
+  PairFixture f("UTCSHIFT.2CTA.DOWN", "tmem[UR0]", 3);
+  f.state.write_uniform_register(0, 64u << 16);
+  for (unsigned cta = 0; cta < 4; ++cta) {
+    f.cta[cta].tcgen->allocated = 1;
+    std::vector<uint32_t> values(128 * 8);
+    for (unsigned i = 0; i < values.size(); ++i) values[i] = cta * 10000 + i;
+    f.cta[cta].tcgen->memory.write_matrix_words({0, 0}, 0, values, 128, 8);
+  }
+  ASSERT_EQ(f.run().status, step_status::kAdvanced);
+  for (unsigned cta = 0; cta < 4; ++cta) {
+    const auto values = f.cta[cta].tcgen->memory.read_matrix_words({0,0},0,128,8);
+    for (unsigned row = 0; row < 128; ++row)
+      for (unsigned col = 0; col < 8; ++col) {
+        if (cta >= 2 && row == 64) continue; // ISA does not define incoming row.
+        const unsigned src = cta >= 2 && row > 64 && row < 96 ? row - 1 : row;
+        EXPECT_EQ(values[row * 8 + col], cta * 10000 + src * 8 + col);
+      }
+  }
+}
+TEST(Tcgen05PairAdapter, InvalidPeerShiftDoesNotModifyFirstTarget) {
+  PairFixture f("UTCSHIFT.2CTA.DOWN", "tmem[UR0]");
+  f.cta[0].tcgen->allocated = 1;
+  std::vector<uint32_t> image(32 * 8, 7);
+  f.cta[0].tcgen->memory.write_matrix_words({0,0},0,image,32,8);
+  EXPECT_EQ(f.run().status, step_status::kUnsupported);
+  EXPECT_EQ(f.cta[0].tcgen->memory.read_matrix_words({0,0},0,32,8), image);
+}
+
 TEST(Tcgen05PairAdapter, OverCompletingWarpDoesNotPartiallyStore) {
   PairFixture f("STAS", "[R0.64], R8");
   ASSERT_TRUE(f.cta[1].initialize_mbarrier(128, 1));

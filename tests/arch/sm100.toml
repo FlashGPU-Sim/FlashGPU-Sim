@@ -79,6 +79,8 @@ sources = [
   "tcgen05/tmem_fragments_test.cu",
   "tcgen05/tmem_packing_test.cu",
   "tcgen05/tmem_copy_test.cu",
+  "tcgen05/tmem_shift_commit_test.cu",
+  "tcgen05/tmem_fence_handoff_test.cu",
   "tcgen05/tmem_wide_test.cu",
   "integration/dynamic_shared_alignment_test.cu",
   "integration/scalar_modifiers_test.cu",
