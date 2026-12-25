@@ -1,7 +1,7 @@
 {
   "architecture": "sm120",
   "group": "integration",
-  "expected_tests": 23,
+  "expected_tests": 26,
   "cases": [
     {
       "gtest_filter": "AddressOperandIntegrationTest.*",
@@ -17,7 +17,7 @@
     },
     {
       "gtest_filter": "SharedMemoryOptinTest.*",
-      "expected_tests": 3
+      "expected_tests": 6
     },
     {
       "gtest_filter": "CudaVectorAddTest.*",

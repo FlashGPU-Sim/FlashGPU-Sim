@@ -244,9 +244,24 @@ arch/sm120.toml $(ARCH_SASSIR_SCRIPT)
 # Register-view and guided-reorder regressions call the production PTX loader.
 UNIT_SIM_LIB_DIR := $(abspath ../lib/$(GPGPUSIM_CONFIG))
 UNIT_SIM_BUILD_DIR := $(abspath ../build/$(GPGPUSIM_CONFIG))
+
+# The frame-copy test constructs kernel_info_t with the simulator's layout.
+ARG_BUFFER_TEST_OBJECTS := $(foreach arch,$(ARCHITECTURES),\
+  $(OBJ_DIR)/$(arch)/unit/argument_buffer_ownership_test.cc.o)
+$(ARG_BUFFER_TEST_OBJECTS): INCLUDES += -I$(UNIT_SIM_BUILD_DIR)/cuda-sim
+$(ARG_BUFFER_TEST_OBJECTS): GPGPUSIM_FLAGS += -DFLASH_GPGPU_SIM -DFLASH_GPGPU_SIM_OMP
+$(ARG_BUFFER_TEST_OBJECTS): \
+  $(SRC_DIR)/cuda-sim/ptx_ir.h $(UNIT_SIM_BUILD_DIR)/cuda-sim/ptx.tab.h \
+  $(SRC_DIR)/kernel_info.h $(SRC_DIR)/cuda-sim/ptx_sim.h \
+  ../libcuda/gpgpu_context.h $(UNIT_MK)
+
+$(BIN_DIR)/sm90/host_checks_tests $(BIN_DIR)/sm100/host_checks_tests \
+$(BIN_DIR)/sm120/host_checks_tests \
 $(BIN_DIR)/sm90/unit_tests $(BIN_DIR)/sm100/unit_tests $(BIN_DIR)/sm120/unit_tests: \
   CUDA_LIBS = -L$(CUDA_INSTALL_PATH)/lib64 -lcudart -lcuda \
     $(UNIT_SIM_LIB_DIR)/libcudart.so -Wl,-rpath,$(UNIT_SIM_LIB_DIR)
+$(BIN_DIR)/sm90/host_checks_tests $(BIN_DIR)/sm100/host_checks_tests \
+$(BIN_DIR)/sm120/host_checks_tests \
 $(BIN_DIR)/sm90/unit_tests $(BIN_DIR)/sm100/unit_tests $(BIN_DIR)/sm120/unit_tests: \
   $(UNIT_SIM_LIB_DIR)/libcudart.so $(UNIT_MK)
 $(OBJ_DIR)/sm90/unit/ptx_scheduler_test.cc.o \
@@ -382,6 +397,7 @@ SASS_UNIT_TEST_OBJECTS := $(patsubst $(TEST_SRC_DIR)/%.cc,$(OBJ_DIR)/sm120/%.cc.
   $(wildcard $(TEST_SRC_DIR)/unit/sass/*/*_test.cc))
 
 $(SASS_UNIT_TEST_OBJECTS): \
+$(SRC_DIR)/gpgpu-sim/flash/functional_effects.h \
 $(SRC_DIR)/gpgpu-sim/flash/async_proxy_timing.h \
 $(SRC_DIR)/gpgpu-sim/flash/cta_barrier_timing.h \
 $(SRC_DIR)/gpgpu-sim/flash/instruction_dependency_tracker.h \
@@ -456,6 +472,15 @@ $(OBJ_DIR)/sm120/core/sass_frontend_lifecycle_test.cc.o: \
   $(wildcard ../libcuda/*.h) $(wildcard ../src/gpgpu-sim/*.h) \
   ../src/abstract_hardware_model.h $(UNIT_MK)
 
+$(OBJ_DIR)/sm120/core/kernel_stream_id_test.cc.o: \
+  INCLUDES += -I.. -I../libcuda -I$(UNIT_SIM_BUILD_DIR)/cuda-sim
+$(OBJ_DIR)/sm120/core/kernel_stream_id_test.cc.o: \
+  $(wildcard ../libcuda/*.h) $(wildcard ../src/gpgpu-sim/*.h) \
+  ../src/abstract_hardware_model.h ../src/kernel_info.h ../src/stream_manager.h \
+  ../src/gpgpu-sim/flash/frontend/launch_types.h \
+  ../src/gpgpu-sim/flash/instruction_timing_config.h \
+  ../src/cuda-sim/ptx_ir.h $(UNIT_MK)
+
 # SASS tests embed kernel/warp_state by value. Recompile their callers whenever
 # the frontend ABI changes, not only when a test-local header changes.
 SASS_HOST_HEADERS := $(wildcard $(SRC_DIR)/gpgpu-sim/flash/sass/*.h) \
@@ -478,3 +503,23 @@ $(foreach arch,sm90 sm100 sm120,$(OBJ_DIR)/$(arch)/unit/kernel_retirement_test.c
   GPGPUSIM_FLAGS += -DFLASH_GPGPU_SIM -DFLASH_GPGPU_SIM_OMP
 $(foreach arch,sm90 sm100 sm120,$(OBJ_DIR)/$(arch)/unit/kernel_retirement_test.cc.o): \
   ../src/kernel_info.h ../libcuda/gpgpu_context.h $(UNIT_MK)
+
+$(OBJ_DIR)/sm120/core/packed_fma_rounding_test.cc.o: \
+  INCLUDES += -I.. -I../libcuda -I$(UNIT_SIM_BUILD_DIR)/cuda-sim
+$(OBJ_DIR)/sm120/core/packed_fma_rounding_test.cc.o: \
+  $(wildcard ../libcuda/*.h) $(wildcard ../src/gpgpu-sim/*.h) \
+  ../src/kernel_info.h ../src/cuda-sim/ptx_sim.h ../src/cuda-sim/ptx_ir.h \
+  ../src/gpgpu-sim/flash/frontend/launch_types.h \
+  ../src/gpgpusim_entrypoint.h ../src/abstract_hardware_model.h $(UNIT_MK)
+
+$(OBJ_DIR)/sm120/core/ptx_mad_test.cc.o: \
+  INCLUDES += -I.. -I../libcuda -I$(UNIT_SIM_BUILD_DIR)/cuda-sim
+$(OBJ_DIR)/sm120/core/ptx_mad_test.cc.o: \
+  $(wildcard ../libcuda/*.h) $(wildcard ../src/gpgpu-sim/*.h) \
+  ../src/kernel_info.h ../src/cuda-sim/ptx_sim.h ../src/cuda-sim/ptx_ir.h \
+  ../src/gpgpu-sim/flash/frontend/launch_types.h \
+  ../src/gpgpusim_entrypoint.h ../src/abstract_hardware_model.h $(UNIT_MK)
+
+$(OBJ_DIR)/sm120/support/sass_functional_common.cc.o: \
+  $(SRC_DIR)/gpgpu-sim/flash/functional_effects.h \
+  $(SRC_DIR)/gpgpu-sim/flash/panic.h

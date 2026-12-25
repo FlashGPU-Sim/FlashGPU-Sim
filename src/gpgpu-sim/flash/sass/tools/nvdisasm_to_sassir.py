@@ -571,6 +571,19 @@ def export_kernel(
     return decoded_count, unknown_count
 
 
+def nvdisasm_sm(document: list[object]) -> tuple[int, int]:
+    if not document or not isinstance(document[0], dict):
+        raise RuntimeError("nvdisasm JSON metadata is not an object")
+    sm = document[0].get("SM")
+    if not isinstance(sm, dict) or not isinstance(sm.get("version"), dict):
+        raise RuntimeError("nvdisasm JSON SM version is missing")
+    version = sm["version"]
+    major, minor = version.get("major"), version.get("minor")
+    if type(major) is not int or type(minor) is not int:
+        raise RuntimeError("nvdisasm JSON SM version is malformed")
+    return major, minor
+
+
 def export(
     cubin: Path,
     kernel_names: list[str],
@@ -585,20 +598,15 @@ def export(
     sections = elf64_sections(raw_data)
     document = run_nvdisasm(nvdisasm, cubin)
     resource_dump = run_cuobjdump(cuobjdump, cubin, "-res-usage")
+    sm_version = nvdisasm_sm(document)
     metadata = document[0]
-    if not isinstance(metadata, dict):
-        raise RuntimeError("nvdisasm JSON metadata is not an object")
-    sm = metadata.get("SM")
-    if not isinstance(sm, dict) or not isinstance(sm.get("version"), dict):
-        raise RuntimeError("nvdisasm JSON SM version is missing")
-    sm_version = sm["version"]
     if arch not in PARAMETER_BASE:
         raise RuntimeError(f"unsupported SASS architecture: {arch}")
     expected_sm = {"sm90": (9, 0), "sm120": (12, 0)}[arch]
-    if (sm_version.get("major"), sm_version.get("minor")) != expected_sm:
+    if sm_version != expected_sm:
         raise RuntimeError(
             f"requested {arch} but nvdisasm reported "
-            f"SM {sm_version.get('major')}.{sm_version.get('minor')}"
+            f"SM {sm_version[0]}.{sm_version[1]}"
         )
     schema = metadata.get("SchemaVersion", {})
     if not isinstance(schema, dict):

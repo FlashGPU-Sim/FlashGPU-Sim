@@ -1,3 +1,5 @@
+#include "../gpgpu-sim/flash/funnel_shift.h"
+#include "../gpgpu-sim/flash/bit_scan.h"
 #include "../gpgpu-sim/flash/fp32_fma.h"
 // Copyright (c) 2009-2021, Tor M. Aamodt, Wilson W.L. Fung, Ali Bakhoda,
 // Jimmy Kwa, George L. Yuan, Vijay Kandiah, Nikos Hardavellas,
@@ -1829,7 +1831,7 @@ void bar_impl(const ptx_instruction *pIin, ptx_thread_info *thread) {
         op1_data = thread->get_operand_value(op1, op1, U32_TYPE, thread, 1);
         op2_data = thread->get_operand_value(op2, op2, U32_TYPE, thread, 1);
         op3_data = thread->get_operand_value(op3, op3, PRED_TYPE, thread, 1);
-        op3_data.u32 = !(op3_data.pred & 0x0001);
+        op3_data.u32 = (!(op3_data.pred & 0x0001)) ^ op3.is_neg_pred();
         pI->set_bar_id(op1_data.u32);
         pI->set_bar_count(op2_data.u32);
         switch (red_op) {
@@ -1853,7 +1855,7 @@ void bar_impl(const ptx_instruction *pIin, ptx_thread_info *thread) {
         ptx_reg_t op2_data;
         op1_data = thread->get_operand_value(op1, op1, U32_TYPE, thread, 1);
         op2_data = thread->get_operand_value(op2, op2, PRED_TYPE, thread, 1);
-        op2_data.u32 = !(op2_data.pred & 0x0001);
+        op2_data.u32 = (!(op2_data.pred & 0x0001)) ^ op2.is_neg_pred();
         pI->set_bar_id(op1_data.u32);
         pI->set_bar_count(thread->get_ntid().x * thread->get_ntid().y *
                           thread->get_ntid().z);
@@ -2152,40 +2154,12 @@ void bfind_impl(const ptx_instruction *pI, ptx_thread_info *thread) {
 
   const ptx_reg_t src1_data =
       thread->get_operand_value(src1, dst, i_type, thread, 1);
-  const int msb = (i_type == U32_TYPE || i_type == S32_TYPE) ? 31 : 63;
-
-  unsigned long a = 0;
-  switch (i_type) {
-    case S32_TYPE:
-      a = src1_data.s32;
-      break;
-    case U32_TYPE:
-      a = src1_data.u32;
-      break;
-    case S64_TYPE:
-      a = src1_data.s64;
-      break;
-    case U64_TYPE:
-      a = src1_data.u64;
-      break;
-    default:
-      assert(false);
-      abort();
-  }
-
-  // negate negative signed inputs
-  if ((i_type == S32_TYPE || i_type == S64_TYPE) && (a & (1 << msb))) {
-    a = ~a;
-  }
-  uint32_t d_data = 0xffffffff;
-  for (uint32_t i = msb; i >= 0; i--) {
-    if (a & (1 << i)) {
-      d_data = i;
-      break;
-    }
-  }
-
-  // if (.shiftamt && d != 0xffffffff)  { d = msb - d; }
+  const unsigned bits = (i_type == U32_TYPE || i_type == S32_TYPE) ? 32 : 64;
+  assert(i_type == U32_TYPE || i_type == S32_TYPE || i_type == U64_TYPE ||
+         i_type == S64_TYPE);
+  const uint64_t value = bits == 32 ? src1_data.u32 : src1_data.u64;
+  const uint32_t d_data = flash_gpgpu_sim::find_non_sign_bit(
+      value, bits, i_type == S32_TYPE || i_type == S64_TYPE, false);
 
   // store d
   thread->set_operand_value(dst, d_data, U32_TYPE, thread, pI);
@@ -3759,23 +3733,39 @@ void mad_def(const ptx_instruction *pI, ptx_thread_info *thread,
 
 void fma_impl(const ptx_instruction *pI, ptx_thread_info *thread) {
   const auto types = pI->get_scalar_type();
-  if (types.size() == 1 && pI->get_type() == F32_TYPE) {
+  const unsigned type = pI->get_type();
+  if (types.size() == 1 && (type == F32_TYPE || type == F32X2_TYPE)) {
     bool ftz = false;
     for (int option : pI->get_options()) ftz |= option == FTZ_OPTION;
     const auto flush = [ftz](float value) {
       return ftz && std::fpclassify(value) == FP_SUBNORMAL
                  ? std::copysign(0.0f, value) : value;
     };
-    const auto a = thread->get_operand_value(pI->src1(), pI->dst(), F32_TYPE, thread, 1);
-    const auto b = thread->get_operand_value(pI->src2(), pI->dst(), F32_TYPE, thread, 1);
-    const auto c = thread->get_operand_value(pI->src3(), pI->dst(), F32_TYPE, thread, 1);
+    const auto a = thread->get_operand_value(pI->src1(), pI->dst(), type, thread, 1);
+    const auto b = thread->get_operand_value(pI->src2(), pI->dst(), type, thread, 1);
+    const auto c = thread->get_operand_value(pI->src3(), pI->dst(), type, thread, 1);
     const unsigned mode = pI->rounding_mode();
     const int rounding = mode == RZ_OPTION ? FE_TOWARDZERO :
         mode == RM_OPTION ? FE_DOWNWARD : mode == RP_OPTION ? FE_UPWARD : FE_TONEAREST;
+    const auto evaluate = [&](float x, float y, float z) {
+      return flush(flash_gpgpu_sim::rounded_f32_fma(
+          flush(x), flush(y), flush(z), rounding, pI->saturation_mode()));
+    };
     ptx_reg_t result;
-    result.f32 = flush(flash_gpgpu_sim::rounded_f32_fma(
-        flush(a.f32), flush(b.f32), flush(c.f32), rounding, pI->saturation_mode()));
-    thread->set_operand_value(pI->dst(), result, F32_TYPE, thread, pI);
+    if (type == F32_TYPE) {
+      result.f32 = evaluate(a.f32, b.f32, c.f32);
+    } else {
+      result.u64 = 0;
+      for (unsigned shift : {0u, 32u}) {
+        ptx_reg_t x, y, z, lane;
+        x.u32 = static_cast<uint32_t>(a.u64 >> shift);
+        y.u32 = static_cast<uint32_t>(b.u64 >> shift);
+        z.u32 = static_cast<uint32_t>(c.u64 >> shift);
+        lane.f32 = evaluate(x.f32, y.f32, z.f32);
+        result.u64 |= static_cast<uint64_t>(lane.u32) << shift;
+      }
+    }
+    thread->set_operand_value(pI->dst(), result, type, thread, pI);
     return;
   }
 
@@ -4029,7 +4019,8 @@ void ld_exec(const ptx_instruction *pI, ptx_thread_info *thread) {
     flash_gpgpu_sim::abort_dsm_disabled("load", thread->get_hw_sid(), addr);
   if (!vector_spec) {
     mem->read(addr, size / 8, &data.s64);
-    if (type == S16_TYPE || type == S32_TYPE) sign_extend(data, size, dst);
+    if (type == S8_TYPE || type == S16_TYPE || type == S32_TYPE)
+      sign_extend(data, size, dst);
     thread->set_operand_value(dst, data, type, thread, pI);
 
     if (type == F32_TYPE) {
@@ -4484,6 +4475,13 @@ void mad24_impl(const ptx_instruction *pI, ptx_thread_info *thread) {
 }
 
 void mad_impl(const ptx_instruction *pI, ptx_thread_info *thread) {
+  // PTX defines mad.f32 as fma.f32 for SM20+ targets. Keep the legacy,
+  // integer and other-type paths separate.
+  if (pI->get_scalar_type().size() == 1 && pI->get_type() == F32_TYPE &&
+      thread->get_ptx_version().target() >= 20) {
+    fma_impl(pI, thread);
+    return;
+  }
   mad_def(pI, thread, false);
 }
 
@@ -6189,11 +6187,27 @@ void shfl_impl(const ptx_instruction *pI, core_t *core, warp_inst_t inst) {
   else
     tid = inst.warp_id() * core->get_warp_size();
 
+  // Snapshot once, before any lane writes the aliased destination. Each lane
+  // still writes its own result in the original dispatch order; predicates,
+  // instruction accounting, PC advancement and timing are unchanged.
+  if (!core->shuffle_sources_valid()) {
+    for (unsigned source_lane = 0; source_lane < core->get_warp_size(); ++source_lane) {
+      core->shuffle_sources()[source_lane] = 0;
+      if (!inst.active(source_lane)) continue;
+      auto *source = core->get_thread_info()[tid + source_lane];
+      // Later lanes have not passed ptx_exec_inst's predicate check yet.
+      // Do not read an operand belonging to a nonparticipating lane.
+      if (!source->predicate_allows(*pI)) continue;
+      core->shuffle_sources()[source_lane] =
+          source->get_operand_value(pI->src1(), pI->dst(), i_type, source, 1).u32;
+    }
+    core->mark_shuffle_sources_valid();
+  }
+
   int lane = inst.current_lane();
   ptx_thread_info *thread = core->get_thread_info()[tid + lane];
 
   const operand_info &dst = pI->dst();
-  const operand_info &src1 = pI->src1();
   const operand_info &src2 = pI->src2();
   const operand_info &src3 = pI->src3();
   int bval = (thread->get_operand_value(src2, dst, i_type, thread, 1)).u32;
@@ -6235,8 +6249,7 @@ void shfl_impl(const ptx_instruction *pI, core_t *core, warp_inst_t inst) {
   // copy input from lane src_idx
   ptx_reg_t data;
   if (inst.active(src_idx)) {
-    ptx_thread_info *source = core->get_thread_info()[tid + src_idx];
-    data = source->get_operand_value(src1, dst, i_type, source, 1);
+    data.u32 = core->shuffle_sources()[src_idx];
   } else {
     printf(
         "GPGPU-Sim PTX: WARNING: shfl input value unpredictable for inactive "
@@ -6279,18 +6292,8 @@ void shf_impl(const ptx_instruction *pI, ptx_thread_info *thread) {
   if (i_type != B32_TYPE)
     printf("Only the b32 data_type is allowed per the ISA\n");
 
-  unsigned clamp_mode = pI->clamp_mode();
-  unsigned n = c.u32 & 0x1f;
-  if (clamp_mode) {
-    if (c.u32 < 32)
-      n = c;
-    else
-      n = 32;
-  }
-  if (pI->left_mode())
-    d.u32 = (b.u32 << n) | (a.u32 >> (32 - n));
-  else
-    d.u32 = (b.u32 << (32 - n)) | (a.u32 >> n);
+  d.u32 = flash_gpgpu_sim::funnel_shift32(a.u32, b.u32, c.u32,
+                                        pI->left_mode(), !pI->clamp_mode());
 
   thread->set_operand_value(dst, d, i_type, thread, pI);
 }

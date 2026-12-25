@@ -334,12 +334,14 @@ symbol_table *gpgpu_context::gpgpu_ptx_sim_load_ptx_from_string(
   ptx_lex_init(&(ptx_parser->scanner));
   ptx__scan_string(p, ptx_parser->scanner);
   int errors = ptx_parse(ptx_parser->scanner, ptx_parser);
-  if (errors) {
+  ptx_lex_destroy(ptx_parser->scanner);
+  if (errors || ptx_parser->g_error_detected) {
     char fname[1024];
     snprintf(fname, 1024, "_ptx_errors_XXXXXX");
     int fd = mkstemp(fname);
     close(fd);
-    printf(
+    fprintf(
+        stderr,
         "GPGPU-Sim PTX: parser error detected, exiting... but first extracting "
         ".ptx to \"%s\"\n",
         fname);
@@ -349,8 +351,6 @@ symbol_table *gpgpu_context::gpgpu_ptx_sim_load_ptx_from_string(
     abort();
     exit(40);
   }
-  ptx_lex_destroy(ptx_parser->scanner);
-
   if (g_debug_execution >= 100) print_ptx_file(p, source_num, buf);
 
   printf("GPGPU-Sim PTX: finished parsing EMBEDDED .ptx file %s\n", buf);

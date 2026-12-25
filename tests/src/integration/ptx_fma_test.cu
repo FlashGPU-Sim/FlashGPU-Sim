@@ -64,3 +64,71 @@ TEST(PtxFma, ScalarFmaUsesOneRoundingStep) {
   for(unsigned i=0;i<160;++i) EXPECT_EQ(values[i],expected[i%5]);
   ASSERT_EQ(cudaFree(dst),cudaSuccess);
 }
+
+#if defined(TEST_PACKED_FMA)
+__global__ void packed_fma_modifiers(const unsigned long long *in,
+                                     unsigned long long *out) {
+  // Runtime operands keep ptxas from replacing FMA with constant-folded adds.
+  const unsigned long long one = in[0];
+  const unsigned long long signed_one = in[1];
+  const unsigned long long half_ulp = in[2];
+  const unsigned long long three_half_ulps = in[3];
+  const unsigned long long signed_zero = in[4];
+  const unsigned long long subnormal = in[5];
+  const unsigned long long normal = in[6];
+  const unsigned long long half = in[7];
+  unsigned long long d;
+#define PACKED_FMA(index, modifiers, a, b, c)                              \
+  asm volatile("fma." modifiers ".f32x2 %0,%1,%2,%3;"                      \
+               : "=l"(d) : "l"(a), "l"(b), "l"(c));                     \
+  out[threadIdx.x * 10 + index] = d
+  // Low/high halves round positive/negative halfway values independently.
+  PACKED_FMA(0, "rn", signed_one, one, half_ulp);
+  PACKED_FMA(1, "rz", signed_one, one, half_ulp);
+  PACKED_FMA(2, "rm", signed_one, one, half_ulp);
+  PACKED_FMA(3, "rp", signed_one, one, half_ulp);
+  // Distinct operands prevent ptxas from eliminating this following RN check.
+  PACKED_FMA(9, "rn", signed_one, one, three_half_ulps);
+  // Flush each input position and an underflowing result, preserving zero signs.
+  PACKED_FMA(4, "rn.ftz", subnormal, one, signed_zero);
+  PACKED_FMA(5, "rn.ftz", signed_one, subnormal, signed_zero);
+  PACKED_FMA(6, "rn.ftz", signed_zero, one, subnormal);
+  PACKED_FMA(7, "rn.ftz", normal, half, signed_zero);
+  PACKED_FMA(8, "rn", normal, half, signed_zero);
+#undef PACKED_FMA
+}
+#endif
+
+TEST(PtxFma, PackedModifiersPreserveIndependentHalves) {
+#if defined(TEST_PACKED_FMA)
+  unsigned long long *dst = nullptr;
+  std::vector<unsigned long long> values(32 * 10);
+  ASSERT_EQ(cudaMalloc(&dst, values.size() * sizeof(*dst)), cudaSuccess);
+  const unsigned long long inputs[] = {
+      0x3f8000003f800000ull, 0xbf8000003f800000ull,
+      0xb380000033800000ull, 0xb440000034400000ull,
+      0x8000000000000000ull, 0x8000000100000001ull,
+      0x8080000000800000ull, 0x3f0000003f000000ull};
+  unsigned long long *src = nullptr;
+  ASSERT_EQ(cudaMalloc(&src, sizeof(inputs)), cudaSuccess);
+  ASSERT_EQ(cudaMemcpy(src, inputs, sizeof(inputs), cudaMemcpyHostToDevice),
+            cudaSuccess);
+  packed_fma_modifiers<<<1, 32>>>(src, dst);
+  ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+  ASSERT_EQ(cudaMemcpy(values.data(), dst, values.size() * sizeof(*dst),
+                       cudaMemcpyDeviceToHost), cudaSuccess);
+  const unsigned long long expected[] = {
+      0xbf8000003f800000ull, 0xbf8000003f800000ull,
+      0xbf8000013f800000ull, 0xbf8000003f800001ull,
+      0x8000000000000000ull, 0x0000000000000000ull,
+      0x8000000000000000ull, 0x8000000000000000ull,
+      0x8040000000400000ull, 0xbf8000023f800002ull};
+  for (unsigned i = 0; i < values.size(); ++i)
+    EXPECT_EQ(values[i], expected[i % 10]) << "lane " << i / 10
+                                         << ", case " << i % 10;
+  EXPECT_EQ(cudaFree(src), cudaSuccess);
+  EXPECT_EQ(cudaFree(dst), cudaSuccess);
+#else
+  GTEST_SKIP() << "Packed FP32 FMA requires SM100+.";
+#endif
+}
