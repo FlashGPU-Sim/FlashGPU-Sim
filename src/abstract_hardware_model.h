@@ -1007,6 +1007,7 @@ public:
     space_t dst_space = TMA_SPACE_INVALID;
     space_t src_space = TMA_SPACE_INVALID;
     unsigned tensor_dim = 0;
+    bool tensor_gather4 = false;
     unsigned bulk_wait_num = 0;  // For TMA_BULK_WAIT: number of recent groups to wait for
     bool bulk_wait_read_only = false;
     // PTX .multicast::cluster (cluster-level selective destination only).
@@ -1027,6 +1028,8 @@ public:
     uint16_t cta_mask = 0xFFFF;
     bool has_cta_mask = false;
     bool mapped_cluster_copy = false;
+    bool has_completion_mask = false;
+    uint32_t completion_mask = 0;
     bool is_valid() const {
       return mbar_addr != (uint32_t)-1 || size_in_bytes > 0;
     }
@@ -1188,7 +1191,13 @@ public:
     return mbarrier_info[laneid];
   }
   // Initial state decoded from a native shared-memory barrier store.
-  std::vector<mbarrier_info_t> native_mbarrier_initializations;
+  struct native_mbarrier_initialization_t {
+    unsigned bar_id = (unsigned)-1;
+    unsigned bar_count = 0;
+    bool bar_parity = false;
+    unsigned target_cta_rank = (unsigned)-1;
+  };
+  std::vector<native_mbarrier_initialization_t> native_mbarrier_initializations;
   void reset_mbarrier_info() {
     for (unsigned i = 0; i < MAX_WARP_SIZE; i++) {
       mbarrier_info[i].reset();
