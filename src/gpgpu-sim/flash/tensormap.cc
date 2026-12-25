@@ -135,6 +135,12 @@ void tensormap_descriptor_t::print() const {
       return "TMA_SWIZZLE_128B";
     case TMA_SWIZZLE_96B:
       return "TMA_SWIZZLE_96B";
+    case TMA_SWIZZLE_128B_ATOM_32B:
+      return "TMA_SWIZZLE_128B_ATOM_32B";
+    case TMA_SWIZZLE_128B_ATOM_32B_FLIP_8B:
+      return "TMA_SWIZZLE_128B_ATOM_32B_FLIP_8B";
+    case TMA_SWIZZLE_128B_ATOM_64B:
+      return "TMA_SWIZZLE_128B_ATOM_64B";
     default:
       return "TMA_SWIZZLE_UNKNOWN";
     }
@@ -276,6 +282,17 @@ void handle_tensormap_inst(const ptx_instruction *pI, ptx_thread_info *thread) {
     tensormap_descriptor_t desc =
         tensormap_descriptor_t::read_from_shared(shared_mem, tensormap_addr);
 
+    // Field values outside the PTX tensormap validity table are
+    // undefined behavior on hardware; reject them explicitly instead of
+    // silently storing a descriptor no transfer can interpret.
+    auto reject_replace = [&](const char *field, uint64_t value) {
+      printf("GPGPU-Sim ERROR: tensormap.replace.tile.%s value %llu is "
+             "invalid\n",
+             field, (unsigned long long)value);
+      pI->print_insn();
+      abort();
+    };
+
     if (is_global_address) {
       // tensormap.replace.tile.global_address [dst], value
       uint64_t value = get_operand_u64(thread, pI->src1());
@@ -287,6 +304,8 @@ void handle_tensormap_inst(const ptx_instruction *pI, ptx_thread_info *thread) {
     } else if (is_rank) {
       // tensormap.replace.tile.rank [dst], value
       uint32_t value = get_operand_u32(thread, pI->src1());
+      if (value > 4)
+        reject_replace("rank", value);
       desc.fields.tensorRank = value;
       GPPRINTF_INST_EXEC(TMA, "tensormap.replace.tile.rank [0x%x] = %u\n",
                          tensormap_addr, value);
@@ -295,8 +314,10 @@ void handle_tensormap_inst(const ptx_instruction *pI, ptx_thread_info *thread) {
       // tensormap.replace.tile.box_dim [dst], dim_idx, value
       uint32_t dim_idx = get_operand_u32(thread, pI->src1());
       uint32_t value = get_operand_u32(thread, pI->src2());
-      if (dim_idx < 5)
-        desc.fields.boxDim[dim_idx] = value;
+      if (dim_idx >= 5 || value > 256)
+        reject_replace("box_dim", value);
+      // 0 is the hardware encoding of a dimension of 1.
+      desc.fields.boxDim[dim_idx] = value == 0 ? 1 : value;
       GPPRINTF_INST_EXEC(
           TMA, "tensormap.replace.tile.box_dim [0x%x], dim=%u, value=%u\n",
           tensormap_addr, dim_idx, value);
@@ -305,8 +326,9 @@ void handle_tensormap_inst(const ptx_instruction *pI, ptx_thread_info *thread) {
       // tensormap.replace.tile.global_dim [dst], dim_idx, value
       uint32_t dim_idx = get_operand_u32(thread, pI->src1());
       uint32_t value = get_operand_u32(thread, pI->src2());
-      if (dim_idx < 5)
-        desc.fields.globalDim[dim_idx] = value;
+      if (dim_idx >= 5)
+        reject_replace("global_dim", value);
+      desc.fields.globalDim[dim_idx] = value == 0 ? 1 : value;
       GPPRINTF_INST_EXEC(
           TMA, "tensormap.replace.tile.global_dim [0x%x], dim=%u, value=%u\n",
           tensormap_addr, dim_idx, value);
@@ -315,8 +337,9 @@ void handle_tensormap_inst(const ptx_instruction *pI, ptx_thread_info *thread) {
       // tensormap.replace.tile.global_stride [dst], dim_idx, value
       uint32_t dim_idx = get_operand_u32(thread, pI->src1());
       uint64_t value = get_operand_u64(thread, pI->src2());
-      if (dim_idx < 5)
-        desc.fields.globalStrides[dim_idx] = value;
+      if (dim_idx >= 5 || value % 16 != 0 || value >= (1ull << 40))
+        reject_replace("global_stride", value);
+      desc.fields.globalStrides[dim_idx] = value;
       GPPRINTF_INST_EXEC(
           TMA,
           "tensormap.replace.tile.global_stride [0x%x], dim=%u, value=%llu\n",
@@ -326,8 +349,9 @@ void handle_tensormap_inst(const ptx_instruction *pI, ptx_thread_info *thread) {
       // tensormap.replace.tile.element_stride [dst], dim_idx, value
       uint32_t dim_idx = get_operand_u32(thread, pI->src1());
       uint32_t value = get_operand_u32(thread, pI->src2());
-      if (dim_idx < 5)
-        desc.fields.elementStrides[dim_idx] = value;
+      if (dim_idx >= 5 || value > 8)
+        reject_replace("element_stride", value);
+      desc.fields.elementStrides[dim_idx] = value == 0 ? 1 : value;
       GPPRINTF_INST_EXEC(
           TMA,
           "tensormap.replace.tile.element_stride [0x%x], dim=%u, value=%u\n",
@@ -336,6 +360,8 @@ void handle_tensormap_inst(const ptx_instruction *pI, ptx_thread_info *thread) {
     } else if (is_elemtype) {
       // tensormap.replace.tile.elemtype [dst], value
       uint32_t value = get_operand_u32(thread, pI->src1());
+      if (value > TMA_DTYPE_TF32_FTZ)
+        reject_replace("elemtype", value);
       desc.fields.tensorDataType = value;
       GPPRINTF_INST_EXEC(TMA, "tensormap.replace.tile.elemtype [0x%x] = %u\n",
                          tensormap_addr, value);
@@ -343,16 +369,20 @@ void handle_tensormap_inst(const ptx_instruction *pI, ptx_thread_info *thread) {
     } else if (is_interleave_layout) {
       // tensormap.replace.tile.interleave_layout [dst], value
       uint32_t value = get_operand_u32(thread, pI->src1());
+      if (value > TMA_INTERLEAVE_32B)
+        reject_replace("interleave_layout", value);
       desc.fields.interleave = value;
       GPPRINTF_INST_EXEC(
           TMA, "tensormap.replace.tile.interleave_layout [0x%x] = %u\n",
           tensormap_addr, value);
-      assert(value == 0 &&
-             "Only TMA_INTERLEAVE_NONE (0) is currently supported");
 
     } else if (is_swizzle_mode) {
       // tensormap.replace.tile.swizzle_mode [dst], value
       uint32_t value = get_operand_u32(thread, pI->src1());
+      // PTX swizzle_mode values 0-4 (4 = 96-byte); setting the mode also
+      // resets any 128-byte atomicity sub-mode to 16-byte atomicity.
+      if (value > TMA_SWIZZLE_96B)
+        reject_replace("swizzle_mode", value);
       desc.fields.swizzle = value;
       GPPRINTF_INST_EXEC(TMA,
                          "tensormap.replace.tile.swizzle_mode [0x%x] = %u\n",
@@ -361,15 +391,31 @@ void handle_tensormap_inst(const ptx_instruction *pI, ptx_thread_info *thread) {
     } else if (is_swizzle_atomicity) {
       // tensormap.replace.tile.swizzle_atomicity [dst], value
       uint32_t value = get_operand_u32(thread, pI->src1());
-      assert(value == 0 &&
-             "Only 16B swizzle atomicity (0x0) is currently supported");
+      // Atomicity sub-modes exist only for 128-byte swizzle; every other
+      // mode (including 96-byte) requires 16-byte atomicity (value 0).
+      const bool swizzle_128 =
+          desc.fields.swizzle == TMA_SWIZZLE_128B ||
+          desc.fields.swizzle == TMA_SWIZZLE_128B_ATOM_32B ||
+          desc.fields.swizzle == TMA_SWIZZLE_128B_ATOM_32B_FLIP_8B ||
+          desc.fields.swizzle == TMA_SWIZZLE_128B_ATOM_64B;
+      if (value > 3 || (value != 0 && !swizzle_128))
+        reject_replace("swizzle_atomicity", value);
+      if (swizzle_128) {
+        desc.fields.swizzle = value == 0   ? TMA_SWIZZLE_128B
+                              : value == 1 ? TMA_SWIZZLE_128B_ATOM_32B
+                              : value == 2
+                                  ? TMA_SWIZZLE_128B_ATOM_32B_FLIP_8B
+                                  : TMA_SWIZZLE_128B_ATOM_64B;
+      }
       GPPRINTF_INST_EXEC(
-          TMA, "tensormap.replace.tile.swizzle_atomicity [0x%x] = %u (16B)\n",
+          TMA, "tensormap.replace.tile.swizzle_atomicity [0x%x] = %u\n",
           tensormap_addr, value);
 
     } else if (is_fill_mode) {
       // tensormap.replace.tile.fill_mode [dst], value
       uint32_t value = get_operand_u32(thread, pI->src1());
+      if (value > TMA_OOB_NAN)
+        reject_replace("fill_mode", value);
       desc.fields.oobFill = value;
       GPPRINTF_INST_EXEC(TMA, "tensormap.replace.tile.fill_mode [0x%x] = %u\n",
                          tensormap_addr, value);

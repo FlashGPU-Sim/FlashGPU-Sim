@@ -5342,45 +5342,53 @@ extern "C" CUresult CUDAAPI cuTensorMapEncodeTiled(
     announce_call(__my_func__);
   }
 
-  // Null pointer checks
+  // Validation follows the CUDA driver API contract for
+  // cuTensorMapEncodeTiled.  Enum arguments are range-checked as
+  // unsigned so negative values cannot slip past the upper bounds.
   if (!tensorMap || !globalAddress || !globalDim || !globalStrides ||
       !boxDim || !elementStrides)
     return CUDA_ERROR_INVALID_VALUE;
-
-  // tensorRank: must be 1-5
+  if (reinterpret_cast<uint64_t>(tensorMap) % 64 != 0)
+    return CUDA_ERROR_INVALID_VALUE;
   if (tensorRank < 1 || tensorRank > 5)
     return CUDA_ERROR_INVALID_VALUE;
-
-  // globalAddress: must be 16-byte aligned
-  if (reinterpret_cast<uint64_t>(globalAddress) % 16 != 0)
+  if (static_cast<unsigned>(interleave) > CU_TENSOR_MAP_INTERLEAVE_32B ||
+      static_cast<unsigned>(swizzle) >
+          CU_TENSOR_MAP_SWIZZLE_128B_ATOM_64B ||
+      static_cast<unsigned>(l2Promotion) >
+          CU_TENSOR_MAP_L2_PROMOTION_L2_256B ||
+      static_cast<unsigned>(oobFill) >
+          CU_TENSOR_MAP_FLOAT_OOB_FILL_NAN_REQUEST_ZERO_FMA)
+    return CUDA_ERROR_INVALID_VALUE;
+  if (interleave != CU_TENSOR_MAP_INTERLEAVE_NONE && tensorRank < 3)
+    return CUDA_ERROR_INVALID_VALUE;
+  if (interleave == CU_TENSOR_MAP_INTERLEAVE_32B &&
+      swizzle != CU_TENSOR_MAP_SWIZZLE_32B)
     return CUDA_ERROR_INVALID_VALUE;
 
-  // Per-dimension validation
+  // 32-byte interleave tightens address and stride alignment to 32.
+  const uint64_t alignment =
+      interleave == CU_TENSOR_MAP_INTERLEAVE_32B ? 32 : 16;
+  if (reinterpret_cast<uint64_t>(globalAddress) % alignment != 0)
+    return CUDA_ERROR_INVALID_VALUE;
+
   for (cuuint32_t i = 0; i < tensorRank; i++) {
-    // globalDim: must be non-zero
-    if (globalDim[i] == 0)
+    // The internal descriptor stores dimensions in 32 bits; a global
+    // dimension of exactly 2^32 (legal in the opaque hardware encoding)
+    // cannot be represented and is rejected rather than truncated.
+    if (globalDim[i] == 0 || globalDim[i] > 0xffffffffull)
       return CUDA_ERROR_INVALID_VALUE;
-    // boxDim: must be non-zero and <= 256
     if (boxDim[i] == 0 || boxDim[i] > 256)
       return CUDA_ERROR_INVALID_VALUE;
-    // elementStrides: must be non-zero and <= 8
     if (elementStrides[i] == 0 || elementStrides[i] > 8)
       return CUDA_ERROR_INVALID_VALUE;
   }
-
-  // globalStrides: must be a multiple of 16 and < 2^40
   for (cuuint32_t i = 0; i < tensorRank - 1; i++) {
-    if (globalStrides[i] % 16 != 0)
+    if (globalStrides[i] % alignment != 0)
       return CUDA_ERROR_INVALID_VALUE;
     if (globalStrides[i] >= (1ULL << 40))
       return CUDA_ERROR_INVALID_VALUE;
   }
-
-  // Enum range checks
-  if (swizzle > CU_TENSOR_MAP_SWIZZLE_128B_ATOM_32B)
-    return CUDA_ERROR_INVALID_VALUE;
-  if (interleave > CU_TENSOR_MAP_INTERLEAVE_32B)
-    return CUDA_ERROR_INVALID_VALUE;
 
   tensormap_descriptor_t desc;
   memset(&desc, 0, sizeof(desc));
@@ -5435,28 +5443,62 @@ extern "C" CUresult CUDAAPI cuTensorMapEncodeTiled(
       return CUDA_ERROR_INVALID_VALUE;
   }
 
-  // When interleave is NONE, boxDim[0] * elementSize must be a multiple of 16
+  // Without interleave the box inner dimension must be a multiple of
+  // 16 bytes and no wider than the swizzle size.
   if (interleave == CU_TENSOR_MAP_INTERLEAVE_NONE) {
-    uint32_t elemSize = desc.get_element_size();
-    if ((boxDim[0] * elemSize) % 16 != 0) {
-      printf("WARNING: cuTensorMapEncodeTiled: boxDim[0]=%u * elemSize=%u = %u "
-             "is not a multiple of 16\n",
-             boxDim[0], elemSize, boxDim[0] * elemSize);
+    const uint32_t inner_bytes = boxDim[0] * desc.get_element_size();
+    if (inner_bytes % 16 != 0)
       return CUDA_ERROR_INVALID_VALUE;
-    }
+    const uint32_t swizzle_limit =
+        swizzle == CU_TENSOR_MAP_SWIZZLE_32B   ? 32
+        : swizzle == CU_TENSOR_MAP_SWIZZLE_64B ? 64
+        : swizzle == CU_TENSOR_MAP_SWIZZLE_NONE
+            ? 0
+            : 128; // 128B and its atomicity sub-modes
+    if (swizzle_limit != 0 && inner_bytes > swizzle_limit)
+      return CUDA_ERROR_INVALID_VALUE;
   }
 
   for (cuuint32_t i = 0; i < tensorRank; i++) {
     desc.fields.globalDim[i] = static_cast<uint32_t>(globalDim[i]);
     desc.fields.boxDim[i] = boxDim[i];
-    desc.fields.elementStrides[i] = elementStrides[i];
+    // elementStrides[0] is ignored without an interleaved layout.
+    desc.fields.elementStrides[i] =
+        i == 0 && interleave == CU_TENSOR_MAP_INTERLEAVE_NONE
+            ? 1
+            : elementStrides[i];
   }
   for (cuuint32_t i = 0; i < tensorRank - 1; i++) {
     desc.fields.globalStrides[i] = globalStrides[i];
   }
 
   desc.fields.interleave = static_cast<uint32_t>(interleave);
-  desc.fields.swizzle = static_cast<uint32_t>(swizzle);
+  // Map the driver swizzle enum to the internal encoding.  The values
+  // diverge above 128B: driver 4/5/6 are the 128B atomicity sub-modes,
+  // while internal 4 is the PTX-only 96B swizzle.
+  switch (swizzle) {
+    case CU_TENSOR_MAP_SWIZZLE_NONE:
+      desc.fields.swizzle = TMA_SWIZZLE_NONE;
+      break;
+    case CU_TENSOR_MAP_SWIZZLE_32B:
+      desc.fields.swizzle = TMA_SWIZZLE_32B;
+      break;
+    case CU_TENSOR_MAP_SWIZZLE_64B:
+      desc.fields.swizzle = TMA_SWIZZLE_64B;
+      break;
+    case CU_TENSOR_MAP_SWIZZLE_128B:
+      desc.fields.swizzle = TMA_SWIZZLE_128B;
+      break;
+    case CU_TENSOR_MAP_SWIZZLE_128B_ATOM_32B:
+      desc.fields.swizzle = TMA_SWIZZLE_128B_ATOM_32B;
+      break;
+    case CU_TENSOR_MAP_SWIZZLE_128B_ATOM_32B_FLIP_8B:
+      desc.fields.swizzle = TMA_SWIZZLE_128B_ATOM_32B_FLIP_8B;
+      break;
+    case CU_TENSOR_MAP_SWIZZLE_128B_ATOM_64B:
+      desc.fields.swizzle = TMA_SWIZZLE_128B_ATOM_64B;
+      break;
+  }
   desc.fields.oobFill = static_cast<uint32_t>(oobFill);
 
   memcpy(tensorMap, &desc, sizeof(desc));

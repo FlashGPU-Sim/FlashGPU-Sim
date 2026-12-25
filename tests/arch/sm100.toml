@@ -50,6 +50,7 @@ sources = [
 
   # SM100 simulator TMA integration tests.
   "tma/tma_test.cu",
+  "tma/tma_interleave_swizzle_test.cu",
 
   # SM100 standalone calibration microbenchmarks.
   "microbench/tma/tma_throughput_bench.cu",
@@ -74,4 +75,5 @@ sources = [
   "unit/rop_delay_output_test.cc",
   "unit/tcgen05_tmem_test.cc",
   "unit/tcgen05_timing_test.cc",
+  "unit/tma_layout_test.cc",
 ]
