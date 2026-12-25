@@ -47,30 +47,38 @@ step_result execute_atomg_add(const instruction &inst, warp_state &state,
                          "global reduction address is not naturally aligned");
     const uint64_t value = wide ? read_register_pair(state, lane, source->index)
                                 : state.read_register(lane, source->index);
-    uint64_t old_value;
-    if (!apply_integer_rmw(
-            value,
-            inst.opcode.find(".XOR.") != std::string::npos
-                ? integer_rmw_kind::bit_xor
-                : integer_rmw_kind::add,
-            [&](uint64_t &bits) {
-              return context.memory->read(memory_space::kGlobal, location,
-                                          &bits, bytes);
-            },
-            [&](uint64_t bits) {
-              return context.memory->write(memory_space::kGlobal, location,
-                                           &bits, bytes);
-            },
-            old_value))
-      return memory_fault(inst, memory_space::kGlobal, location, bytes);
+    // Snapshot operands before deferred execution: the source may alias the
+    // returned register, and the issue context is temporary.
+    auto *memory = context.memory;
+    const unsigned dst = destination ? destination->index : kZeroRegister;
+    const auto kind = inst.opcode.find(".XOR.") != std::string::npos
+                          ? integer_rmw_kind::bit_xor
+                          : integer_rmw_kind::add;
+    const auto result = apply_global_atomic(
+        [memory, &state, inst, lane, location, bytes, value, dst, wide, kind] {
+          uint64_t old_value;
+          if (!apply_integer_rmw(
+                  value, kind,
+                  [&](uint64_t &bits) {
+                    return memory->read(memory_space::kGlobal, location, &bits,
+                                        bytes);
+                  },
+                  [&](uint64_t bits) {
+                    return memory->write(memory_space::kGlobal, location, &bits,
+                                         bytes);
+                  },
+                  old_value))
+            return memory_fault(inst, memory_space::kGlobal, location, bytes);
+          if (wide)
+            write_register_pair(state, lane, dst, old_value);
+          else
+            state.write_register(lane, dst, old_value);
+          return step_result{step_status::kAdvanced, {}};
+        });
+    if (result.status != step_status::kAdvanced)
+      return result;
     context.record_memory_access(lane, memory_space::kGlobal, location, bytes,
                                  false);
-    if (destination) {
-      if (wide)
-        write_register_pair(state, lane, destination->index, old_value);
-      else
-        state.write_register(lane, destination->index, old_value);
-    }
   }
   advance(inst, state);
   return {step_status::kAdvanced, {}};
@@ -103,19 +111,23 @@ step_result execute_uniform_reduce(const instruction &inst, warp_state &state,
     const uint64_t value =
         wide ? read_uniform_register_pair(state, inst.operands[1].index)
              : state.read_uniform_register(inst.operands[1].index);
-    uint64_t old;
-    if (!apply_integer_rmw(
-            value, integer_rmw_kind::add,
-            [&](uint64_t &bits) {
-              return context.memory->read(memory_space::kGlobal, at, &bits,
-                                          bytes);
-            },
-            [&](uint64_t bits) {
-              return context.memory->write(memory_space::kGlobal, at, &bits,
-                                           bytes);
-            },
-            old))
-      return memory_fault(inst, memory_space::kGlobal, at, bytes);
+    auto *memory = context.memory;
+    const auto result = apply_global_atomic([memory, inst, at, bytes, value] {
+      uint64_t old;
+      if (!apply_integer_rmw(
+              value, integer_rmw_kind::add,
+              [&](uint64_t &bits) {
+                return memory->read(memory_space::kGlobal, at, &bits, bytes);
+              },
+              [&](uint64_t bits) {
+                return memory->write(memory_space::kGlobal, at, &bits, bytes);
+              },
+              old))
+        return memory_fault(inst, memory_space::kGlobal, at, bytes);
+      return step_result{step_status::kAdvanced, {}};
+    });
+    if (result.status != step_status::kAdvanced)
+      return result;
     context.record_memory_access(lane, memory_space::kGlobal, at, bytes, false);
     break;
   }

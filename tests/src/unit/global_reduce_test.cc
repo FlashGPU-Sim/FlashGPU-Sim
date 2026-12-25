@@ -1,4 +1,5 @@
 #include <fstream>
+#include "gpgpu-sim/flash/functional_effects.h"
 #include "libcuda/gpgpu_context.h"
 #include "ptx.tab.h"
 #include "sass/test_support.h"
@@ -263,5 +264,69 @@ TEST(GlobalReduction, ExistingAtomicAddPreservesReturnedValueAndAddressAlias) {
   EXPECT_EQ(memory.inspect<uint32_t>(memory_space::kGlobal, 256), 12u);
   EXPECT_EQ(state.read_register(0, 2), 9u);
   EXPECT_EQ(state.read_register(1, 2), 10u);
+}
+}  // namespace
+
+namespace {
+TEST(GlobalReduction, DeferredWideAndUniformReductionsSnapshotOperands) {
+  using flash_gpgpu_sim::functional_effect_queue;
+  for (const char *opcode : {"ATOMG.E.ADD.64.STRONG.GPU",
+                            "REDG.E.ADD.64.STRONG.GPU",
+                            "REDG.E.XOR.64.STRONG.GPU",
+                            "UREDGR.E.ADD.NA.64.STRONG.GPU",
+                            "UREDGR.E.ADD.NA.STRONG.SYS"}) {
+    SCOPED_TRACE(opcode);
+    const std::string op(opcode);
+    const bool uniform = op.rfind("UREDGR", 0) == 0;
+    const bool atomic = op.rfind("ATOMG", 0) == 0;
+    const bool wide = op.find(".64.") != std::string::npos;
+    const bool xorr = op.find(".XOR.") != std::string::npos;
+    kernel image;
+    image.name = "deferred_reduce";
+    image.arch = architecture::kSm100;
+    image.instruction_bytes = 16;
+    image.instructions = {official_instruction(
+        0, op, uniform ? "[UR4],UR6" : atomic
+            ? "PT,R4,desc[UR8][R2.64],R4" : "desc[UR8][R2.64],R4")};
+    frontend sass;
+    sass.add_kernel(std::move(image));
+    register_sm100_functional_semantics(sass);
+    mapped_functional_memory memory;
+    constexpr uint64_t at = 0x200000100ull, initial = 7;
+    memory.map(memory_space::kGlobal, at, 8, true);
+    memory.initialize<uint64_t>(memory_space::kGlobal, at, initial);
+    functional_effect_queue queue;
+    warp_state state;
+    state.active_mask = 1;
+    state.write_register(0, 2, uint32_t(at));
+    state.write_register(0, 3, at >> 32);
+    state.write_register(0, 4, 3);
+    state.write_register(0, 5, 1);
+    state.write_uniform_register(4, uint32_t(at));
+    state.write_uniform_register(5, at >> 32);
+    state.write_uniform_register(6, 3);
+    state.write_uniform_register(7, 1);
+    {
+      execution_context context{&memory};
+      functional_effect_queue::scope scope(queue);
+      const auto result = sass.step("deferred_reduce", state, context);
+      ASSERT_EQ(result.status, step_status::kAdvanced) << result.detail;
+      EXPECT_EQ(context.memory_accesses[0].size(), 1u);
+    }
+    EXPECT_EQ(memory.inspect<uint64_t>(memory_space::kGlobal, at), initial);
+    EXPECT_FALSE(queue.empty());
+    state.write_register(0, 4, 99);
+    state.write_register(0, 5, 99);
+    state.write_uniform_register(6, 99);
+    state.write_uniform_register(7, 99);
+    queue.commit();
+    const uint64_t value = wide ? 0x100000003ull : 3;
+    EXPECT_EQ(memory.inspect<uint64_t>(memory_space::kGlobal, at),
+              xorr ? initial ^ value : initial + value);
+    if (atomic) {
+      EXPECT_EQ(state.read_register(0, 4), initial);
+      EXPECT_EQ(state.read_register(0, 5), 0u);
+    }
+  }
 }
 }  // namespace
