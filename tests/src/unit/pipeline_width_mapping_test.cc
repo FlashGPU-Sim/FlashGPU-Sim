@@ -1,94 +1,72 @@
 #include <gtest/gtest.h>
 
-#include "../../../libcuda/gpgpu_context.h"
-#include "gpgpu-sim/shader.h"
-#include "option_parser.h"
+#include "../../../src/gpgpu-sim/pipeline_width_config.h"
 
 namespace {
 
-TEST(PipelineWidthMappingTest, CompactListSkipsDisabledTmaBeforeCpAsync) {
-  shader_core_config config(GPGPU_Context());
-  option_parser_t options = option_parser_create();
-  config.reg_options(options);
+constexpr size_t kPipelineStages = 19;
+constexpr size_t kTmaInputStage = 13;
+constexpr size_t kTmaOutputStage = 14;
+constexpr size_t kTensorMapInputStage = 17;
+constexpr size_t kTensorMapOutputStage = 18;
 
-  const char *arguments[] = {
-      "test",
-      "-gpgpu_shader_core_pipeline", "2048:32",
-      "-gpgpu_pipeline_widths", "4,4,4,4,4,4,4,4,4,4,8,4,4,4,4",
-      "-gpgpu_tensor_core_avail", "1",
-      "-gpgpu_num_tma_units", "0",
-      "-gpgpu_num_cp_async_units", "1",
-      "-gpgpu_num_tensormap_units", "0",
-  };
-  option_parser_cmdline(options, sizeof(arguments) / sizeof(arguments[0]),
-                        arguments);
-  config.parse_pipeline_widths();
+std::vector<bool> optional_stages_disabled() {
+  std::vector<bool> enabled(kPipelineStages, true);
+  enabled[kTmaInputStage] = false;
+  enabled[kTmaOutputStage] = false;
+  enabled[kTensorMapInputStage] = false;
+  enabled[kTensorMapOutputStage] = false;
+  return enabled;
+}
 
-  EXPECT_EQ(config.pipe_widths[ID_OC_TENSOR_CORE], 4);
-  EXPECT_EQ(config.pipe_widths[OC_EX_TENSOR_CORE], 4);
-  EXPECT_EQ(config.pipe_widths[ID_OC_TMA], 0);
-  EXPECT_EQ(config.pipe_widths[OC_EX_TMA], 0);
-  EXPECT_EQ(config.pipe_widths[ID_OC_CP_ASYNC], 4);
-  EXPECT_EQ(config.pipe_widths[OC_EX_CP_ASYNC], 4);
-  EXPECT_EQ(config.pipe_widths[ID_OC_TENSOR_MAP], 0);
-  EXPECT_EQ(config.pipe_widths[OC_EX_TENSOR_MAP], 0);
+TEST(PipelineWidthMappingTest, CompactListSkipsDisabledStages) {
+  std::vector<int> widths;
+  std::string error;
+  ASSERT_TRUE(pipeline_width_config::parse_and_map(
+      "4,4,4,4,4,4,4,4,4,4,8,4,4,4,4", optional_stages_disabled(),
+      &widths, &error)) << error;
 
-  option_parser_destroy(options);
+  EXPECT_EQ(widths[10], 8);
+  EXPECT_EQ(widths[kTmaInputStage], 0);
+  EXPECT_EQ(widths[kTmaOutputStage], 0);
+  EXPECT_EQ(widths[15], 4);
+  EXPECT_EQ(widths[16], 4);
+  EXPECT_EQ(widths[kTensorMapInputStage], 0);
+  EXPECT_EQ(widths[kTensorMapOutputStage], 0);
 }
 
 TEST(PipelineWidthMappingTest, FullListPreservesStageIndexes) {
-  shader_core_config config(GPGPU_Context());
-  option_parser_t options = option_parser_create();
-  config.reg_options(options);
+  std::vector<int> widths;
+  std::string error;
+  ASSERT_TRUE(pipeline_width_config::parse_and_map(
+      "4,4,4,4,4,4,4,4,4,4,8,4,4,0,0,3,2,0,0",
+      optional_stages_disabled(), &widths, &error)) << error;
 
-  const char *arguments[] = {
-      "test",
-      "-gpgpu_pipeline_widths", "4,4,4,4,4,4,4,4,4,4,8,4,4,0,0,3,2,0,0",
-      "-gpgpu_tensor_core_avail", "1",
-      "-gpgpu_num_tma_units", "0",
-      "-gpgpu_num_cp_async_units", "1",
-      "-gpgpu_num_tensormap_units", "0",
-  };
-  option_parser_cmdline(options, sizeof(arguments) / sizeof(arguments[0]),
-                        arguments);
-  config.parse_pipeline_widths();
-
-  EXPECT_EQ(config.pipe_widths[ID_OC_TMA], 0);
-  EXPECT_EQ(config.pipe_widths[OC_EX_TMA], 0);
-  EXPECT_EQ(config.pipe_widths[ID_OC_CP_ASYNC], 3);
-  EXPECT_EQ(config.pipe_widths[OC_EX_CP_ASYNC], 2);
-  EXPECT_EQ(config.pipe_widths[ID_OC_TENSOR_MAP], 0);
-  EXPECT_EQ(config.pipe_widths[OC_EX_TENSOR_MAP], 0);
-
-  option_parser_destroy(options);
+  EXPECT_EQ(widths[kTmaInputStage], 0);
+  EXPECT_EQ(widths[kTmaOutputStage], 0);
+  EXPECT_EQ(widths[15], 3);
+  EXPECT_EQ(widths[16], 2);
+  EXPECT_EQ(widths[kTensorMapInputStage], 0);
+  EXPECT_EQ(widths[kTensorMapOutputStage], 0);
 }
 
-TEST(PipelineWidthMappingTest, DefaultWidthsAcceptEnabledStages) {
-  shader_core_config config(GPGPU_Context());
-  option_parser_t options = option_parser_create();
-  config.reg_options(options);
-  const char *arguments[] = {
-      "test", "-gpgpu_tensor_core_avail", "1",
-      "-gpgpu_num_tma_units", "1", "-gpgpu_num_cp_async_units", "1",
-      "-gpgpu_num_tensormap_units", "1",
-  };
-  option_parser_cmdline(options, sizeof(arguments) / sizeof(arguments[0]),
-                        arguments);
-  config.parse_pipeline_widths();
-  EXPECT_EQ(config.pipe_widths[ID_OC_CP_ASYNC], 1);
-  EXPECT_EQ(config.pipe_widths[OC_EX_TENSOR_MAP], 1);
-  option_parser_destroy(options);
+TEST(PipelineWidthMappingTest, DefaultWidthsAcceptAllEnabledStages) {
+  std::vector<int> widths;
+  std::string error;
+  ASSERT_TRUE(pipeline_width_config::parse_and_map(
+      "1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1",
+      std::vector<bool>(kPipelineStages, true), &widths, &error)) << error;
+  EXPECT_EQ(widths.size(), kPipelineStages);
+  EXPECT_EQ(widths[0], 1);
+  EXPECT_EQ(widths[kPipelineStages - 1], 1);
 }
 
 TEST(PipelineWidthMappingTest, RejectsUnexpectedTokenCount) {
-  shader_core_config config(GPGPU_Context());
-  option_parser_t options = option_parser_create();
-  config.reg_options(options);
-  const char *arguments[] = {"test", "-gpgpu_pipeline_widths", "1,2"};
-  option_parser_cmdline(options, sizeof(arguments) / sizeof(arguments[0]),
-                        arguments);
-  EXPECT_DEATH(config.parse_pipeline_widths(), "Invalid pipeline width count");
-  option_parser_destroy(options);
+  std::vector<int> widths;
+  std::string error;
+  EXPECT_FALSE(pipeline_width_config::parse_and_map(
+      "1,2", std::vector<bool>(kPipelineStages, true), &widths, &error));
+  EXPECT_NE(error.find("Invalid pipeline width count"), std::string::npos);
 }
 
 TEST(PipelineWidthMappingTest, RejectsShortAndExtraCompactAndOverlongFull) {
@@ -97,18 +75,12 @@ TEST(PipelineWidthMappingTest, RejectsShortAndExtraCompactAndOverlongFull) {
       "1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1",
       "1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1",
   };
-  for (const char *widths : invalid_widths) {
-    shader_core_config config(GPGPU_Context());
-    option_parser_t options = option_parser_create();
-    config.reg_options(options);
-    const char *arguments[] = {
-        "test", "-gpgpu_pipeline_widths", widths,
-        "-gpgpu_tensor_core_avail", "1", "-gpgpu_num_cp_async_units", "1",
-    };
-    option_parser_cmdline(options, sizeof(arguments) / sizeof(arguments[0]),
-                          arguments);
-    EXPECT_DEATH(config.parse_pipeline_widths(), "Invalid pipeline width count");
-    option_parser_destroy(options);
+  for (const char *config : invalid_widths) {
+    std::vector<int> widths;
+    std::string error;
+    EXPECT_FALSE(pipeline_width_config::parse_and_map(
+        config, optional_stages_disabled(), &widths, &error));
+    EXPECT_NE(error.find("Invalid pipeline width count"), std::string::npos);
   }
 }
 
@@ -118,20 +90,14 @@ TEST(PipelineWidthMappingTest, RejectsNegativePartialEmptyAndOverflowValues) {
       "4,4,4,4,4,4,4,4,4,4,8,4,4,4foo,0,3,2,0,0",
       "4,4,4,4,4,4,4,4,4,4,8,4,4,,0,3,2,0,0",
       "4,4,4,4,4,4,4,4,4,4,8,4,4,2147483648,0,3,2,0,0",
+      "4,4,4,4,4,4,4,4,4,4,8,4,4,4,0,3,2,0,0,",
   };
-  for (const char *widths : invalid_widths) {
-    shader_core_config config(GPGPU_Context());
-    option_parser_t options = option_parser_create();
-    config.reg_options(options);
-    const char *arguments[] = {
-        "test", "-gpgpu_pipeline_widths", widths,
-        "-gpgpu_num_tma_units", "0",
-    };
-    option_parser_cmdline(options, sizeof(arguments) / sizeof(arguments[0]),
-                          arguments);
-    EXPECT_DEATH(config.parse_pipeline_widths(),
-                 "Invalid pipeline width value");
-    option_parser_destroy(options);
+  for (const char *config : invalid_widths) {
+    std::vector<int> widths;
+    std::string error;
+    EXPECT_FALSE(pipeline_width_config::parse_and_map(
+        config, optional_stages_disabled(), &widths, &error));
+    EXPECT_NE(error.find("Invalid pipeline width value"), std::string::npos);
   }
 }
 

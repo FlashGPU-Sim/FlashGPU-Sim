@@ -34,10 +34,9 @@
 #define SHADER_H
 
 #include "flash/functional_effects.h"
+#include "pipeline_width_config.h"
 
 #include <assert.h>
-#include <cerrno>
-#include <limits.h>
 #include <math.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -2181,58 +2180,24 @@ class shader_core_config : public core_config {
   void parse_pipeline_widths() {
     // The compact form omits disabled optional pairs; the full form has all
     // N_PIPELINE_STAGES entries. Map compact tokens to their actual stage IDs.
-    std::vector<int> widths;
-    const char *token_cursor = pipeline_widths_string;
-    while (true) {
-      char *end = NULL;
-      errno = 0;
-      long parsed_width = strtol(token_cursor, &end, 10);
-      if (end == token_cursor || errno == ERANGE || parsed_width < 0 ||
-          parsed_width > INT_MAX) {
-        fprintf(stderr,
-                "Invalid pipeline width value near '%s': expected a "
-                "non-negative integer\n",
-                token_cursor);
-        abort();
-      }
-      while (*end == ' ' || *end == '\t' || *end == '\n' || *end == '\r') {
-        ++end;
-      }
-      if (*end != ',' && *end != '\0') {
-        fprintf(stderr,
-                "Invalid pipeline width value near '%s': expected a "
-                "non-negative integer\n",
-                token_cursor);
-        abort();
-      }
-      widths.push_back(static_cast<int>(parsed_width));
-      if (*end == '\0') break;
-      token_cursor = end + 1;
-      if (*token_cursor == '\0') {
-        fprintf(stderr,
-                "Invalid pipeline width value: empty pipeline width field\n");
-        abort();
-      }
-    }
-
-    const unsigned compact_count = N_PIPELINE_STAGES -
-        2 * (!gpgpu_tensor_core_avail) - 2 * (!gpgpu_num_tma_units) -
-        2 * (!gpgpu_num_cp_async_units) - 2 * (!gpgpu_num_tensormap_units);
-    if (widths.size() != N_PIPELINE_STAGES && widths.size() != compact_count) {
-      fprintf(stderr, "Invalid pipeline width count: %zu (expected %u or %u)\n",
-              widths.size(), compact_count, (unsigned)N_PIPELINE_STAGES);
-      abort();
-    }
-    const bool full_widths = widths.size() == N_PIPELINE_STAGES;
-    unsigned cursor = 0;
+    std::vector<bool> enabled_stages(N_PIPELINE_STAGES, true);
     for (unsigned stage = 0; stage < N_PIPELINE_STAGES; ++stage) {
-      const bool enabled =
+      enabled_stages[stage] =
           (stage != ID_OC_TENSOR_CORE && stage != OC_EX_TENSOR_CORE || gpgpu_tensor_core_avail) &&
           (stage != ID_OC_TMA && stage != OC_EX_TMA || gpgpu_num_tma_units) &&
           (stage != ID_OC_CP_ASYNC && stage != OC_EX_CP_ASYNC || gpgpu_num_cp_async_units) &&
           (stage != ID_OC_TENSOR_MAP && stage != OC_EX_TENSOR_MAP || gpgpu_num_tensormap_units);
-      pipe_widths[stage] = (full_widths || enabled) ? widths[cursor++] : 0;
     }
+    std::vector<int> mapped_widths;
+    std::string error;
+    if (!pipeline_width_config::parse_and_map(pipeline_widths_string,
+                                              enabled_stages, &mapped_widths,
+                                              &error)) {
+      fprintf(stderr, "%s\n", error.c_str());
+      abort();
+    }
+    for (unsigned stage = 0; stage < N_PIPELINE_STAGES; ++stage)
+      pipe_widths[stage] = mapped_widths[stage];
 
   }
 
