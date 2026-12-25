@@ -1,7 +1,6 @@
 #include "../gpgpu-sim/flash/funnel_shift.h"
 #include "../gpgpu-sim/flash/bit_scan.h"
 #include "../gpgpu-sim/flash/fp32_fma.h"
-#include "../gpgpu-sim/flash/funnel_shift.h"
 #include "../gpgpu-sim/flash/warp_shuffle.h"
 #include "../gpgpu-sim/flash/ptx_global_reduce.h"
 #include "../gpgpu-sim/flash/ptx_ternary_logic.h"

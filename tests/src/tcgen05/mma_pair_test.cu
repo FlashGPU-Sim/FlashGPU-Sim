@@ -326,7 +326,7 @@ TEST(Tcgen05Pair, DenseTmemAHalfAndBfloatPhysicalImages) {
   check_paired_tmem_a<256, 64, true>();
 }
 
-template <bool ExplicitStride = false>
+template <bool ExplicitStride = false, unsigned Issuer = 0>
 __global__ void __cluster_dims__(2, 1, 1) paired_mma_commit(float *out) {
   __shared__ __align__(16) unsigned short a[128 * 16], b[8 * 16];
   __shared__ __align__(8) unsigned long long barrier;
@@ -355,7 +355,7 @@ __global__ void __cluster_dims__(2, 1, 1) paired_mma_commit(float *out) {
   asm volatile("fence.proxy.async.shared::cta;" ::: "memory");
   asm volatile("barrier.cluster.arrive.aligned;" ::: "memory");
   asm volatile("barrier.cluster.wait.aligned;" ::: "memory");
-  if (t == 0 && blockIdx.x % 2 == 0) {
+  if (t == Issuer && blockIdx.x % 2 == 0) {
     // Canonical interleaved K-major, 16-byte atoms, eight rows per atom.
     const unsigned long long ad = ((unsigned)__cvta_generic_to_shared(a) >> 4) |
                                   (8ull << 16) | (16ull << 32) | (1ull << 46);
@@ -416,7 +416,7 @@ __global__ void __cluster_dims__(2, 1, 1) paired_mma_commit(float *out) {
         : "memory");
   }
 }
-template <bool ExplicitStride = false>
+template <bool ExplicitStride = false, unsigned Issuer = 0>
 void check_paired_mma(unsigned blocks) {
   float *device = nullptr;
   std::vector<float> result(blocks * 128 * 16);
@@ -429,7 +429,7 @@ void check_paired_mma(unsigned blocks) {
   attr.val.clusterDim = {2, 1, 1};
   config.attrs = &attr;
   config.numAttrs = 1;
-  ASSERT_EQ(cudaLaunchKernelEx(&config, paired_mma_commit<ExplicitStride>, device),
+  ASSERT_EQ(cudaLaunchKernelEx(&config, paired_mma_commit<ExplicitStride, Issuer>, device),
             cudaSuccess);
   ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
   ASSERT_EQ(cudaMemcpy(result.data(), device, result.size() * sizeof(float),
@@ -454,3 +454,7 @@ TEST(Tcgen05Pair, MulticastAndTmemStayWithinEachCluster) {
 }
 
 TEST(Tcgen05Pair, ExplicitContiguousScaleStride) { check_paired_mma<true>(4); }
+
+TEST(Tcgen05Pair, NonzeroIssuerCopyMmaAndMulticastCommit) {
+  check_paired_mma<true, 7>(4);
+}
