@@ -1540,7 +1540,9 @@ void timing_instruction::initialize(const instruction &native,
         value.wide = true;
     }
   }
-  if (source.opcode == "F2I.U64.TRUNC" && !source.operands.empty())
+  if (source.opcode == "F2I.U64.TRUNC" && !source.operands.empty() &&
+      canonical_register(source.operands[0].kind, source.operands[0].index) !=
+          0)
     source.operands[0].wide = true;
   const bool resolved_symbol_call =
       source.opcode == "CALL.REL.NOINC" && source.operands.size() == 1 &&

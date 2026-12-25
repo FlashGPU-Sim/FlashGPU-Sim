@@ -609,9 +609,16 @@ step_result execute_fmnmx(const instruction &inst, warp_state &state,
       b = flush_subnormal(b);
       c = flush_subnormal(c);
     }
-    float result = choose_minimum ? std::fmin(a, b) : std::fmax(a, b);
+    const auto minmax = [choose_minimum](float x, float y) {
+      // Host fmin/fmax do not guarantee the native signed-zero tie rule.
+      if (x == 0 && y == 0)
+        return bits_float(choose_minimum ? float_bits(x) | float_bits(y)
+                                         : float_bits(x) & float_bits(y));
+      return choose_minimum ? std::fmin(x, y) : std::fmax(x, y);
+    };
+    float result = minmax(a, b);
     if (ternary)
-      result = choose_minimum ? std::fmin(result, c) : std::fmax(result, c);
+      result = minmax(result, c);
     if (inst.opcode == "FMNMX3.NAN" &&
         (std::isnan(a) || std::isnan(b) || std::isnan(c)))
       result = bits_float(0x7fffffff);

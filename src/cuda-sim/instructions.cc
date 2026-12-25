@@ -276,6 +276,7 @@ static inline void set_fenv_rounding_mode(unsigned rounding_mode) {
   switch (rounding_mode) {
     case RN_OPTION:
     case RNI_OPTION:
+      fesetround(FE_TONEAREST);
       break;
     case RZ_OPTION:
     case RZI_OPTION:
