@@ -1,4 +1,7 @@
 from pathlib import Path
+import shutil
+import struct
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -68,6 +71,72 @@ class TensorSerializationTest(unittest.TestCase):
             with patch("torch.cuda.synchronize"):
                 session.capture_outputs(launch, (after,), [before])
             self.assertEqual(Path(info.output_file).read_bytes(), after_bits.numpy().tobytes())
+
+    def test_unchanged_float8_input_is_not_captured_as_output(self):
+        dtype = getattr(torch, "float8_e4m3fn", None)
+        if dtype is None:
+            self.skipTest("PyTorch build does not provide float8_e4m3fn")
+        with tempfile.TemporaryDirectory() as path:
+            session = TrackingSession(path, save_binaries=True, capture_args=True,
+                                      mode="online", target_name=None)
+            info = SimpleNamespace(arg_type="tensor", output_file=None)
+            launch = SimpleNamespace(kernel_name="kernel", launch_id=1, args_info=[info])
+            tensor = torch.tensor([0x38, 0xb8], dtype=torch.uint8).view(dtype)
+            with patch("torch.cuda.synchronize"):
+                session.capture_outputs(launch, (tensor,), [tensor.clone()])
+            self.assertIsNone(info.output_file)
+
+    def test_strided_and_empty_slices_preserve_payload(self):
+        source = torch.tensor([[1.0, 2.0, 3.0, 4.0]], dtype=torch.float32)
+        tensors = [source[:, 1], source[0, :0:2]]
+        for tensor in tensors:
+            with self.subTest(shape=tuple(tensor.shape), stride=tensor.stride()), \
+                 tempfile.TemporaryDirectory() as path:
+                session = TrackingSession(path, save_binaries=True, capture_args=True,
+                                          mode="online", target_name=None)
+                output, metadata = session._serialize_tensor(tensor, 1, 0, "kernel")
+                expected = tensor.clone(memory_format=torch.contiguous_format)
+                expected_bytes = expected.reshape(-1).view(torch.uint8).numpy().tobytes()
+                self.assertEqual(Path(output).read_bytes(), expected_bytes)
+                self.assertEqual(metadata["shape"], list(tensor.shape))
+
+    def test_bfloat16_validation_uses_bfloat16_comparison(self):
+        compiler = shutil.which("c++")
+        if not compiler:
+            self.skipTest("C++ compiler is unavailable")
+        helper = (Path(__file__).resolve().parents[1] /
+                  "TritonTrace/templates/validation_helpers.cu.inc")
+        with tempfile.TemporaryDirectory() as path:
+            root = Path(path)
+            (root / "expected.bin").write_bytes(struct.pack("<H", 0x4004))
+            source = root / "validate_bf16.cc"
+            source.write_text(f"""
+#include <math.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+enum {{ cudaMemcpyDeviceToHost = 1 }};
+int cudaMemcpy(void *dst, const void *src, size_t size, int) {{
+  memcpy(dst, src, size);
+  return 0;
+}}
+#include \"{helper}\"
+int main(int argc, char **argv) {{
+  uint16_t actual = 0x4000;
+  return validate_tensor_output(&actual, argv[1], \"expected.bin\", 2, 0,
+                                \"bfloat16\");
+}}
+""")
+            executable = root / "validate_bf16"
+            subprocess.run([compiler, "-std=c++17", str(source), "-lm",
+                            "-o", str(executable)], check=True,
+                           capture_output=True, text=True)
+            result = subprocess.run([str(executable), str(root)],
+                                    capture_output=True, text=True)
+            self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+            self.assertIn("Validation FAILED for arg[0]", result.stdout)
+
     def test_fp16_metadata_and_bytes_unchanged(self):
         with tempfile.TemporaryDirectory() as path:
             session = TrackingSession(path, save_binaries=True, capture_args=True,
