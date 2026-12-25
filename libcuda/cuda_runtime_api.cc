@@ -5463,6 +5463,190 @@ extern "C" CUresult CUDAAPI cuTensorMapEncodeTiled(
   return CUDA_SUCCESS;
 }
 
+namespace {
+
+// Shared im2col descriptor construction for cuTensorMapEncodeIm2col and
+// cuTensorMapEncodeIm2colWide.  lower/upper hold the pixel-box corners per
+// spatial dimension index (1=W, 2=H, 3=D); dimensions beyond the rank are
+// ignored.  The internal descriptor layout is documented in tensormap.h.
+CUresult encode_im2col_descriptor(
+    CUtensorMap *tensorMap, CUtensorMapDataType tensorDataType,
+    cuuint32_t tensorRank, void *globalAddress, const cuuint64_t *globalDim,
+    const cuuint64_t *globalStrides, const int32_t lower[4],
+    const int32_t upper[4], cuuint32_t channelsPerPixel,
+    cuuint32_t pixelsPerColumn, const cuuint32_t *elementStrides,
+    CUtensorMapInterleave interleave, CUtensorMapSwizzle swizzle,
+    CUtensorMapFloatOOBfill oobFill) {
+  if (!tensorMap || !globalAddress || !globalDim || !globalStrides ||
+      !elementStrides)
+    return CUDA_ERROR_INVALID_VALUE;
+  if (tensorRank < 3 || tensorRank > 5)
+    return CUDA_ERROR_INVALID_VALUE;
+  if (reinterpret_cast<uint64_t>(globalAddress) % 16 != 0)
+    return CUDA_ERROR_INVALID_VALUE;
+  if (channelsPerPixel == 0 || channelsPerPixel > 256)
+    return CUDA_ERROR_INVALID_VALUE;
+  if (pixelsPerColumn == 0 || pixelsPerColumn > 1024)
+    return CUDA_ERROR_INVALID_VALUE;
+  if (swizzle > CU_TENSOR_MAP_SWIZZLE_128B_ATOM_32B)
+    return CUDA_ERROR_INVALID_VALUE;
+  if (interleave > CU_TENSOR_MAP_INTERLEAVE_32B)
+    return CUDA_ERROR_INVALID_VALUE;
+
+  // Corner offset ranges narrow with rank (driver API contract).
+  const int32_t corner_limit =
+      tensorRank == 3 ? 32768 : (tensorRank == 4 ? 128 : 16);
+  for (cuuint32_t i = 0; i < tensorRank; i++) {
+    if (globalDim[i] == 0)
+      return CUDA_ERROR_INVALID_VALUE;
+    if (elementStrides[i] == 0 || elementStrides[i] > 8)
+      return CUDA_ERROR_INVALID_VALUE;
+  }
+  for (cuuint32_t i = 0; i < tensorRank - 1; i++) {
+    if (globalStrides[i] % 16 != 0 || globalStrides[i] >= (1ULL << 40))
+      return CUDA_ERROR_INVALID_VALUE;
+  }
+  for (cuuint32_t d = 1; d + 1 < tensorRank; d++) {
+    if (lower[d] < -corner_limit || lower[d] >= corner_limit ||
+        upper[d] < -corner_limit || upper[d] >= corner_limit)
+      return CUDA_ERROR_INVALID_VALUE;
+    // The bounding box must have non-zero extent in every spatial dim.
+    if (static_cast<int64_t>(globalDim[d]) + upper[d] - lower[d] <= 0)
+      return CUDA_ERROR_INVALID_VALUE;
+  }
+
+  tensormap_descriptor_t desc;
+  memset(&desc, 0, sizeof(desc));
+  desc.fields.globalAddress = reinterpret_cast<uint64_t>(globalAddress);
+  desc.fields.tensorRank = tensorRank - 1;
+
+  switch (tensorDataType) {
+    case CU_TENSOR_MAP_DATA_TYPE_UINT8:
+      desc.fields.tensorDataType = TMA_DTYPE_U8;
+      break;
+    case CU_TENSOR_MAP_DATA_TYPE_UINT16:
+      desc.fields.tensorDataType = TMA_DTYPE_U16;
+      break;
+    case CU_TENSOR_MAP_DATA_TYPE_UINT32:
+      desc.fields.tensorDataType = TMA_DTYPE_U32;
+      break;
+    case CU_TENSOR_MAP_DATA_TYPE_INT32:
+      desc.fields.tensorDataType = TMA_DTYPE_S32;
+      break;
+    case CU_TENSOR_MAP_DATA_TYPE_UINT64:
+      desc.fields.tensorDataType = TMA_DTYPE_U64;
+      break;
+    case CU_TENSOR_MAP_DATA_TYPE_INT64:
+      desc.fields.tensorDataType = TMA_DTYPE_S64;
+      break;
+    case CU_TENSOR_MAP_DATA_TYPE_FLOAT16:
+      desc.fields.tensorDataType = TMA_DTYPE_F16;
+      break;
+    case CU_TENSOR_MAP_DATA_TYPE_FLOAT32:
+      desc.fields.tensorDataType = TMA_DTYPE_F32;
+      break;
+    case CU_TENSOR_MAP_DATA_TYPE_FLOAT64:
+      desc.fields.tensorDataType = TMA_DTYPE_F64;
+      break;
+    case CU_TENSOR_MAP_DATA_TYPE_BFLOAT16:
+      desc.fields.tensorDataType = TMA_DTYPE_BF16;
+      break;
+    case CU_TENSOR_MAP_DATA_TYPE_FLOAT32_FTZ:
+      desc.fields.tensorDataType = TMA_DTYPE_F32_FTZ;
+      break;
+    case CU_TENSOR_MAP_DATA_TYPE_TFLOAT32:
+      desc.fields.tensorDataType = TMA_DTYPE_TF32;
+      break;
+    case CU_TENSOR_MAP_DATA_TYPE_TFLOAT32_FTZ:
+      desc.fields.tensorDataType = TMA_DTYPE_TF32_FTZ;
+      break;
+    default:
+      printf("WARNING: cuTensorMapEncodeIm2col: unsupported tensorDataType "
+             "%d\n",
+             (int)tensorDataType);
+      return CUDA_ERROR_INVALID_VALUE;
+  }
+
+  for (cuuint32_t i = 0; i < tensorRank; i++) {
+    desc.fields.globalDim[i] = static_cast<uint32_t>(globalDim[i]);
+    desc.fields.elementStrides[i] = elementStrides[i];
+  }
+  for (cuuint32_t i = 0; i < tensorRank - 1; i++)
+    desc.fields.globalStrides[i] = globalStrides[i];
+
+  desc.fields.boxDim[0] = channelsPerPixel;
+  desc.fields.boxDim[1] = pixelsPerColumn;
+  for (cuuint32_t d = 1; d + 1 < tensorRank; d++)
+    desc.fields.boxDim[d + 1] =
+        tensormap_descriptor_t::pack_im2col_corners(lower[d], upper[d]);
+
+  desc.fields.interleave = static_cast<uint32_t>(interleave);
+  desc.fields.swizzle = static_cast<uint32_t>(swizzle);
+  desc.fields.oobFill = static_cast<uint32_t>(oobFill);
+
+  memcpy(tensorMap, &desc, sizeof(desc));
+  return CUDA_SUCCESS;
+}
+
+} // namespace
+
+extern "C" CUresult CUDAAPI cuTensorMapEncodeIm2col(
+    CUtensorMap *tensorMap, CUtensorMapDataType tensorDataType,
+    cuuint32_t tensorRank, void *globalAddress, const cuuint64_t *globalDim,
+    const cuuint64_t *globalStrides, const int *pixelBoxLowerCorner,
+    const int *pixelBoxUpperCorner, cuuint32_t channelsPerPixel,
+    cuuint32_t pixelsPerColumn, const cuuint32_t *elementStrides,
+    CUtensorMapInterleave interleave, CUtensorMapSwizzle swizzle,
+    CUtensorMapL2promotion /*l2Promotion*/,
+    CUtensorMapFloatOOBfill oobFill) {
+  if (g_debug_execution >= 3) {
+    announce_call(__my_func__);
+  }
+  if (!pixelBoxLowerCorner || !pixelBoxUpperCorner)
+    return CUDA_ERROR_INVALID_VALUE;
+  if (tensorRank < 3 || tensorRank > 5)
+    return CUDA_ERROR_INVALID_VALUE;
+  // Corner arrays are ordered {D, H, W} truncated to the rank: rank 3
+  // carries {W}, rank 4 {H, W}, rank 5 {D, H, W}.  Spatial dimension
+  // d (1=W, 2=H, 3=D) sits at array index tensorRank-d-2.
+  int32_t lower[4] = {0, 0, 0, 0};
+  int32_t upper[4] = {0, 0, 0, 0};
+  for (cuuint32_t d = 1; d + 1 < tensorRank; d++) {
+    lower[d] = pixelBoxLowerCorner[tensorRank - d - 2];
+    upper[d] = pixelBoxUpperCorner[tensorRank - d - 2];
+  }
+  return encode_im2col_descriptor(
+      tensorMap, tensorDataType, tensorRank, globalAddress, globalDim,
+      globalStrides, lower, upper, channelsPerPixel, pixelsPerColumn,
+      elementStrides, interleave, swizzle, oobFill);
+}
+
+extern "C" CUresult CUDAAPI cuTensorMapEncodeIm2colWide(
+    CUtensorMap *tensorMap, CUtensorMapDataType tensorDataType,
+    cuuint32_t tensorRank, void *globalAddress, const cuuint64_t *globalDim,
+    const cuuint64_t *globalStrides, int pixelBoxLowerCornerWidth,
+    int pixelBoxUpperCornerWidth, cuuint32_t channelsPerPixel,
+    cuuint32_t pixelsPerColumn, const cuuint32_t *elementStrides,
+    CUtensorMapInterleave interleave, CUtensorMapIm2ColWideMode mode,
+    CUtensorMapSwizzle swizzle, CUtensorMapL2promotion /*l2Promotion*/,
+    CUtensorMapFloatOOBfill oobFill) {
+  if (g_debug_execution >= 3) {
+    announce_call(__my_func__);
+  }
+  if (mode != CU_TENSOR_MAP_IM2COL_WIDE_MODE_W &&
+      mode != CU_TENSOR_MAP_IM2COL_WIDE_MODE_W128)
+    return CUDA_ERROR_INVALID_VALUE;
+  // Wide descriptors traverse W only; H/D corners are zero.  The wide
+  // mode itself is selected by the instruction (.im2col::w vs
+  // .im2col::w::128), so the descriptor encoding is shared.
+  int32_t lower[4] = {0, pixelBoxLowerCornerWidth, 0, 0};
+  int32_t upper[4] = {0, pixelBoxUpperCornerWidth, 0, 0};
+  return encode_im2col_descriptor(
+      tensorMap, tensorDataType, tensorRank, globalAddress, globalDim,
+      globalStrides, lower, upper, channelsPerPixel, pixelsPerColumn,
+      elementStrides, interleave, swizzle, oobFill);
+}
+
 CUresult CUDAAPI cuDriverGetVersion(int *driverVersion) {
   if (g_debug_execution >= 3) {
     announce_call(__my_func__);
@@ -8739,8 +8923,15 @@ __host__ cudaError_t CUDARTAPI cudaGetDriverEntryPoint(
     return cudaSuccess;
   }
 
+  *funcPtr = NULL;
   if (strcmp(symbol, "cuTensorMapEncodeTiled") == 0) {
     *funcPtr = reinterpret_cast<void *>(&cuTensorMapEncodeTiled);
+  } else if (strcmp(symbol, "cuTensorMapEncodeIm2col") == 0) {
+    *funcPtr = reinterpret_cast<void *>(&cuTensorMapEncodeIm2col);
+  } else if (strcmp(symbol, "cuTensorMapEncodeIm2colWide") == 0) {
+    *funcPtr = reinterpret_cast<void *>(&cuTensorMapEncodeIm2colWide);
+  }
+  if (*funcPtr != NULL) {
     if (driverStatus) {
       *driverStatus = cudaDriverEntryPointSuccess;
     }

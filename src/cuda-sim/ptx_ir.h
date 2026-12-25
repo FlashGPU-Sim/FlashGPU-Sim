@@ -504,6 +504,7 @@ class operand_info {
     m_value.m_vector_symbolic[7] = NULL;
     m_addr_offset = 0;
     m_vector = false;
+    m_vector_nelem = 2;
     m_neg_pred = false;
     m_is_return_var = false;
     m_immediate_address = false;
@@ -916,17 +917,31 @@ class operand_info {
     return m_type == int_t || m_type == float_op_t || m_type == double_op_t ||
            m_type == unsigned_t;
   }
+  // Two-register operands ([r1+r2], [r1+=r2], createpolicy.range.fabric
+  // [leid, off]) store both symbols in m_vector_symbolic, so the
+  // single-symbol accessors below must not dereference m_symbolic.
   bool is_shared() const {
+    if (m_double_operand_type != 0) return false;
     if (!(m_type == symbolic_t || m_type == address_t || m_type == memory_t)) {
       return false;
     }
     return m_value.m_symbolic->is_shared();
   }
-  bool is_sstarr() const { return m_value.m_symbolic->is_sstarr(); }
-  bool is_const() const { return m_value.m_symbolic->is_const(); }
-  bool is_global() const { return m_value.m_symbolic->is_global(); }
-  bool is_local() const { return m_value.m_symbolic->is_local(); }
-  bool is_tex() const { return m_value.m_symbolic->is_tex(); }
+  bool is_sstarr() const {
+    return m_double_operand_type == 0 && m_value.m_symbolic->is_sstarr();
+  }
+  bool is_const() const {
+    return m_double_operand_type == 0 && m_value.m_symbolic->is_const();
+  }
+  bool is_global() const {
+    return m_double_operand_type == 0 && m_value.m_symbolic->is_global();
+  }
+  bool is_local() const {
+    return m_double_operand_type == 0 && m_value.m_symbolic->is_local();
+  }
+  bool is_tex() const {
+    return m_double_operand_type == 0 && m_value.m_symbolic->is_tex();
+  }
   bool is_return_var() const { return m_is_return_var; }
 
   bool is_function_address() const {
@@ -1325,6 +1340,7 @@ class ptx_instruction : public warp_inst_t {
 
   bool has_memory_read() const {
     if (m_opcode == PREFETCH_OP || m_opcode == PREFETCHU_OP) return false;
+    if (m_opcode == CREATEPOLICY_OP) return false;
     if (m_opcode == LD_OP || m_opcode == LDU_OP || m_opcode == TEX_OP ||
         m_opcode == MMA_LD_OP)
       return true;

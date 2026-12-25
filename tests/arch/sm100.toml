@@ -10,6 +10,7 @@ sources = [
   "unit/argument_buffer_ownership_test.cc",
   "host_checks/tensormap_diagnostic_test.cc",
   "host_checks/ptx_tensor_coords_test.cc",
+  "host_checks/ptx_createpolicy_im2col_parse_test.cc",
   "unit/ptx_control_predecode_test.cc",
   "host_checks/ptx_integer_literal_test.cc",
   # Portable integration tests.
@@ -50,6 +51,7 @@ sources = [
 
   # SM100 simulator TMA integration tests.
   "tma/tma_test.cu",
+  "tma/tma_im2col_createpolicy_test.cu",
 
   # SM100 standalone calibration microbenchmarks.
   "microbench/tma/tma_throughput_bench.cu",
