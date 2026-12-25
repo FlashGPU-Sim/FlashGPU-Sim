@@ -1,16 +1,13 @@
-// Keep parser rejection tests before positive tests initialize the parent GPU
-// context. The separate host_checks binary has no CUDA registration objects.
+// Exercise production parsing/predecode without allocating a timing GPU.
 #include <gtest/gtest.h>
 #include <cstdio>
 #include <fstream>
 #include <unistd.h>
-#include "../../../libcuda/gpgpu_context.h"
+#include "parser_context.h"
 #include "cuda-sim/ptx_ir.h"
-CUctx_st *GPGPUSim_Context(gpgpu_context *ctx);
 namespace {
 function_info *parse_coords(const char *name, const std::string &body) {
-  auto *ctx = GPGPU_Context();
-  GPGPUSim_Context(ctx);
+  auto *ctx = host_parser_test::context();
   // Test the simulator parser directly, without ptxas rejecting inputs first.
   const bool reorder = ctx->ptx_reorder_enabled;
   const bool guided = ctx->ptx_reorder_sass_guided;
