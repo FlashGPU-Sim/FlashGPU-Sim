@@ -443,10 +443,10 @@ step_result execute_bfloat_fma_immediate(const instruction &inst,
       return unsupported(inst, "invalid packed FMA literals");
     const uint32_t a = state.read_register(lane, inst.operands[1].index);
     const uint32_t c = state.read_register(lane, inst.operands[4].index);
-    const uint32_t lo = float_bfloat_rn(
-        std::fma(bfloat_float(a & 0xffff), low, bfloat_float(c & 0xffff)));
-    const uint32_t hi = float_bfloat_rn(
-        std::fma(bfloat_float(a >> 16), high, bfloat_float(c >> 16)));
+    const uint32_t lo =
+        bfloat_fma_rn(bfloat_float(a & 0xffff), low, bfloat_float(c & 0xffff));
+    const uint32_t hi =
+        bfloat_fma_rn(bfloat_float(a >> 16), high, bfloat_float(c >> 16));
     state.write_register(lane, inst.operands[0].index, lo | (hi << 16));
   }
   advance(inst, state);
@@ -731,9 +731,16 @@ step_result execute_fmnmx(const instruction &inst, warp_state &state,
       b = flush_subnormal(b);
       c = flush_subnormal(c);
     }
-    float result = choose_minimum ? std::fmin(a, b) : std::fmax(a, b);
+    const auto minmax = [choose_minimum](float x, float y) {
+      // Host fmin/fmax do not guarantee the native signed-zero tie rule.
+      if (x == 0 && y == 0)
+        return bits_float(choose_minimum ? float_bits(x) | float_bits(y)
+                                         : float_bits(x) & float_bits(y));
+      return choose_minimum ? std::fmin(x, y) : std::fmax(x, y);
+    };
+    float result = minmax(a, b);
     if (ternary)
-      result = choose_minimum ? std::fmin(result, c) : std::fmax(result, c);
+      result = minmax(result, c);
     if (inst.opcode == "FMNMX3.NAN" &&
         (std::isnan(a) || std::isnan(b) || std::isnan(c)))
       result = bits_float(0x7fffffff);

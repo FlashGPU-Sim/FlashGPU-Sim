@@ -283,7 +283,7 @@ unsigned tensor_dimension(const std::string &opcode) {
 }
 
 unsigned integer_profile_index(const std::string &base) {
-  if (base == "SHFL" || base == "MATCH" || base == "REDUX")
+  if (base == "SHFL" || base == "MATCH" || base == "REDUX" || base == "CREDUX")
     return 5;
   if (base == "IMAD" || base == "UIMAD")
     return 3;
@@ -817,9 +817,10 @@ void classify(const instruction &source, const timing_profile &profile,
              base == "UVIMNMX" || base == "IADD" || base == "VIADD" ||
              base == "VIADDMNMX" || base == "SGXT" || base == "USGXT" ||
              base == "SHFL" || source.opcode == "MATCH.ANY" ||
-             source.opcode == "REDUX.OR" || base == "DEPBAR" ||
-             base == "CCTL" || base == "UTMACCTL" || base == "USETMAXREG" ||
-             source.opcode == "WARPGROUP.ARRIVE" || base == "YIELD") {
+             source.opcode == "REDUX.OR" || source.opcode == "CREDUX.MAX.F32" ||
+             base == "DEPBAR" || base == "CCTL" || base == "UTMACCTL" ||
+             base == "USETMAXREG" || source.opcode == "WARPGROUP.ARRIVE" ||
+             base == "YIELD") {
     // Default integer/ALU classification above is intentional.
   } else {
     panic("unsupported SASS timing projection for opcode " + source.opcode);
@@ -1258,7 +1259,9 @@ void timing_instruction::initialize(const instruction &native,
         value.wide = true;
     }
   }
-  if (source.opcode == "F2I.U64.TRUNC" && !source.operands.empty())
+  if (source.opcode == "F2I.U64.TRUNC" && !source.operands.empty() &&
+      canonical_register(source.operands[0].kind, source.operands[0].index) !=
+          0)
     source.operands[0].wide = true;
   const bool resolved_symbol_call =
       source.opcode == "CALL.REL.NOINC" && source.operands.size() == 1 &&

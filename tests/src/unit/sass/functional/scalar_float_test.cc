@@ -860,3 +860,45 @@ TEST(SassFunctionalTest, FloatingPredicateProductWritesBothOutputs) {
 }
 
 } // namespace
+
+namespace {
+TEST(SassFunctionalTest, ReviewBfloatImmediateMatchesRegisterFmaAtMidpoint) {
+  kernel image;
+  image.name = "review_bf16";
+  image.arch = architecture::kSm120;
+  image.instruction_bytes = 16;
+  image.instructions = {
+      official_instruction(0, "HFMA2.BF16_V2", "R4,R0,R1,R2"),
+      official_instruction(16, "HFMA2.BF16_V2", "R5,R0,1.5,1.5,R2")};
+  frontend sass; sass.add_kernel(std::move(image));
+  register_sm120_functional_semantics(sass);
+  warp_state state; state.active_mask = 1;
+  state.write_register(0, 0, 0x3f833f83);
+  state.write_register(0, 1, 0x3fc03fc0);
+  state.write_register(0, 2, 0x30803080);
+  execution_context context;
+  for (unsigned step = 0; step < 2; ++step)
+    ASSERT_EQ(sass.step("review_bf16", state, context).status, step_status::kAdvanced);
+  EXPECT_EQ(state.read_register(0, 4), 0x3fc53fc5u);
+  EXPECT_EQ(state.read_register(0, 5), 0x3fc53fc5u);
+}
+
+TEST(SassFunctionalTest, ReviewFloatMinMaxPreservesSignedZeroInEveryPosition) {
+  for (const char *opcode : {"FMNMX3", "FMNMX3.FTZ", "FMNMX3.NAN"})
+    for (bool minimum : {false, true})
+      for (unsigned selected = 0; selected < 3; ++selected) {
+        kernel image; image.name = "review_minmax";
+        image.arch = architecture::kSm120; image.instruction_bytes = 16;
+        image.instructions = {official_instruction(0, opcode,
+            minimum ? "R4,R0,R1,R2,PT" : "R4,R0,R1,R2,!PT")};
+        frontend sass; sass.add_kernel(std::move(image));
+        register_sm120_functional_semantics(sass);
+        warp_state state; state.active_mask = 1;
+        for (unsigned i = 0; i < 3; ++i)
+          state.write_register(0, i, (minimum == (i == selected)) ? 0x80000000u : 0);
+        execution_context context;
+        ASSERT_EQ(sass.step("review_minmax", state, context).status, step_status::kAdvanced);
+        EXPECT_EQ(state.read_register(0, 4), minimum ? 0x80000000u : 0);
+      }
+}
+} // namespace
