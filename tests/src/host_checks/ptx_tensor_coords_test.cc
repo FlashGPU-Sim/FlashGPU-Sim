@@ -28,6 +28,17 @@ function_info *parse_coords(const char *name, const std::string &body) {
   ctx->ptx_reorder_sass_guided = guided;
   return f;
 }
+TEST(PtxTensorCoordinates, ReviewGather4HasFiveCoordinatesDespiteRankTwo) {
+  ASSERT_EXIT({
+    auto *f = parse_coords("gather4_literal_coords",
+      "cp.async.bulk.tensor.2d.shared::cta.global.tile::gather4.mbarrier::complete_tx::bytes "
+      "[x],[a,{x,1,-2,0,4294967295}],[b];");
+    const auto &v = f->get_dyn_inst(f->get_start_PC())->get_operands()[2];
+    EXPECT_EQ(v.get_vect_nelem(), 5u);
+    EXPECT_EQ(v.vec_literal_value(2).s32, -2);
+    std::exit(testing::Test::HasFailure() ? 1 : 0);
+  }, testing::ExitedWithCode(0), "");
+}
 TEST(PtxTensorCoordinates, OrdinaryLoadAndStoreRanksOneThroughFive) {
   const char *coordinates[] = {"0", "x,1", "x,1,-2", "x,1,-2,0", "x,1,-2,0,4294967295"};
   for (unsigned rank = 1; rank <= 5; ++rank) {

@@ -209,6 +209,8 @@ struct functional_mbarrier_effect {
   uint32_t address = UINT32_MAX;
   uint32_t count = UINT32_MAX;
   bool parity = false;
+  // Used by stored-state imports; UINT32_MAX denotes the issuing CTA.
+  uint32_t target_cta_rank = UINT32_MAX;
   uint16_t multicast_mask = 0;
 };
 

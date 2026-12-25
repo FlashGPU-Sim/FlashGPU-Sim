@@ -77,7 +77,7 @@ tests = [
   { name = "host-checks", group = "host_checks" },
   { name = "integration", group = "integration" },
   { name = "barrier", group = "barrier" },
-  { name = "tma", group = "tma" },
+  { name = "tma", group = "tma", post_check = "tests/ci/check_gather4_sass.py" },
 ]
 
 [jobs.sm90-core]

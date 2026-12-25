@@ -1272,3 +1272,81 @@ TEST(SassFunctionalTest, Gather4MulticastAndPairedCompletionAreIndependent) {
     }
 }
 }  // namespace
+
+namespace {
+TEST(SassFunctionalTest, ReviewGather4PublishesStoredBarrierBeforeExpectTx) {
+  kernel image; image.name = "stored_gather";
+  image.arch = architecture::kSm100; image.instruction_bytes = 16;
+  image.instructions = {
+      official_instruction(0, "STS.64", "[R0],R2"),
+      official_instruction(16, "UTMALDG.2D.GATHER4", "[UR4][UR12]"),
+      official_instruction(32, "SYNCS.ARRIVE.TRANS64", "RZ[R0],R4")};
+  frontend sass; sass.add_kernel(std::move(image));
+  flash_gpgpu_sim::sass::register_sm100_functional_semantics(sass);
+  mapped_functional_memory memory;
+  memory.map(memory_space::kGlobal, 0x10000, 4096, true);
+  memory.map(memory_space::kShared, 0, 4096, true);
+  cta_execution_state cta(1);
+  functional_tensor_map_2d map;
+  map.global_address = 0x10000; map.element_bytes = 4;
+  map.global_dim = {{128, 8}}; map.box_dim = {{32, 1}};
+  map.row_stride_bytes = 512;
+  ASSERT_TRUE(cta.register_tensor_map_2d(0x20000, map));
+  warp_state state; state.active_mask = 1;
+  state.write_register(0, 2, 0x1ffffe);
+  state.write_register(0, 3, 0x7ffff800);
+  state.write_register(0, 4, 0x200);
+  state.write_uniform_register(4, 1024);
+  state.write_uniform_register(12, 0x20000);
+  for (unsigned i = 0; i < 4; ++i) state.write_uniform_register(7+i, i);
+  execution_context ctx{&memory}; ctx.cta = &cta;
+  ASSERT_EQ(sass.step("stored_gather", state, ctx).status, step_status::kAdvanced);
+  ASSERT_EQ(sass.step("stored_gather", state, ctx).status, step_status::kAdvanced);
+  ASSERT_EQ(ctx.imported_mbarriers.size(), 1u);
+  timing_instruction projected(official_instruction(16, "UTMALDG.2D.GATHER4", "[UR4][UR12]"));
+  flash_gpgpu_sim::sass::project_mbarrier_effects(ctx, projected);
+  ASSERT_EQ(projected.native_mbarrier_initializations.size(), 1u);
+  EXPECT_EQ(projected.native_mbarrier_initializations[0].bar_count, 1u);
+  const auto result = sass.step("stored_gather", state, ctx);
+  ASSERT_EQ(result.status, step_status::kAdvanced) << result.detail;
+  EXPECT_EQ(cta.mbarrier_pending_transaction_bytes(0), 0u);
+  EXPECT_EQ(cta.mbarrier_phase(0), 1u);
+}
+} // namespace
+
+namespace {
+TEST(SassFunctionalTest, Gather4StoredImportKeepsPeerCompletionOwner) {
+  kernel image; image.name = "peer_import"; image.arch = architecture::kSm100;
+  image.instruction_bytes = 16;
+  image.instructions = {official_instruction(0, "UTMALDG.2D.GATHER4.MULTICAST.2CTA", "[UR4],[UR12],UR16")};
+  frontend sass; sass.add_kernel(std::move(image));
+  flash_gpgpu_sim::sass::register_sm100_functional_semantics(sass);
+  mapped_functional_memory a, b;
+  a.map(memory_space::kGlobal, 0x10000, 4096, true);
+  a.map(memory_space::kShared, 0, 4096, true);
+  b.map(memory_space::kShared, 0, 4096, true);
+  const uint64_t initial = 0x7ffff800001ffffeull;
+  ASSERT_TRUE(b.write(memory_space::kShared, 0, &initial, sizeof(initial)));
+  cta_execution_state ca(1), cb(1);
+  flash_gpgpu_sim::sass::functional_cluster_state cluster;
+  cluster.ctas = {&ca, &cb}; cluster.memories = {&a, &b};
+  functional_tensor_map_2d map;
+  map.global_address = 0x10000; map.element_bytes = 4;
+  map.global_dim = {{128, 8}}; map.box_dim = {{32, 1}}; map.row_stride_bytes = 512;
+  ASSERT_TRUE(ca.register_tensor_map_2d(0x20000, map));
+  warp_state state; state.active_mask = 1;
+  state.write_uniform_register(4, 1024); state.write_uniform_register(5, 1u << 24);
+  state.write_uniform_register(12, 0x20000); state.write_uniform_register(16, 3u << 16);
+  execution_context ctx{&a}; ctx.cta = &ca; ctx.cluster = &cluster;
+  const auto result = sass.step("peer_import", state, ctx);
+  ASSERT_EQ(result.status, step_status::kAdvanced) << result.detail;
+  ASSERT_EQ(ctx.imported_mbarriers.size(), 1u);
+  EXPECT_EQ(ctx.imported_mbarriers[0].target_cta_rank, 1u);
+  EXPECT_FALSE(ca.mbarrier_initialized(0));
+  EXPECT_TRUE(cb.mbarrier_initialized(0));
+  timing_instruction projected(official_instruction(0, "UTMALDG.2D.GATHER4.MULTICAST.2CTA", "[UR4],[UR12],UR16"));
+  flash_gpgpu_sim::sass::project_mbarrier_effects(ctx, projected);
+  ASSERT_EQ(projected.native_mbarrier_initializations.size(), 1u);
+  EXPECT_EQ(projected.native_mbarrier_initializations[0].target_cta_rank, 1u);
+}
+} // namespace

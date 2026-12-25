@@ -6,6 +6,7 @@
 #include "../tma/cp_kernels.cuh"
 
 namespace {
+template <bool ExpectAfterCopy>
 __global__ void gather_four(const CUtensorMap *map, unsigned *output, int x,
                             int y0, int y1, int y2, int y3) {
   __shared__ __align__(128) unsigned tile[4 * 32];
@@ -13,12 +14,15 @@ __global__ void gather_four(const CUtensorMap *map, unsigned *output, int x,
   if (threadIdx.x == 0) mbarrier_init(&barrier, 1);
   __syncthreads();
   if (threadIdx.x == 0) {
-    mbarrier_arrive_expect_tx(&barrier, sizeof(tile));
+    if constexpr (!ExpectAfterCopy)
+      mbarrier_arrive_expect_tx(&barrier, sizeof(tile));
     const unsigned shared = __cvta_generic_to_shared(tile);
     const unsigned bar = __cvta_generic_to_shared(&barrier);
     asm volatile("cp.async.bulk.tensor.2d.tile::gather4.shared::cluster.global.mbarrier::complete_tx::bytes "
                  "[%0], [%1, {%2,%3,%4,%5,%6}], [%7];"
                  ::"r"(shared),"l"(map),"r"(x),"r"(y0),"r"(y1),"r"(y2),"r"(y3),"r"(bar):"memory");
+    if constexpr (ExpectAfterCopy)
+      mbarrier_arrive_expect_tx(&barrier, sizeof(tile));
   }
   wait(&barrier, 0);
 #pragma unroll
@@ -43,8 +47,12 @@ TEST(TmaGather4Integration, RepeatedPermutedAndOutOfBoundsRows) {
       CU_TENSOR_MAP_SWIZZLE_NONE,CU_TENSOR_MAP_L2_PROMOTION_NONE,
       CU_TENSOR_MAP_FLOAT_OOB_FILL_NONE),CUDA_SUCCESS);
   ASSERT_EQ(cudaMemcpy(device_map,&map,sizeof(map),cudaMemcpyHostToDevice),cudaSuccess);
+  for (bool expect_after : {false, true})
   for (int x : {0,48}) {
-    gather_four<<<1,32>>>(device_map,device_output,x,5,-1,5,8);
+    if (expect_after)
+      gather_four<true><<<1,32>>>(device_map,device_output,x,5,-1,5,8);
+    else
+      gather_four<false><<<1,32>>>(device_map,device_output,x,5,-1,5,8);
     ASSERT_EQ(cudaGetLastError(),cudaSuccess);
     ASSERT_EQ(cudaDeviceSynchronize(),cudaSuccess);
     std::array<unsigned,128> result{};

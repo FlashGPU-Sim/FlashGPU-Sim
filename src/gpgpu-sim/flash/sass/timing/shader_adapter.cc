@@ -93,6 +93,9 @@ public:
       return target;
     };
     for (auto initial : inst.native_mbarrier_initializations) {
+      if (initial.target_cta_rank != UINT32_MAX)
+        initial.bar_id =
+            (initial.bar_id & 0xffffffu) | (initial.target_cta_rank << 24);
       const auto target = target_for(initial.bar_id);
       const auto warps = target.core->active_warp_mask(target.cta_slot);
       unsigned owner_warp = 0;
