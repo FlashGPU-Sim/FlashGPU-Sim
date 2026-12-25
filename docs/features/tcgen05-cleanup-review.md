@@ -1,5 +1,10 @@
 # TCGen05 cleanup review and bounded plan — 2026-11-26
 
+> Historical cleanup plan and regression checkpoints (2026-11-26). For the
+> current public draft, implemented changes and fresh validation, use the
+> [integration review](blackwell-integration-review.md). Pending work and old
+> runtime results below are not current-head acceptance.
+
 Reviewed integration head: `45e4310c`. This is a focused review of the new
 TCGen05 backend, PTX/SASS adapters, timing integration, experimental shared-write
 gates, completion/cleanup paths, tests and documentation. It is not an audit of

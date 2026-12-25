@@ -59,7 +59,7 @@ They do not imply complete-launch acceptance for every ISA modifier.
 
 The inherited `sm100-tmem` gate retains its separate 14 tests / 18 launches,
 including the explicit contiguous broadcast-copy descriptor cases.
-Both gates use `tests/ci/tcgen05_dual.py`; MMA permits 600 seconds per frontend.
+Both gates use `tests/ci/tcgen05_dual.py`; MMA permits 1800 seconds per frontend for its complete 68-launch suite.
 Scratch configs disable PTX guided reordering for inline-PTX fixtures and select
 an explicit frontend. Shipped configs are unchanged. Local CI success is not
 hosted CI or real-GPU qualification.

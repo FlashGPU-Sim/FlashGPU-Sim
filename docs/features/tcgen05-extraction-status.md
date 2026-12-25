@@ -1,12 +1,20 @@
-# TCGen05 private extraction status
+# TCGen05 integration and extraction history
 
-The preparation consists of independently testable functional units. Each unit
-includes its common backend, PTX/SASS operand adapters, and complete numerical
-CUDA launches. A backend-only PR followed by a separate native-adapter PR is
-not the plan. All branches below are in the private dev repository; no public
-PR has been opened for this preparation.
+## Current public draft
 
-## Current functional branches
+The assembled feature is public **draft PR #71**, branch
+`feature/blackwell-timing-qualification`. Its current review and acceptance
+boundary are recorded in [the integration review](blackwell-integration-review.md).
+The functional owner branches below are historical extraction checkpoints, not
+additional public PRs waiting to be opened. Their numerical results must not be
+attributed to a later integrated head without rerunning the gates.
+
+The integration includes scalar #64, gather4 #65, subwarp progress #76 and shared
+fence ordering #77. Those are independently reviewed prerequisites. Public fixes
+already merged into `flash` are no longer outstanding dependencies. The public
+base and prerequisite heads used for this refresh are listed in the review.
+
+## Historical functional extraction checkpoints (2026-11-26)
 
 | Unit | Private branch | Local head | Qualified code head | Tests / launches per frontend |
 |---|---|---|---|---:|
@@ -93,10 +101,10 @@ remain explicitly unqualified or deferred. These are bounded timing follow-ups,
 not a commitment to fit every error before publishing the functional features.
 Rubin/SM107 and 3D placement/NoC configurations are outside this series.
 
-## Retained DeepInfer acceptance
+## Historical retained DeepInfer acceptance
 
 The full queue contains 59 captured SASS entries and 58 recoverable PTX entries.
-Current cumulative results are selected from frozen repair runtimes; they are
+The cumulative results below were selected from frozen repair runtimes; they are
 not a fresh sweep of the latest integration head.
 
 The SASS-only entry is `pro-hash-routing-k001`, an internal cuBLAS SGEMM.
@@ -135,9 +143,9 @@ passed, including cluster size two. Evidence:
 `runs/native-bulk-cluster-20261125/functional-unit-qualification.json`.
 This is an ordinary memory/control prerequisite, not new MMA arithmetic.
 
-## Independent common fixes
+## Historical independent common-fix extraction
 
-Fifteen independent fix branches are based directly on public `b3378cb9`, independently
+These fifteen historical fix branches were prepared independently
 of the TCGen05 stack. Each has public-base reproduction evidence and a passing
 local result after the fix. Exact test scope, unchanged-binary checks and limits
 remain in the individual reports indexed by
@@ -145,8 +153,8 @@ remain in the individual reports indexed by
 The additional collector ownership fix is indexed by
 `/home/wzr/flashgpu-feature-closeout-20261126/public-collector-reproduction.json`.
 Its production-helper reproducer fails before the fix, then all eleven
-collector tests and three PTX isolation tests pass. No hosted CI or public PR
-is claimed.
+collector tests and three PTX isolation tests pass. This table records their
+original local qualification; it is not the current public PR or hosted-CI status.
 
 | Private branch (`fix/…-public`) | Fix head | Scope |
 |---|---|---|

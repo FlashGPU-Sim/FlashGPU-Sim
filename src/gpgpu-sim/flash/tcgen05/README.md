@@ -1,16 +1,24 @@
-# TCGen05 support
+# Blackwell TCGen05 backend
 
-The shared functional backend and asynchronous timing engine support both PTX
-and SASS adapters. Current qualified scopes and explicit remaining work are in
-[Blackwell TMEM](../../../../docs/features/blackwell-tmem.md) and
-[Blackwell MMA](../../../../docs/features/blackwell-mma.md).
+PTX and SASS adapters share descriptor decoding, operand gathering, numerical
+MMA helpers, TMEM storage/fragment mapping, collectors and asynchronous timing.
+The assembled implementation is public draft PR #71. See the
+[integration review](../../../../docs/features/blackwell-integration-review.md)
+for prerequisites, current gates and the distinction between functional
+acceptance and hardware calibration.
 
-The MMA extraction is a private draft: complete-launch coverage includes
-single-CTA F16/BF16 (including default-discard WS with shared/TMEM A), TF32
-TMEM-A, dense FP8 and selected block-scaled FP4 forms.
-Component arithmetic tests do not establish end-to-end coverage for other
-modifiers, paired CTA or Rubin.
+* [TMEM transfers and copies](../../../../docs/features/blackwell-tmem.md)
+* [Dense and block-scaled MMA](../../../../docs/features/blackwell-mma.md)
+* [Paired CTA ownership/completion](../../../../docs/features/blackwell-paired-cta.md)
+* [Blackwell WS collectors](../../../../docs/features/blackwell-ws-collectors.md)
+* [Timing qualification](../../../../docs/features/blackwell-timing-qualification.md)
 
-Timing retains the existing configured work-based MMA service rate, fixed
-completion tail, asynchronous queues and CP/LD/ST tables. No new hardware
-calibration or physical TMEM/shared bandwidth model is implied here.
+The owner documents retain versioned extraction evidence. Their older statements
+about separate private branches do not describe the assembled draft's status.
+
+Timing options retain legacy defaults unless explicitly selected. The
+`SM100_B200` preset enables the documented B200 calibration for both frontends;
+`SM100_B200_SASS` separately selects experimental SASS execution and its system
+profile. Other architecture presets are unchanged. Functional tests do not
+establish accuracy for unmeasured shapes, packed/half-warp TMEM or paired
+contention. Rubin/SM107 and research 3D/NoC placement are outside this draft.

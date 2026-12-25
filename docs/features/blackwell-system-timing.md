@@ -2,7 +2,9 @@
 
 This layer preserves the B200 models needed alongside TCGen05/TMEM. It does
 not migrate ICC/GCC, Rubin, 3D placement, or the private NoC experiments. New
-options default to the upstream behavior; no production preset is changed.
+options default to the upstream behavior. The assembled draft selects its
+B200 SASS system profile only in `SM100_B200_SASS`; the separate TCGen05
+calibration also changes `SM100_B200`. Other architecture presets are unchanged.
 Functional instruction coverage and calibrated performance qualification are
 separate acceptance requirements.
 
