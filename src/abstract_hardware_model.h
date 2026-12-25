@@ -1026,6 +1026,8 @@ public:
     uint16_t cta_mask = 0xFFFF;
     bool has_cta_mask = false;
     bool mapped_cluster_copy = false;
+    // tile::gather4/scatter4: coords = {col, row0, row1, row2, row3}.
+    bool tile_gather_scatter4 = false;
     bool is_valid() const {
       return mbar_addr != (uint32_t)-1 || size_in_bytes > 0;
     }

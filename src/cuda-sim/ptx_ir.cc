@@ -1206,6 +1206,33 @@ unsigned type_info_key::type_decode(int type, size_t &size, int &basic_type) {
       size = 8;
       basic_type = -1;
       return 23;
+    case BF16X2_TYPE:
+      size = 32;
+      basic_type = -1;
+      return 24;
+    case E4M3X2_TYPE:
+    case E5M2X2_TYPE:
+    case E2M3X2_TYPE:
+    case E3M2X2_TYPE:
+    case UE8M0X2_TYPE:
+      size = 16;
+      basic_type = -1;
+      return 25;
+    case E2M1X2_TYPE:
+      size = 8;
+      basic_type = -1;
+      return 26;
+    case E4M3X4_TYPE:
+    case E5M2X4_TYPE:
+    case E2M3X4_TYPE:
+    case E3M2X4_TYPE:
+      size = 32;
+      basic_type = -1;
+      return 27;
+    case E2M1X4_TYPE:
+      size = 16;
+      basic_type = -1;
+      return 28;
     case B16_TYPE:
       size = 16;
       basic_type = 0;
@@ -1611,6 +1638,7 @@ ptx_instruction::ptx_instruction(
       case RZ_OPTION:
       case RM_OPTION:
       case RP_OPTION:
+      case RS_OPTION:
         m_rounding_mode = last_ptx_inst_option;
         break;
       case HI_OPTION:
@@ -1769,6 +1797,7 @@ ptx_instruction::ptx_instruction(
       case X1_OPTION:
       case X2_OPTION:
       case X4_OPTION:
+      case X8_OPTION:
       case X16_OPTION:
       case X32_OPTION:
       case TCGEN05_CTA_GROUP_1_OPTION:
@@ -1780,6 +1809,12 @@ ptx_instruction::ptx_instruction(
       case TCGEN05_KIND_MXF8F6F4_OPTION:
       case TCGEN05_KIND_MXF4_OPTION:
       case TCGEN05_KIND_MXF4NVF4_OPTION:
+      case TCGEN05_BLOCK_SCALE_OPTION:
+      case TCGEN05_SCALE_VEC_1X_OPTION:
+      case TCGEN05_SCALE_VEC_2X_OPTION:
+      case TCGEN05_SCALE_VEC_4X_OPTION:
+      case TCGEN05_BLOCK16_OPTION:
+      case TCGEN05_BLOCK32_OPTION:
       case TCGEN05_MBARRIER_ARRIVE_ONE_OPTION:
       case TCGEN05_32X32B_OPTION:
       case TCGEN05_128X256B_OPTION:
@@ -1798,10 +1833,29 @@ ptx_instruction::ptx_instruction(
       case TCGEN05_UNPACK_16B_OPTION:
       case TCGEN05_BEFORE_THREAD_SYNC_OPTION:
       case TCGEN05_AFTER_THREAD_SYNC_OPTION:
+      case TCGEN05_KIND_TI16_OPTION:
+      case TCGEN05_SP_OPTION:
+      case TCGEN05_WS_OPTION:
+      case TCGEN05_ASHIFT_OPTION:
+      case TCGEN05_COLLECTOR_OPTION:
+      case TCGEN05_LD_RED_OPTION:
       case TCGEN05_WAIT_LD_OPTION:
       case TCGEN05_WAIT_ST_OPTION:
+      case RELU_OPTION:
+      case SCALED_N2_UE8M0_OPTION:
+      case TMA_TILE_GATHER4_OPTION:
+      case TMA_TILE_SCATTER4_OPTION:
+      case TMA_IM2COL_OPTION:
+      case TMA_IM2COL_W_OPTION:
+      case TMA_IM2COL_W128_OPTION:
+      case TMA_IM2COL_NO_OFFS_OPTION:
+      case TMA_IM2COL_NO_OFFS_W_OPTION:
+      case SWIZZLE_ATOMICITY_OPTION:
+      case ACQ_REL_OPTION:
         break;
       default:
+        if (last_ptx_inst_option >= 10000 && last_ptx_inst_option < 10032)
+          break;  // tcgen05 collector buffer usage, encoded by the lexer
         printf("Error: Unsupported PTX instruction option (0x%x) for opcode %s\n",
                last_ptx_inst_option, g_opcode_string[opcode]);
         fflush(stdout);

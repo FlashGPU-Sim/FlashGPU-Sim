@@ -89,6 +89,8 @@ sources = [
   "integration/cp_async_src_size_test.cu",
   "integration/shared_atomic_address_test.cu",
   "integration/cluster_basic_test.cu",
+  "integration/tcgen05_sparse_cta2_test.cu",
+  "integration/tcgen05_ashift_zcm_ws_test.cu",
   "integration/cluster_launch_api_test.cu",
   "integration/cluster_multicast_multicluster_test.cu",
   "integration/cluster_real_shaped_test.cu",
@@ -101,6 +103,7 @@ sources = [
   "integration/tensor_coordinate_literal_test.cu",
   "integration/tma_multicast_mask_test.cu",
   "integration/tma_store_test.cu",
+  "integration/sm100_coverage_ws_cvt_tma_test.cu",
 
   # Blackwell vector-memory forms emitted by native kernels.
   "blackwell/vector_ldst_v8_test.cu",
