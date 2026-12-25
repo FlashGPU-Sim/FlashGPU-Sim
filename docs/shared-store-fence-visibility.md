@@ -53,4 +53,3 @@ post-check `tests/ci/check_shared_fence_visibility.py` runs this test with its o
 512-cycle configuration and rejects skipped tests. Host unit tests additionally
 cover per-lane participation, completion versus visibility, proxy ordering,
 consecutive fences, and retirement before newer stores.
-

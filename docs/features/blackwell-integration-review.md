@@ -47,7 +47,7 @@ Rubin/SM107, 3D placement, custom mesh and ICC/GCC are outside this draft.
    constructor. This is an independent public-fix candidate (`d66a2bcc`), not
    Blackwell-specific timing calibration. It is also prepared on public-only
    branch `fix/instruction-memory-kind-public` (`5e1068c9`), with independent
-   before/after reproduction and no new PR opened yet.
+   before/after reproduction, now submitted as public PR #185.
 2. **Deterministic atomic integration regression.** The feature's wider native
    ADD/RED handler overrode public's ADD handler but performed immediate RMW.
    It therefore bypassed the cycle-end functional-effect queue, including for
@@ -140,3 +140,28 @@ No fresh 59-SASS / 58-PTX DeepInfer sweep is claimed here. The retained
 2026-11-28 performance qualification belongs to `f34fd18c`; the later recorded
 PTX MegaMoE L2 retry still has a numerical-review item. A current-head workload
 sweep is needed before replacing those historical functional/performance claims.
+
+## Follow-up integration audit
+
+Public `flash` and all four prerequisite heads remain unchanged at this check;
+#71 already contains them and is mergeable. No history rewrite is needed.
+Public PR #185 now carries the constructor initialization fix independently.
+
+The refreshed hosted `acq-rel-fence` job exposed a second entry point still
+expecting two shared-fence tests after the fixture expanded to four. Both entry
+points now call the same gate, preserving its exact-count and 512-cycle checks.
+The ordinary acquire/release suite itself passed in CI. The failed job also
+exposed root-owned `0600` CUDA scratch files that prevented host artifact upload.
+The shared launch harness now grants read/traverse access only within its own
+output tree, including on failure; it skips symlinks to external runtime inputs.
+Two runner tests cover file/directory permissions, symlink isolation and failure
+propagation, and run in the existing planner job without adding a CI job.
+
+Local follow-up validation passes all 44 Python runner tests (16 selected by the
+planner step), plus 11 acquire/release and 4 shared-fence launches per frontend.
+An unprivileged UID 65534 reader can open all 53 regular files in those two
+output trees. The runtime hash matches the frozen qualification above.
+
+These follow-up changes affect test orchestration and documentation only; the
+frozen production runtime above is unchanged. Large generated calibration data
+and the generic TMA backend remain separate from this targeted cleanup.

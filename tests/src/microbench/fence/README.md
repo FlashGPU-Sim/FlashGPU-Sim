@@ -35,4 +35,3 @@ For RTX5090, eight32-way-conflicting stores with all32 lanes executing the fence
 SASS inspection places the seed clock and all64 chained IMAD instructions after MEMBAR and reconvergence. This supports independent register progress while the memory service path remains busy, rather than blocking all warp instructions until the shared-store queue drains. These are instruction-sequence timings, not universal fence latencies.
 
 With16 writer/fence lanes and no ALU chain, explicit divergent branches recorded writer-lane timestamps at221 cycles and nonwriter-lane timestamps at287 cycles, with a later memory endpoint at437 cycles. The nonwriter path being later is a compiler branch-order/reconvergence effect in this cubin, not evidence that fence semantically synchronizes all32 lanes.
-
