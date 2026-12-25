@@ -112,4 +112,27 @@ TEST(PipelineWidthMappingTest, RejectsShortAndExtraCompactAndOverlongFull) {
   }
 }
 
+TEST(PipelineWidthMappingTest, RejectsNegativePartialEmptyAndOverflowValues) {
+  const char *invalid_widths[] = {
+      "4,4,4,4,4,4,4,4,4,4,8,4,4,-1,0,3,2,0,0",
+      "4,4,4,4,4,4,4,4,4,4,8,4,4,4foo,0,3,2,0,0",
+      "4,4,4,4,4,4,4,4,4,4,8,4,4,,0,3,2,0,0",
+      "4,4,4,4,4,4,4,4,4,4,8,4,4,2147483648,0,3,2,0,0",
+  };
+  for (const char *widths : invalid_widths) {
+    shader_core_config config(GPGPU_Context());
+    option_parser_t options = option_parser_create();
+    config.reg_options(options);
+    const char *arguments[] = {
+        "test", "-gpgpu_pipeline_widths", widths,
+        "-gpgpu_num_tma_units", "0",
+    };
+    option_parser_cmdline(options, sizeof(arguments) / sizeof(arguments[0]),
+                          arguments);
+    EXPECT_DEATH(config.parse_pipeline_widths(),
+                 "Invalid pipeline width value");
+    option_parser_destroy(options);
+  }
+}
+
 }  // namespace

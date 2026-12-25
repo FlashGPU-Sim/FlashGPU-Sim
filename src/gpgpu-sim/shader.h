@@ -36,6 +36,8 @@
 #include "flash/functional_effects.h"
 
 #include <assert.h>
+#include <cerrno>
+#include <limits.h>
 #include <math.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -2177,20 +2179,41 @@ class shader_core_config : public core_config {
   void apply_gpc_knob_aliases();
 
   void parse_pipeline_widths() {
-    int ntok;
     // The compact form omits disabled optional pairs; the full form has all
     // N_PIPELINE_STAGES entries. Map compact tokens to their actual stage IDs.
-    char *toks = new char[strlen(pipeline_widths_string) + 1];
-    char *tokd = toks;
-    strcpy(toks, pipeline_widths_string);
     std::vector<int> widths;
-    for (char *token = strtok(toks, ","); token; token = strtok(NULL, ",")) {
-      int width = 0;
-      ntok = sscanf(token, "%d", &width);
-      assert(ntok == 1);
-      widths.push_back(width);
+    const char *token_cursor = pipeline_widths_string;
+    while (true) {
+      char *end = NULL;
+      errno = 0;
+      long parsed_width = strtol(token_cursor, &end, 10);
+      if (end == token_cursor || errno == ERANGE || parsed_width < 0 ||
+          parsed_width > INT_MAX) {
+        fprintf(stderr,
+                "Invalid pipeline width value near '%s': expected a "
+                "non-negative integer\n",
+                token_cursor);
+        abort();
+      }
+      while (*end == ' ' || *end == '\t' || *end == '\n' || *end == '\r') {
+        ++end;
+      }
+      if (*end != ',' && *end != '\0') {
+        fprintf(stderr,
+                "Invalid pipeline width value near '%s': expected a "
+                "non-negative integer\n",
+                token_cursor);
+        abort();
+      }
+      widths.push_back(static_cast<int>(parsed_width));
+      if (*end == '\0') break;
+      token_cursor = end + 1;
+      if (*token_cursor == '\0') {
+        fprintf(stderr,
+                "Invalid pipeline width value: empty pipeline width field\n");
+        abort();
+      }
     }
-    delete[] tokd;
 
     const unsigned compact_count = N_PIPELINE_STAGES -
         2 * (!gpgpu_tensor_core_avail) - 2 * (!gpgpu_num_tma_units) -
