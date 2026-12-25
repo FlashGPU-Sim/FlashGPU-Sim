@@ -8,6 +8,7 @@ and maintainers can use the results.
 | --- | --- | --- |
 | [PR Tests](../.github/workflows/pr-tests.yml) | PR opened, reopened, updated with new commits, or marked ready for review. Also available manually. | Functional test status, failure logs and a cycle validation report |
 | [PR Labels](../.github/workflows/pr-labels.yml) | PR lifecycle events, review requests, completion of PR Tests, scheduled and manual runs | Updates review queue labels or previews changes in the run summary |
+| [PR Stale](../.github/workflows/pr-stale.yml) | Daily at 03:32 UTC or manually | Warns authors of inactive PRs and closes them after a further 14 days without activity |
 
 The PR workflows target `flash`. Opening or pushing to a draft can still
 start **PR Tests**. Drafts stay out of the review queue.
@@ -38,15 +39,19 @@ python3 tests/ci/planner.py plan --job sm120-tma
 ## PR Labels
 
 Maintainers can filter their queue with `is:open is:pr draft:false label:needs-review`.
-The workflow manages two mutually exclusive labels and leaves all other
-labels untouched. The same rules apply to all PRs targeting `flash`,
-regardless of when they were opened.
+The workflow manages two mutually exclusive queue labels. The same rules
+apply to all PRs targeting `flash`, regardless of when they were opened.
 
 | Queue label | Who acts next |
 | --- | --- |
 | `needs-review` | A maintainer reviews, decides, approves a workflow run or merges the PR. An approved PR waiting for merge stays here. |
 | `needs-author` | The author responds to requested changes or fixes a functional failure. |
 | Neither | The PR is a draft, closed or merged. |
+
+The [PR Stale](#pr-stale) workflow can add a separate `stale` warning
+alongside `needs-author`. **PR Labels** preserves that warning while the PR
+stays in the author queue and removes it when the PR returns to review,
+becomes a draft, closes or merges. Other labels are left untouched.
 
 ### Dependencies and review
 
@@ -101,3 +106,33 @@ Automatic runs apply label changes directly. To preview changes, run
 Enter a PR number or leave it blank for all open PRs. The run summary shows
 the proposed labels and reasons. Disable `dry_run` to apply changes to the
 same selection.
+
+## PR Stale
+
+The daily run uses [actions/stale](https://github.com/actions/stale) to
+check open, non-draft PRs labeled `needs-author`. The same deadlines apply
+to requested changes and failed functional tests. PRs with `needs-review`,
+PRs without `needs-author`, drafts, locked PRs and issues are exempt.
+
+1. After **14 days without activity**, the workflow posts a reminder and
+   adds `stale`. Even a long-inactive PR gets the full warning period.
+2. After **another 14 days without activity**, it posts a closing comment
+   and closes the PR. It leaves the source branch intact. Authors can
+   reopen the PR or ask a maintainer to reopen it when ready.
+
+The timer uses GitHub's last update time. Comments and label changes can
+reset it, including updates from maintainers. If you need more time,
+comment on the PR. The next daily check removes the warning after renewed
+activity. A comment alone leaves a pending change request in place.
+
+**PR Stale** creates the `stale` label on its first live run if needed.
+Let the workflow apply it so that each warning includes a reminder.
+The action filters by label across the repository. If an eligible PR
+targets a branch other than `flash`, the workflow stops before processing
+any PRs and lists the affected PR numbers in the log.
+
+To preview the daily check, run **PR Stale** manually on `flash` with
+`dry_run` enabled (the default). Inspect the action log for each decision.
+The preview uses the labels already on GitHub. Running **PR Labels** in
+preview mode leaves those labels unchanged. Scheduled runs and manual
+runs with `dry_run` disabled apply the changes.

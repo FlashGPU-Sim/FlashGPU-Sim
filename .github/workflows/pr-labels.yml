@@ -57,7 +57,8 @@ jobs:
             const base = 'flash';
             const author = 'needs-author';
             const review = 'needs-review';
-            const managed = [author, review];
+            const stale = 'stale';
+            const managed = [author, review, stale];
             const preview = eventName === 'workflow_dispatch' && String(payload.inputs?.dry_run) !== 'false';
 
             const list = (method, params) => github.paginate(method, { ...repo, per_page: 100, ...params });
@@ -187,8 +188,14 @@ jobs:
               if (pr.base.ref !== base) return 'different base branch';
               const before = queueLabels(pr);
               const [target, reason] = await decide(pr);
-              const result = `${before.join(', ') || 'none'} → ${target || 'none'} (${reason})`;
-              const remove = before.filter(name => name !== target);
+              const after = target ? [target] : [];
+              // Only PR Stale starts a warning. Keep it during the same author
+              // turn and clear it when the PR leaves that queue.
+              if (target === author && before.includes(author) && before.includes(stale)) {
+                after.push(stale);
+              }
+              const result = `${before.join(', ') || 'none'} → ${after.join(', ') || 'none'} (${reason})`;
+              const remove = before.filter(name => !after.includes(name));
               const add = target && !before.includes(target);
               if (preview || (!add && !remove.length)) return result;
 
