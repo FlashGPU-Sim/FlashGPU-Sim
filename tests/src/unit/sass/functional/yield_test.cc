@@ -223,4 +223,79 @@ TEST_F(SassYieldTest, BreakResumesYieldedInnerArmBeforeEscaping) {
   EXPECT_TRUE(state.yielded_paths.empty());
 }
 
+class SassYieldWarpSyncTest : public SassYieldTest,
+                             public ::testing::WithParamInterface<const char *> {};
+
+TEST_P(SassYieldWarpSyncTest, ReconvergesSuspendedBssySiblingBeforeElect) {
+  const std::string opcode = GetParam();
+  load({official_instruction(0x00, "BSSY", "B0,0xb0"),
+        official_instruction(0x10, "BRA", "0x50", "@P0"),
+        official_instruction(0x20, "MOV", "R1,0x11"),
+        official_instruction(0x30, opcode, opcode == "YIELD" ? "" : "0x40"),
+        official_instruction(0x40, "BRA", "0x60"),
+        official_instruction(0x50, "MOV", "R1,0x22"),
+        official_instruction(0x60, "WARPSYNC.ALL"),
+        official_instruction(0x70, "ELECT", "P1,URZ,PT"),
+        official_instruction(0x80, "BRA", "0xa0", "@!P1"),
+        official_instruction(0x90, "MOV", "R2,0x2a"),
+        official_instruction(0xa0, "BSYNC", "B0"),
+        official_instruction(0xb0, "EXIT")});
+  for (unsigned lane = 0; lane < 32; ++lane)
+    state.write_predicate(lane, 0, lane % 2 == 0);
+  unsigned elections = 0;
+  for (unsigned steps = 0; steps < 32; ++steps) {
+    if (state.pc == 0x70) {
+      ++elections;
+      EXPECT_EQ(state.active_mask, 0xffffffffu);
+    }
+    const auto result = step();
+    ASSERT_TRUE(result.status == step_status::kAdvanced ||
+                result.status == step_status::kExited) << result.detail;
+    if (result.status == step_status::kExited) break;
+    ASSERT_LT(steps, 31u);
+  }
+  EXPECT_EQ(elections, 1u);
+  for (unsigned lane = 0; lane < 32; ++lane) {
+    EXPECT_EQ(state.read_register(lane, 1), lane % 2 == 0 ? 0x22u : 0x11u);
+    EXPECT_EQ(state.read_register(lane, 2), lane == 0 ? 0x2au : 0u);
+  }
+  EXPECT_TRUE(state.reconvergence_stack.empty());
+  EXPECT_TRUE(state.independent_paths.empty());
+  EXPECT_TRUE(state.yielded_paths.empty());
+}
+
+INSTANTIATE_TEST_SUITE_P(Handoffs, SassYieldWarpSyncTest,
+                        ::testing::Values("YIELD", "NANOSLEEP", "NANOSLEEP.SYNCS"));
+
+TEST_F(SassYieldTest, WarpSyncRestoresSuspendedArmLocalFrames) {
+  load({official_instruction(0x00, "BSSY", "B0,0xb0"),
+        official_instruction(0x10, "BRA", "0x70", "@P0"),
+        official_instruction(0x20, "BSSY", "B1,0x60"),
+        official_instruction(0x30, "YIELD"),
+        official_instruction(0x40, "MOV", "R1,0x11"),
+        official_instruction(0x50, "BSYNC", "B1"),
+        official_instruction(0x60, "BRA", "0x80"),
+        official_instruction(0x70, "MOV", "R1,0x22"),
+        official_instruction(0x80, "WARPSYNC.ALL"),
+        official_instruction(0x90, "ELECT", "P1,URZ,PT"),
+        official_instruction(0xa0, "BSYNC", "B0"),
+        official_instruction(0xb0, "EXIT")});
+  for (unsigned i = 0; i < 4; ++i) step();
+  ASSERT_EQ(state.pc, 0x70u);
+  ASSERT_EQ(state.reconvergence_stack, (std::vector<unsigned>{0}));
+  step();
+  step();
+  ASSERT_EQ(state.pc, 0x40u);
+  EXPECT_EQ(state.reconvergence_stack, (std::vector<unsigned>{0, 1}));
+  EXPECT_EQ(state.reconvergence[1].participating_mask, 0xffffu);
+  finish();
+  for (unsigned lane = 0; lane < 32; ++lane) {
+    EXPECT_EQ(state.read_register(lane, 1), lane < 16 ? 0x11u : 0x22u);
+    EXPECT_EQ(state.read_predicate(lane, 1), lane == 0);
+  }
+  EXPECT_TRUE(state.reconvergence_stack.empty());
+  EXPECT_TRUE(state.independent_paths.empty());
+  EXPECT_TRUE(state.yielded_paths.empty());
+}
+
 }  // namespace
