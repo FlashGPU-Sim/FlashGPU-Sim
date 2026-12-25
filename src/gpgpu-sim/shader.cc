@@ -7637,7 +7637,8 @@ namespace {
 bool shared_fence_consumer(const warp_inst_t &inst) {
   return inst.is_load() || inst.is_store() || inst.isatomic() ||
          inst.op == ASYNC_COPY_OP || inst.op == TENSOR_MEMORY_ACCELERATOR_OP ||
-         inst.op == TENSOR_CORE_OP || inst.op == TENSOR_MAP_OP ||
+         (inst.op == TENSOR_CORE_OP && !inst.tensor_register_only) ||
+         inst.op == TENSOR_MAP_OP ||
          inst.op == BARRIER_OP || inst.op == MBARRIER_OP;
 }
 } // namespace

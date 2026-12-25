@@ -421,6 +421,7 @@ TEST(SassTimingProjectionTest, NormalizesReusePositionsAcrossOpcodeLayouts) {
 TEST(SassTimingProjectionTest, KeepsWideTensorSourcesInTheirLogicalSlots) {
   const timing_instruction projected(
       official_instruction(0, "HMMA.16816.F32", "R8,R12.reuse,R16,R8"));
+  EXPECT_TRUE(projected.tensor_register_only);
   ASSERT_EQ(projected.get_register_file_destination_count(), 4u);
   for (unsigned index = 0; index < 4; ++index)
     EXPECT_EQ(projected.get_register_file_destination(index).reg, 8u + index);
@@ -441,6 +442,13 @@ TEST(SassTimingProjectionTest, KeepsWideTensorSourcesInTheirLogicalSlots) {
   EXPECT_EQ(tf32.get_register_file_source_count(), 6u);
   EXPECT_EQ(tf32.get_register_file_destination_count(), 4u);
   EXPECT_EQ(tf32.incount, 6u);  // RZ contributes no physical registers.
+  EXPECT_TRUE(tf32.tensor_register_only);
+  for (const auto &operands : {"R24,gdesc[UR40],R24,gsb0",
+                               "R24,R176,gdesc[UR8].tnspB,R24"}) {
+    const timing_instruction shared_mma(
+        official_instruction(0, "HGMMA.64x128x16.F32", operands));
+    EXPECT_FALSE(shared_mma.tensor_register_only);
+  }
 }
 
 TEST(SassTimingProjectionTest, ParsesBackendExecutionPipelineProfile) {

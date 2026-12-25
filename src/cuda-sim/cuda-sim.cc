@@ -1633,6 +1633,7 @@ void ptx_instruction::set_opcode_and_latency() {
     case MMA_OP:
     case TENSOR_MMA_OP:
       {
+        tensor_register_only = true;
         int shape_idx = 0;
 
         // Default mapping for legacy MMA_OP or unknown TENSOR_MMA_OP
