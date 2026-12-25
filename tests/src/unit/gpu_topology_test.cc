@@ -369,3 +369,18 @@ TEST(GpuTopology, ClusterBarrierExpectedUsesLiveCtas) {
   EXPECT_EQ(body.find("expected = group_size->second * source_warps"),
             std::string::npos);
 }
+
+
+TEST(GpuTopologyTest, ChooseClusterGpcPolicies) {
+  std::vector<cluster_gpc_candidate_t> c(4);
+  c[0] = {true, 2, 5};
+  c[1] = {true, 8, 3};
+  c[2] = {false, 16, 0};
+  c[3] = {true, 4, 1};
+  EXPECT_EQ(choose_cluster_gpc(0, c, 3), 0);  // RR first eligible
+  EXPECT_EQ(choose_cluster_gpc(0, c, 0), 1);
+  EXPECT_EQ(choose_cluster_gpc(1, c, 3), 1);  // most free SMs
+  EXPECT_EQ(choose_cluster_gpc(2, c, 3), 3);  // fewest active CTAs
+  for (auto &x : c) x.eligible = false;
+  EXPECT_EQ(choose_cluster_gpc(1, c, 0), -1);
+}

@@ -90,6 +90,30 @@ inline unsigned gpc_cta_issue_visit(unsigned i, unsigned rr_start,
   return (i + rr_start + 1) % n_local_sms;
 }
 
+// Cluster scheduling policy GPC choice. Candidates are in GPC order;
+// rr_start is the last issued GPC. Default: first eligible in RR order.
+// Spread: eligible GPC with most free SMs. LoadBalancing: eligible GPC
+// with fewest active CTAs. Ties keep RR order. Returns -1 if none.
+struct cluster_gpc_candidate_t {
+  bool eligible = false;
+  unsigned free_sms = 0;
+  unsigned active_ctas = 0;
+};
+inline int choose_cluster_gpc(int policy,
+                              const std::vector<cluster_gpc_candidate_t> &c,
+                              unsigned rr_start) {
+  const int n = static_cast<int>(c.size());
+  int best = -1;
+  for (int i = 0; i < n; ++i) {
+    const int idx = static_cast<int>((rr_start + 1 + i) % (unsigned)n);
+    if (!c[idx].eligible) continue;
+    if (best < 0) { best = idx; continue; }
+    if (policy == 1 && c[idx].free_sms > c[best].free_sms) best = idx;
+    if (policy == 2 && c[idx].active_ctas < c[best].active_ctas) best = idx;
+  }
+  return best;
+}
+
 // Per-enabled-SM icnt ejection buffers on one GPC. One SM at capacity does
 // not head-of-line block a sibling SM in the same GPC.
 struct gpc_sm_response_fifos_t {

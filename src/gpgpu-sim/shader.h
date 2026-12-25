@@ -4152,6 +4152,8 @@ class simt_core_cluster {
   // This is the number of additional CTAs that fit, not the number of SMs
   // that can take at least one CTA.
   unsigned count_free_cta_slots(kernel_info_t &kernel) const;
+  // SMs with at least one free CTA slot; cluster CTAs need distinct SMs.
+  unsigned count_free_sms(kernel_info_t &kernel) const;
   void dump_live_cta_waits(FILE *fp);
 
   // Issue up to one CTA of kernel onto this physical cluster. When

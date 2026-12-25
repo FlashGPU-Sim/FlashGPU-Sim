@@ -38,6 +38,8 @@
 #include <string.h>
 #include <errno.h>
 #include <tuple>
+#include <algorithm>
+#include <numeric>
 #include <atomic>
 #include "flash/panic.h"
 #include "../../libcuda/gpgpu_context.h"
@@ -9252,6 +9254,13 @@ unsigned simt_core_cluster::count_free_cta_slots(kernel_info_t &kernel) const {
   return free_slots;
 }
 
+unsigned simt_core_cluster::count_free_sms(kernel_info_t &kernel) const {
+  unsigned free_sms = 0;
+  for (unsigned i = 0; i < num_cores(); i++)
+    if (m_core[i]->count_free_cta_slots(kernel) > 0) free_sms++;
+  return free_sms;
+}
+
 void simt_core_cluster::dump_live_cta_waits(FILE *fp) {
   for (unsigned i = 0; i < num_cores(); i++)
     m_core[i]->dump_live_cta_waits(fp);
@@ -9274,8 +9283,30 @@ unsigned simt_core_cluster::issue_block2core_for_kernel(
   unsigned num_blocks_issued = 0;
   const unsigned n = num_cores();
   const unsigned rr_start = m_cta_issue_next_core;
-  for (unsigned i = 0; i < n; i++) {
-    unsigned core = gpc_cta_issue_visit(i, rr_start, n);
+  // Core visit order by cluster scheduling policy. Default is RR;
+  // spread strides across the GPC so successive cluster CTAs land on
+  // evenly spaced SMs; load balancing visits least-loaded SMs first.
+  std::vector<unsigned> visit;
+  visit.reserve(n);
+  const int policy =
+      kernel->is_cluster_launch() ? kernel->get_cluster_sched_policy() : 0;
+  if (policy == 1 && n > 1) {
+    unsigned stride = n / std::max(1u, kernel->get_ctas_per_cluster());
+    if (stride == 0) stride = 1;
+    while (std::gcd(stride, n) != 1) stride++;
+    for (unsigned i = 0; i < n; i++)
+      visit.push_back((rr_start + 1 + i * stride) % n);
+  } else if (policy == 2) {
+    for (unsigned i = 0; i < n; i++)
+      visit.push_back(gpc_cta_issue_visit(i, rr_start, n));
+    std::stable_sort(visit.begin(), visit.end(), [&](unsigned a, unsigned b) {
+      return m_core[a]->get_n_active_cta() < m_core[b]->get_n_active_cta();
+    });
+  } else {
+    for (unsigned i = 0; i < n; i++)
+      visit.push_back(gpc_cta_issue_visit(i, rr_start, n));
+  }
+  for (unsigned core : visit) {
 
     // Bind kernel to the core if needed (non-concurrent path).
     if (!m_config->gpgpu_concurrent_kernel_sm) {

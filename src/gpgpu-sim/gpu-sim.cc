@@ -3411,14 +3411,29 @@ void gpgpu_sim::issue_block2core() {
         }
       }
     } else {
-      // Start a new TB cluster: find a physical cluster with enough free slots.
+      // Start a new TB cluster: find a physical cluster with enough free
+      // slots. Scheduling policy chooses among eligible GPCs (default RR,
+      // spread = most free SMs, load balancing = fewest active CTAs);
+      // distinct-SM-in-one-GPC placement is preserved for every policy.
       unsigned last_issued = m_last_cluster_issue;
-      for (unsigned i = 0; i < m_shader_config->n_simt_clusters; i++) {
-        unsigned idx =
-            (i + last_issued + 1) % m_shader_config->n_simt_clusters;
-        if (m_cluster[idx]->count_free_cta_slots(*ckernel) < ctas_per) {
-          continue;
-        }
+      std::vector<cluster_gpc_candidate_t> candidates(
+          m_shader_config->n_simt_clusters);
+      for (unsigned idx = 0; idx < m_shader_config->n_simt_clusters; idx++) {
+        candidates[idx].free_sms = m_cluster[idx]->count_free_sms(*ckernel);
+        candidates[idx].active_ctas = m_cluster[idx]->get_n_active_cta();
+        candidates[idx].eligible =
+            m_cluster[idx]->num_cores() >= ctas_per &&
+            candidates[idx].free_sms >= ctas_per;
+      }
+      // Try GPCs in policy order; a GPC whose slot count disagrees with
+      // can_issue is marked ineligible and the next choice is tried.
+      for (unsigned attempt = 0;
+           attempt < m_shader_config->n_simt_clusters; attempt++) {
+        int chosen = choose_cluster_gpc(
+            ckernel->get_cluster_sched_policy(), candidates, last_issued);
+        if (chosen < 0) break;
+        unsigned idx = (unsigned)chosen;
+        candidates[idx].eligible = false;
         // Reserve one unique group id for the whole TB cluster.
         unsigned group =
             m_cluster[idx]->allocate_cta_cluster_group(ctas_per, (unsigned)-1);

@@ -318,6 +318,9 @@ public:
   bool is_cluster_launch() const { return m_is_cluster_launch; }
   dim3 get_cluster_dim() const { return m_cluster_dim; }
   unsigned get_ctas_per_cluster() const { return m_ctas_per_cluster; }
+  // cudaClusterSchedulingPolicy: 0 default, 1 spread, 2 load balancing.
+  void set_cluster_sched_policy(int p) { m_cluster_sched_policy = p; }
+  int get_cluster_sched_policy() const { return m_cluster_sched_policy; }
 
   // Pending TB-cluster co-residency while issuing CTAs of one cluster.
   // When open, subsequent CTAs of this TB cluster must go to m_open_tb_phys_cluster.
@@ -344,6 +347,7 @@ private:
   bool m_is_cluster_launch = false;
   dim3 m_cluster_dim = dim3(0, 0, 0);
   unsigned m_ctas_per_cluster = 1;
+  int m_cluster_sched_policy = 0;
   unsigned m_open_tb_phys_cluster = (unsigned)-1;
   unsigned m_open_tb_cluster_group = (unsigned)-1;
   unsigned m_open_tb_remaining = 0;
