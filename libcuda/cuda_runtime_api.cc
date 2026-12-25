@@ -1332,10 +1332,7 @@ cudaError_t cudaLaunchInternal(const char *hostFun,
   // per-launch dynamic shared memory size on the kernel grid object
   size_t shared_mem_size = config.shared_mem();
   grid->set_dynamic_smem((unsigned)shared_mem_size);
-  if (shared_mem_size > 0 && !sass_functional) {
-    function_info *func_info = grid->entry();
-    func_info->alloc_dyn_shared_mem(shared_mem_size);
-  }
+  if (!sass_functional) grid->entry()->alloc_dyn_shared_mem(shared_mem_size);
 
   // do dynamic PDOM analysis for performance simulation scenario
   std::string kname = grid->name();
