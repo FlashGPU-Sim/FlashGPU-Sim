@@ -1323,10 +1323,13 @@ class ptx_instruction : public warp_inst_t {
 
   int membar_level() const { return m_membar_level; }
 
+  bool is_cluster_async_store() const;
+
   bool has_memory_read() const {
+    if (is_cluster_async_store()) return false;
     if (m_opcode == PREFETCH_OP || m_opcode == PREFETCHU_OP) return false;
-    if (m_opcode == LD_OP || m_opcode == LDU_OP || m_opcode == TEX_OP ||
-        m_opcode == MMA_LD_OP)
+    if (m_opcode == RED_OP || m_opcode == LD_OP || m_opcode == LDU_OP ||
+        m_opcode == TEX_OP || m_opcode == MMA_LD_OP)
       return true;
     if (m_is_ldgsts) return true;
     // Check PTXPlus operand type below
@@ -1339,8 +1342,10 @@ class ptx_instruction : public warp_inst_t {
     return false;
   }
   bool has_memory_write() const {
+    if (m_opcode == RED_OP) return false;
+    if (is_cluster_async_store()) return false;
     if (m_opcode == PREFETCH_OP || m_opcode == PREFETCHU_OP) return false;
-    if (m_opcode == ST_OP || m_opcode == MMA_ST_OP) return true;
+    if (m_opcode == ST_OP || m_opcode == ST_BULK_OP || m_opcode == MMA_ST_OP) return true;
     // Check PTXPlus operand type below
     // Destination operand is a memory operand
     ptx_instruction::const_iterator op = op_iter_begin();
@@ -1704,6 +1709,8 @@ class function_info {
     m_req_cluster_dim.z = z;
   }
   void set_explicit_cluster(bool v) { m_explicit_cluster = v; }
+  void set_max_cluster_rank(unsigned rank) { m_max_cluster_rank = rank; }
+  unsigned get_max_cluster_rank() const { return m_max_cluster_rank; }
   bool has_explicit_cluster() const { return m_explicit_cluster; }
   dim3 get_req_cluster_dim() const { return m_req_cluster_dim; }
   unsigned get_req_ctas_per_cluster() const {
@@ -1733,6 +1740,7 @@ class function_info {
   unsigned maxnt_id;
   bool m_explicit_cluster;
   dim3 m_req_cluster_dim;
+  unsigned m_max_cluster_rank = 0;
   bool m_cluster_dim_must_be_set;
   bool m_nonportable_cluster_size_allowed;
   int m_cluster_sched_policy;

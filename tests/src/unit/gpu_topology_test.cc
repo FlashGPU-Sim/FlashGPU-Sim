@@ -153,7 +153,7 @@ TEST(GpuTopology, OrdinaryCtaIssueVisitsEachMemberSmOnce) {
     }
   }
   ASSERT_FALSE(src.empty());
-  auto ord = src.find("unsigned simt_core_cluster::issue_block2core()");
+  auto ord = src.find("unsigned simt_core_cluster::issue_block2core(");
   auto nextfn = src.find("\nvoid simt_core_cluster::cache_flush", ord);
   ASSERT_NE(ord, std::string::npos);
   ASSERT_NE(nextfn, std::string::npos);

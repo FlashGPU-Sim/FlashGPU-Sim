@@ -174,6 +174,23 @@ echo "✓ Simulator environment configured:"
 echo "  GPGPUSIM_ROOT=$GPGPUSIM_ROOT"
 echo "  LD_LIBRARY_PATH=$LD_LIBRARY_PATH"
 
+# Check both the build compiler and the assembler used by runtime SASS-guided
+# PTX predecode before spending time rebuilding the simulator and tests.
+while IFS='|' read -r job_name _arch _name _group _profile _mode _filter _post _config _frontend cuda_version; do
+  if [ -z "$cuda_version" ]; then
+    continue
+  fi
+  for tool in "$CUDA_INSTALL_PATH/bin/nvcc" \
+              "${PTXAS_CUDA_INSTALL_PATH:-$CUDA_INSTALL_PATH}/bin/ptxas"; do
+    if ! tool_version="$("$tool" --version 2>&1)" ||
+        ! grep -Fq "release $cuda_version," <<< "$tool_version"; then
+      echo "ERROR: $job_name requires CUDA $cuda_version; $tool reports:"
+      echo "$tool_version"
+      exit 2
+    fi
+  done
+done <<< "$PLANNED_TESTS"
+
 for arch in "${SELECTED_ARCHITECTURES[@]}"; do
   echo "$arch configuration: $(architecture_config "$arch")"
 done
@@ -216,11 +233,6 @@ run_ci_test() {
   local -a selectors=(--arch "$arch" --group "$test_group")
 
   config="${job_config:-$(architecture_config "$arch")}"
-  if [ -n "$cuda_version" ] &&
-      ! "$CUDA_INSTALL_PATH/bin/nvcc" --version | grep -Fq "release $cuda_version,"; then
-    echo "ERROR: $job_name requires CUDA $cuda_version"
-    return 2
-  fi
   case "$frontend" in
     sass-functional) selectors+=(--sass) ;;
     sass-timing) selectors+=(--sass-timing) ;;
