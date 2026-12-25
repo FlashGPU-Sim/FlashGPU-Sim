@@ -18,7 +18,7 @@ on:
     workflows: [PR Tests]
     types: [completed]
   schedule:
-    - cron: '17,47 * * * *'
+    - cron: '17 * * * *'
   workflow_dispatch:
     inputs:
       dry_run:

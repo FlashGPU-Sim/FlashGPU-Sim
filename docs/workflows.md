@@ -7,7 +7,7 @@ and maintainers can use the results.
 | Workflow | When it runs | Result |
 | --- | --- | --- |
 | [PR Tests](../.github/workflows/pr-tests.yml) | PR opened, reopened, updated with new commits, or marked ready for review. Also available manually. | Functional test status, failure logs and a cycle validation report |
-| [PR Labels](../.github/workflows/pr-labels.yml) | PR lifecycle events, review requests, completion of PR Tests, scheduled and manual runs | Updates review queue labels or previews changes in the run summary |
+| [PR Labels](../.github/workflows/pr-labels.yml) | PR lifecycle events, review requests, completion of PR Tests, hourly and manual runs | Updates review queue labels or previews changes in the run summary |
 | [PR Stale](../.github/workflows/pr-stale.yml) | Daily at 03:32 UTC or manually | Warns authors of inactive PRs and closes them after a further 14 days without activity |
 
 The PR workflows target `flash`. Opening or pushing to a draft can still
@@ -97,9 +97,9 @@ run, as does completion of a PR-triggered **PR Tests** run. The workflow
 uses GitHub metadata from the base repository. It never checks out PR code
 or downloads artifacts from the PR.
 
-Submitting or dismissing a review alone does not trigger a run. A scheduled
-check runs every 30 minutes to review all open PRs and remove leftover
-queue labels from closed PRs. GitHub may delay scheduled runs.
+Submitting or dismissing a review alone does not trigger a run. At 17 minutes
+past each hour, the workflow checks all open PRs and removes leftover queue
+labels from closed PRs. GitHub may delay scheduled runs.
 
 Automatic runs apply label changes directly. To preview changes, run
 **PR Labels** manually on `flash` with `dry_run` enabled (the default).
