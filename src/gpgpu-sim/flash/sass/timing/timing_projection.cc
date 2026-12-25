@@ -791,6 +791,7 @@ void classify(const instruction &source, const timing_profile &profile,
     target.set_wgmma_static_info(info);
   } else if (base == "HMMA") {
     target.op = TENSOR_CORE_OP;
+    target.tensor_register_only = true;
     target.oprnd_type = FP_OP;
     target.sp_op = TENSOR__OP;
     target.op_pipe = TENSOR_CORE__OP;

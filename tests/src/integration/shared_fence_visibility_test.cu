@@ -8,7 +8,7 @@
 namespace {
 // A timing regression, not a hardware latency measurement. The test compares
 // register progress and the next memory endpoint against an injected delay.
-template <bool Sequential>
+template <bool Sequential, bool RegisterMma = false>
 __global__ void store_fence(uint64_t *elapsed, unsigned *values, unsigned mask) {
   __shared__ unsigned data[32];
   const unsigned lane = threadIdx.x;
@@ -21,7 +21,24 @@ __global__ void store_fence(uint64_t *elapsed, unsigned *values, unsigned mask) 
     asm volatile("fence.sc.cta;" ::: "memory");
   else
     asm volatile("fence.cta;" ::: "memory");
-  asm volatile("mov.u64 %0, %%clock64;" : "=l"(end) :: "memory");
+  if constexpr (RegisterMma) {
+    float a = 0, b = 0, c = 0, d = 0;
+    const unsigned ones = 0x3c003c00;
+    #pragma unroll
+    for (unsigned i = 0; i < 4; ++i)
+      asm volatile(
+          "mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 "
+          "{%0,%1,%2,%3}, {%4,%4,%4,%4}, {%4,%4}, {%0,%1,%2,%3};"
+          : "+f"(a), "+f"(b), "+f"(c), "+f"(d) : "r"(ones));
+    // Depend on all four accumulator registers; a valid chain produces 64
+    // in each. A zero timestamp also makes the elapsed-time assertion fail.
+    asm volatile("{ .reg .pred p; setp.eq.f32 p,%1,0f43800000; "
+                 "@!p bra bad; mov.u64 %0, %%clock64; bra done; "
+                 "bad: mov.u64 %0,0; done: }"
+                 : "=l"(end) : "f"(a + b + c + d) : "memory");
+  } else {
+    asm volatile("mov.u64 %0, %%clock64;" : "=l"(end) :: "memory");
+  }
   // The load address depends on the post-fence clock so ptxas cannot hoist
   // it ahead of that endpoint. mask is a runtime zero, not a constant fold.
   const unsigned next_addr = addr + (unsigned(end) & mask);
@@ -36,7 +53,7 @@ __global__ void store_fence(uint64_t *elapsed, unsigned *values, unsigned mask) 
   values[lane] = value;
 }
 
-template <bool Sequential>
+template <bool Sequential, bool RegisterMma = false>
 void check() {
   unsigned delay = 0;
   std::ifstream config("gpgpusim.config");
@@ -55,13 +72,13 @@ void check() {
   unsigned *values;
   ASSERT_EQ(cudaMalloc(&elapsed, 64 * sizeof(uint64_t)), cudaSuccess);
   ASSERT_EQ(cudaMalloc(&values, 32 * sizeof(unsigned)), cudaSuccess);
-  store_fence<Sequential><<<1,32>>>(elapsed, values, 0);
+  store_fence<Sequential, RegisterMma><<<1,32>>>(elapsed, values, 0);
   ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
   uint64_t clocks[64]; unsigned output[32];
   ASSERT_EQ(cudaMemcpy(clocks, elapsed, sizeof(clocks), cudaMemcpyDeviceToHost), cudaSuccess);
   ASSERT_EQ(cudaMemcpy(output, values, sizeof(output), cudaMemcpyDeviceToHost), cudaSuccess);
-  printf("shared-fence mode=%s register_cycles=%llu memory_cycles=%llu delay=%u\n",
-         Sequential ? "sc" : "default",
+  printf("shared-fence mode=%s mma=%d register_cycles=%llu memory_cycles=%llu delay=%u\n",
+         Sequential ? "sc" : "default", RegisterMma,
          (unsigned long long)clocks[0], (unsigned long long)clocks[32], delay);
   for (unsigned lane = 0; lane < 32; ++lane) {
     EXPECT_EQ(output[lane], lane + 42);
@@ -74,4 +91,6 @@ void check() {
 }
 TEST(SharedFenceVisibility, Default) { check<false>(); }
 TEST(SharedFenceVisibility, Sequential) { check<true>(); }
+TEST(SharedFenceVisibility, RegisterMmaDefault) { check<false, true>(); }
+TEST(SharedFenceVisibility, RegisterMmaSequential) { check<true, true>(); }
 } // namespace

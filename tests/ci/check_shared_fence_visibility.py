@@ -27,8 +27,8 @@ with (work / "run.log").open("w") as output:
     result = subprocess.run(command, cwd=work, env=env, stdout=output,
                             stderr=subprocess.STDOUT, timeout=300)
 log = (work / "run.log").read_text(errors="replace")
-if (result.returncode or not re.search(r"\[\s*PASSED\s*\] 2 tests\.", log)
+if (result.returncode or not re.search(r"\[\s*PASSED\s*\] 4 tests\.", log)
         or re.search(r"\[\s*SKIPPED\s*\]", log)):
     print(log[-16000:])
     raise SystemExit(result.returncode or 1)
-print(f"Both fence launches allow register progress and order later loads at 512 cycles: {work / 'run.log'}")
+print(f"Both fences allow scalar and register MMA progress and order later loads at 512 cycles: {work / 'run.log'}")
