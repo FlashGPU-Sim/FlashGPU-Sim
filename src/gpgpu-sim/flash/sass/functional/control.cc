@@ -572,14 +572,22 @@ step_result execute_warpsync(const instruction &inst, warp_state &state,
   if (!state.reconvergence_stack.empty()) {
     reconvergence_state &outer =
         state.reconvergence[state.reconvergence_stack.back()];
-    if (state.active_mask != outer.participating_mask &&
-        !outer.pending_paths.empty()) {
-      state.independent_paths.push_back({inst.pc, state.active_mask});
-      const reconvergence_path path = outer.pending_paths.back();
-      outer.pending_paths.pop_back();
-      state.active_mask = path.active_mask;
-      state.pc = path.pc;
-      return {step_status::kAdvanced, {}};
+    if (state.active_mask != outer.participating_mask) {
+      const reconvergence_path waiting{inst.pc, state.active_mask};
+      if (!outer.pending_paths.empty()) {
+        const reconvergence_path path = outer.pending_paths.back();
+        outer.pending_paths.pop_back();
+        state.independent_paths.push_back(waiting);
+        state.active_mask = path.active_mask;
+        state.pc = path.pc;
+        return {step_status::kAdvanced, {}};
+      }
+      // A scheduling hint may have moved the sibling out of pending_paths.
+      // Restore its arm-local BSSY frames before running it to this WARPSYNC.
+      if (resume_saved_path(state, state.yielded_paths)) {
+        state.independent_paths.push_back(waiting);
+        return {step_status::kAdvanced, {}};
+      }
     }
   }
 
