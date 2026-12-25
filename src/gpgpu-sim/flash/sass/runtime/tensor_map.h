@@ -29,6 +29,9 @@ template <size_t Rank> struct functional_tensor_map_nd {
   std::array<uint64_t, Rank> global_stride_bytes{};
   std::array<uint32_t, Rank> element_stride{};
   uint32_t swizzle_bytes = 0;
+  uint32_t swizzle_mode = 0;  // internal TMA_SWIZZLE_* encoding
+  uint32_t interleave = 0;    // TMA_INTERLEAVE_*
+  uint32_t tensor_data_type = 0;  // TMA_DTYPE_*
   bool oob_zero = true;
 
   functional_tensor_map_nd() { element_stride.fill(1); }
@@ -49,8 +52,11 @@ using tensor_map_5d_decode_result = tensor_map_nd_decode_result<5>;
 
 // Decodes only the differentially validated SM120 tiled-1D U32/F32, tiled-2D
 // FP16/F32, and tiled-3D/4D/5D F32 subsets. The first eight qwords contain all
-// fields used by those subsets. Unknown ranks, data types, control modes, and
-// element strides fail closed.
+// fields used by those subsets. The raw compact encoding carries only two
+// swizzle bits (none/32/64/128B); no encoding for 96B or the 128B atomicity
+// sub-modes is invented here, and unknown control bits fail closed rather
+// than being misdecoded.  The host-ABI decoders below carry the full
+// internal swizzle/interleave/element-stride space.
 tensor_map_decode_result
 decode_sm120_tensor_map_1d(const std::array<uint64_t, 8> &words);
 

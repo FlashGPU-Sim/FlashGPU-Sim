@@ -50,6 +50,8 @@ sources = [
   "integration/tensor_coordinate_literal_test.cu",
   "integration/tma_multicast_mask_test.cu",
   "integration/tma_store_test.cu",
+  "tma/tma_remaining_layout_test.cu",
+  "unit/tma_packed_layout_test.cc",
 
   # SM90 correctness groups.
   "barrier/named_barrier_test.cu",

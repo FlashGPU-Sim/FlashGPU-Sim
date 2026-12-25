@@ -37,6 +37,39 @@ uint64_t packed_u64(const std::array<uint64_t, 16> &words, size_t byte_offset) {
          (static_cast<uint64_t>(packed_u32(words, byte_offset + 4)) << 32);
 }
 
+// Inner-extent limit for an internal swizzle mode (0 = none/invalid
+// distinguished by swizzle_mode_valid).
+uint32_t swizzle_inner_bytes(uint32_t mode) {
+  switch (mode) {
+  case TMA_SWIZZLE_32B:
+    return 32;
+  case TMA_SWIZZLE_64B:
+    return 64;
+  case TMA_SWIZZLE_96B:
+    return 96;
+  case TMA_SWIZZLE_128B:
+  case TMA_SWIZZLE_128B_ATOM_32B:
+  case TMA_SWIZZLE_128B_ATOM_32B_FLIP_8B:
+  case TMA_SWIZZLE_128B_ATOM_64B:
+    return 128;
+  default:
+    return 0;
+  }
+}
+bool swizzle_mode_valid(uint32_t mode) {
+  return mode == TMA_SWIZZLE_NONE || swizzle_inner_bytes(mode) != 0;
+}
+// Raw compact descriptors carry two swizzle bits only.
+uint32_t raw_swizzle_mode(uint16_t bits) {
+  return bits == 0x2000u   ? TMA_SWIZZLE_32B
+         : bits == 0x4000u ? TMA_SWIZZLE_64B
+         : bits == 0x6000u ? TMA_SWIZZLE_128B
+                           : TMA_SWIZZLE_NONE;
+}
+uint32_t raw_swizzle_bytes(uint16_t bits) {
+  return swizzle_inner_bytes(raw_swizzle_mode(bits));
+}
+
 } // namespace
 
 tensor_map_decode_result
@@ -72,10 +105,9 @@ decode_sm120_tensor_map_1d(const std::array<uint64_t, 8> &words) {
       {static_cast<uint32_t>((words[6] >> 56) + 1), 1}};
   result.descriptor.row_stride_bytes = 0;
   result.descriptor.element_stride = {{1, 1}};
-  result.descriptor.swizzle_bytes = swizzle_bits == 0x2000u   ? 32
-                                    : swizzle_bits == 0x4000u ? 64
-                                    : swizzle_bits == 0x6000u ? 128
-                                                              : 0;
+  result.descriptor.swizzle_bytes = raw_swizzle_bytes(swizzle_bits);
+
+  result.descriptor.swizzle_mode = raw_swizzle_mode(swizzle_bits);
   result.descriptor.oob_zero = true;
   return result;
 }
@@ -104,9 +136,17 @@ decode_flashgpu_host_tensor_map_1d(const std::array<uint64_t, 16> &words) {
         packed_u32(words, offset + sizeof(uint32_t)) != 0)
       return rejected("rank-1 host tensor map has a global stride");
   }
-  if (packed_u32(words, 92) != 1 || packed_u32(words, 112) != 7 ||
-      packed_u32(words, 116) != 0 || packed_u32(words, 120) != 0 ||
-      packed_u32(words, 124) != 0)
+  const uint32_t data_type = packed_u32(words, 112);
+  const uint32_t interleave = packed_u32(words, 116);
+  const uint32_t swizzle = packed_u32(words, 120);
+  if (data_type >= TMA_DTYPE_B4X16)
+    return rejected("SASS host tensor map sub-byte packed element type is "
+                    "not supported");
+  if (interleave != TMA_INTERLEAVE_NONE)
+    return rejected("interleaved layout requires rank >= 3");
+  if (!swizzle_mode_valid(swizzle))
+    return rejected("host tensor map has an invalid swizzle mode");
+  if (packed_u32(words, 112) != 7 || packed_u32(words, 124) != 0)
     return rejected("host tensor map is not contiguous rank-1 F32");
 
   tensor_map_decode_result result;
@@ -118,7 +158,10 @@ decode_flashgpu_host_tensor_map_1d(const std::array<uint64_t, 16> &words) {
   result.descriptor.box_dim = {{box_x, 1}};
   result.descriptor.row_stride_bytes = 0;
   result.descriptor.element_stride = {{1, 1}};
-  result.descriptor.swizzle_bytes = 0;
+  result.descriptor.swizzle_bytes = swizzle_inner_bytes(swizzle);
+  result.descriptor.swizzle_mode = swizzle;
+  result.descriptor.interleave = interleave;
+  result.descriptor.tensor_data_type = data_type;
   result.descriptor.oob_zero = true;
   return result;
 }
@@ -147,15 +190,23 @@ decode_flashgpu_host_tensor_map_2d(const std::array<uint64_t, 16> &words) {
     if (packed_u64(words, 52 + stride * sizeof(uint64_t)) != 0)
       return rejected("rank-2 host tensor map has higher-rank strides");
   }
-  if (packed_u32(words, 92) != 1 || packed_u32(words, 96) != 1)
-    return rejected("host tensor map has non-unit element strides");
+  const uint32_t stride_y = packed_u32(words, 96);
+  if (stride_y == 0 || stride_y > 8)
+    return rejected("host tensor map element stride is outside 1..8");
 
   const uint32_t data_type = packed_u32(words, 112);
+  const uint32_t interleave = packed_u32(words, 116);
+  const uint32_t swizzle = packed_u32(words, 120);
+  if (data_type >= TMA_DTYPE_B4X16)
+    return rejected("SASS host tensor map sub-byte packed element type is "
+                    "not supported");
+  if (interleave != TMA_INTERLEAVE_NONE)
+    return rejected("interleaved layout requires rank >= 3");
+  if (!swizzle_mode_valid(swizzle))
+    return rejected("host tensor map has an invalid swizzle mode");
   if ((data_type != TMA_DTYPE_F32 && data_type != TMA_DTYPE_F32_FTZ) ||
-      packed_u32(words, 116) != TMA_INTERLEAVE_NONE ||
-      packed_u32(words, 120) != TMA_SWIZZLE_NONE ||
       packed_u32(words, 124) != TMA_OOB_ZERO)
-    return rejected("host tensor map is not an unswizzled rank-2 F32 form");
+    return rejected("host tensor map is not a rank-2 F32 form");
 
   tensor_map_decode_result result;
   result.supported = true;
@@ -165,10 +216,16 @@ decode_flashgpu_host_tensor_map_2d(const std::array<uint64_t, 16> &words) {
                                        ? tensor_map_element_type::kFloat32Ftz
                                        : tensor_map_element_type::kFloat32;
   result.descriptor.global_dim = global_dim;
-  result.descriptor.box_dim = box_dim;
+  // box_dim is the loaded count; dimension-0 stride is ignored
+  // without interleave, dimension-1 steps by its traversal stride.
+  result.descriptor.box_dim = {
+      {box_dim[0], (box_dim[1] + stride_y - 1) / stride_y}};
   result.descriptor.row_stride_bytes = row_stride;
-  result.descriptor.element_stride = {{1, 1}};
-  result.descriptor.swizzle_bytes = 0;
+  result.descriptor.element_stride = {{1, stride_y}};
+  result.descriptor.swizzle_bytes = swizzle_inner_bytes(swizzle);
+  result.descriptor.swizzle_mode = swizzle;
+  result.descriptor.interleave = interleave;
+  result.descriptor.tensor_data_type = data_type;
   result.descriptor.oob_zero = true;
   return result;
 }
@@ -193,10 +250,10 @@ decode_flashgpu_host_tensor_map_4d(const std::array<uint64_t, 16> &words) {
         packed_u32(words, 92 + dimension * sizeof(uint32_t));
     if (descriptor.box_dim[dimension] == 0 ||
         descriptor.global_dim[dimension] == 0 ||
-        descriptor.element_stride[dimension] != 1)
+        descriptor.element_stride[dimension] > 8)
       return rejected_nd<4>(
-          "host rank-4 tensor map has empty dimensions or non-unit element "
-          "strides");
+          "host rank-4 tensor map has empty dimensions or an element "
+          "stride outside 1..8");
   }
   if (packed_u32(words, 28) != 0 || packed_u32(words, 48) != 0 ||
       packed_u32(words, 108) != 0 || packed_u64(words, 76) != 0 ||
@@ -217,14 +274,37 @@ decode_flashgpu_host_tensor_map_4d(const std::array<uint64_t, 16> &words) {
   const uint32_t interleave = packed_u32(words, 116);
   const uint32_t swizzle = packed_u32(words, 120);
   const uint32_t oob_fill = packed_u32(words, 124);
-  if (data_type != TMA_DTYPE_F16 || interleave != TMA_INTERLEAVE_NONE ||
-      swizzle > TMA_SWIZZLE_128B || oob_fill != TMA_OOB_ZERO)
+  if (data_type >= TMA_DTYPE_B4X16)
+    return rejected_nd<4>(
+        "SASS host tensor map sub-byte packed element type is not supported");
+  if (interleave > TMA_INTERLEAVE_32B)
+    return rejected_nd<4>("host tensor map has an invalid interleave layout");
+  if (!swizzle_mode_valid(swizzle))
+    return rejected_nd<4>("host tensor map has an invalid swizzle mode");
+  if (interleave == TMA_INTERLEAVE_32B && swizzle != TMA_SWIZZLE_32B)
+    return rejected_nd<4>("32-byte interleave requires 32-byte swizzle");
+  if (swizzle == TMA_SWIZZLE_96B && interleave != TMA_INTERLEAVE_NONE)
+    return rejected_nd<4>("96-byte swizzle requires no interleave layout");
+  if (data_type != TMA_DTYPE_F16 || oob_fill != TMA_OOB_ZERO)
     return rejected_nd<4>(
         "host rank-4 tensor map is not a validated tiled F16 form");
-  descriptor.swizzle_bytes = swizzle == TMA_SWIZZLE_32B    ? 32
-                             : swizzle == TMA_SWIZZLE_64B  ? 64
-                             : swizzle == TMA_SWIZZLE_128B ? 128
-                                                           : 0;
+  // box_dim becomes the loaded count: the descriptor span is stepped
+  // by the traversal stride (dimension 0 only when interleaved) and
+  // compacted in shared memory.
+  for (size_t dimension = 0; dimension < 4; ++dimension) {
+    uint32_t stride = descriptor.element_stride[dimension];
+    if (stride == 0)
+      stride = 1;
+    if (dimension == 0 && interleave == TMA_INTERLEAVE_NONE)
+      stride = 1;
+    descriptor.element_stride[dimension] = stride;
+    descriptor.box_dim[dimension] =
+        (descriptor.box_dim[dimension] + stride - 1) / stride;
+  }
+  descriptor.swizzle_bytes = swizzle_inner_bytes(swizzle);
+  descriptor.swizzle_mode = swizzle;
+  descriptor.interleave = interleave;
+  descriptor.tensor_data_type = data_type;
   descriptor.oob_zero = true;
 
   tensor_map_4d_decode_result result;
@@ -249,10 +329,10 @@ decode_flashgpu_host_tensor_map_5d(const std::array<uint64_t, 16> &words) {
         packed_u32(words, 92 + dimension * sizeof(uint32_t));
     if (descriptor.box_dim[dimension] == 0 ||
         descriptor.global_dim[dimension] == 0 ||
-        descriptor.element_stride[dimension] != 1)
+        descriptor.element_stride[dimension] > 8)
       return rejected_nd<5>(
-          "host rank-5 tensor map has empty dimensions or non-unit element "
-          "strides");
+          "host rank-5 tensor map has empty dimensions or an element "
+          "stride outside 1..8");
   }
   if (packed_u64(words, 84) != 0)
     return rejected_nd<5>("host rank-5 tensor map has an extra global stride");
@@ -273,14 +353,37 @@ decode_flashgpu_host_tensor_map_5d(const std::array<uint64_t, 16> &words) {
   const uint32_t interleave = packed_u32(words, 116);
   const uint32_t swizzle = packed_u32(words, 120);
   const uint32_t oob_fill = packed_u32(words, 124);
-  if (data_type != TMA_DTYPE_F16 || interleave != TMA_INTERLEAVE_NONE ||
-      swizzle > TMA_SWIZZLE_128B || oob_fill != TMA_OOB_ZERO)
+  if (data_type >= TMA_DTYPE_B4X16)
+    return rejected_nd<5>(
+        "SASS host tensor map sub-byte packed element type is not supported");
+  if (interleave > TMA_INTERLEAVE_32B)
+    return rejected_nd<5>("host tensor map has an invalid interleave layout");
+  if (!swizzle_mode_valid(swizzle))
+    return rejected_nd<5>("host tensor map has an invalid swizzle mode");
+  if (interleave == TMA_INTERLEAVE_32B && swizzle != TMA_SWIZZLE_32B)
+    return rejected_nd<5>("32-byte interleave requires 32-byte swizzle");
+  if (swizzle == TMA_SWIZZLE_96B && interleave != TMA_INTERLEAVE_NONE)
+    return rejected_nd<5>("96-byte swizzle requires no interleave layout");
+  if (data_type != TMA_DTYPE_F16 || oob_fill != TMA_OOB_ZERO)
     return rejected_nd<5>(
         "host rank-5 tensor map is not a validated tiled F16 form");
-  descriptor.swizzle_bytes = swizzle == TMA_SWIZZLE_32B    ? 32
-                             : swizzle == TMA_SWIZZLE_64B  ? 64
-                             : swizzle == TMA_SWIZZLE_128B ? 128
-                                                           : 0;
+  // box_dim becomes the loaded count: the descriptor span is stepped
+  // by the traversal stride (dimension 0 only when interleaved) and
+  // compacted in shared memory.
+  for (size_t dimension = 0; dimension < 5; ++dimension) {
+    uint32_t stride = descriptor.element_stride[dimension];
+    if (stride == 0)
+      stride = 1;
+    if (dimension == 0 && interleave == TMA_INTERLEAVE_NONE)
+      stride = 1;
+    descriptor.element_stride[dimension] = stride;
+    descriptor.box_dim[dimension] =
+        (descriptor.box_dim[dimension] + stride - 1) / stride;
+  }
+  descriptor.swizzle_bytes = swizzle_inner_bytes(swizzle);
+  descriptor.swizzle_mode = swizzle;
+  descriptor.interleave = interleave;
+  descriptor.tensor_data_type = data_type;
   descriptor.oob_zero = true;
 
   tensor_map_5d_decode_result result;
@@ -334,10 +437,9 @@ decode_sm120_tensor_map_2d(const std::array<uint64_t, 8> &words) {
                                 static_cast<uint32_t>((words[7] & 0xffu) + 1)}};
   result.descriptor.row_stride_bytes = encoded_row_stride * 16;
   result.descriptor.element_stride = {{1, 1}};
-  result.descriptor.swizzle_bytes = swizzle_bits == 0x2000u   ? 32
-                                    : swizzle_bits == 0x4000u ? 64
-                                    : swizzle_bits == 0x6000u ? 128
-                                                              : 0;
+  result.descriptor.swizzle_bytes = raw_swizzle_bytes(swizzle_bits);
+
+  result.descriptor.swizzle_mode = raw_swizzle_mode(swizzle_bits);
   result.descriptor.oob_zero = true;
   return result;
 }
@@ -393,10 +495,9 @@ decode_sm120_tensor_map_3d(const std::array<uint64_t, 8> &words) {
   result.descriptor.global_stride_bytes = {
       {4, encoded_row_stride * 16, encoded_plane_stride * 16}};
   result.descriptor.element_stride = {{1, 1, 1}};
-  result.descriptor.swizzle_bytes = swizzle_bits == 0x2000u   ? 32
-                                    : swizzle_bits == 0x4000u ? 64
-                                    : swizzle_bits == 0x6000u ? 128
-                                                              : 0;
+  result.descriptor.swizzle_bytes = raw_swizzle_bytes(swizzle_bits);
+
+  result.descriptor.swizzle_mode = raw_swizzle_mode(swizzle_bits);
   result.descriptor.oob_zero = true;
   return result;
 }
@@ -453,10 +554,9 @@ decode_sm120_tensor_map_4d(const std::array<uint64_t, 8> &words) {
   result.descriptor.global_stride_bytes = {{4, encoded_global_stride[0] * 16,
                                             encoded_global_stride[1] * 16,
                                             encoded_global_stride[2] * 16}};
-  result.descriptor.swizzle_bytes = swizzle_bits == 0x2000u   ? 32
-                                    : swizzle_bits == 0x4000u ? 64
-                                    : swizzle_bits == 0x6000u ? 128
-                                                              : 0;
+  result.descriptor.swizzle_bytes = raw_swizzle_bytes(swizzle_bits);
+
+  result.descriptor.swizzle_mode = raw_swizzle_mode(swizzle_bits);
   result.descriptor.oob_zero = true;
   return result;
 }
@@ -517,10 +617,9 @@ decode_sm120_tensor_map_5d(const std::array<uint64_t, 8> &words) {
   result.descriptor.global_stride_bytes = {
       {4, encoded_global_stride[0] * 16, encoded_global_stride[1] * 16,
        encoded_global_stride[2] * 16, encoded_global_stride[3] * 16}};
-  result.descriptor.swizzle_bytes = swizzle_bits == 0x2000u   ? 32
-                                    : swizzle_bits == 0x4000u ? 64
-                                    : swizzle_bits == 0x6000u ? 128
-                                                              : 0;
+  result.descriptor.swizzle_bytes = raw_swizzle_bytes(swizzle_bits);
+
+  result.descriptor.swizzle_mode = raw_swizzle_mode(swizzle_bits);
   result.descriptor.oob_zero = true;
   return result;
 }

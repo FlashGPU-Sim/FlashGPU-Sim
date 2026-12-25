@@ -1010,6 +1010,17 @@ public:
     bool bulk_wait_read_only = false;
     // PTX .multicast::cluster (cluster-level selective destination only).
     bool multicast_cluster = false;
+    // cp.async.bulk.tensor load/store mode.  TILE is the default and
+    // the only mode older frontends produce.
+    enum load_mode_t {
+      TMA_LOAD_TILE = 0,
+      TMA_LOAD_IM2COL,
+      TMA_LOAD_IM2COL_W,
+      TMA_LOAD_IM2COL_W128,
+      TMA_LOAD_IM2COL_NO_OFFS,
+      TMA_LOAD_IM2COL_NO_OFFS_W,
+    };
+    load_mode_t load_mode = TMA_LOAD_TILE;
   };
   struct tma_dyn_info_t {
     static constexpr unsigned TMA_DESCRIPTOR_BYTES = 128;
@@ -1026,6 +1037,10 @@ public:
     uint16_t cta_mask = 0xFFFF;
     bool has_cta_mask = false;
     bool mapped_cluster_copy = false;
+    // Im2col instruction info: offsets {W,H,D} for .im2col, or
+    // {wHalo, wOffset, 0} for .im2col::w / .im2col::w::128.  Zero
+    // for tile and im2col_no_offs modes.
+    int32_t im2col_info[3] = {0, 0, 0};
     bool is_valid() const {
       return mbar_addr != (uint32_t)-1 || size_in_bytes > 0;
     }

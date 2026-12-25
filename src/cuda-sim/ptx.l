@@ -550,6 +550,11 @@ breakaddr  TC; yylval->int_value = BREAKADDR_OP; return OPCODE;
 
 \.replace TC; return REPLACE_OPTION;
 \.tile TC; return TILE_OPTION;
+\.im2col_no_offs::w TC; return IM2COL_NO_OFFS_W_OPTION;
+\.im2col_no_offs TC; return IM2COL_NO_OFFS_OPTION;
+\.im2col::w::128 TC; return IM2COL_W128_OPTION;
+\.im2col::w TC; return IM2COL_W_OPTION;
+\.im2col TC; return IM2COL_OPTION;
 \.global_address TC; return GLOBAL_ADDRESS_OPTION;
 \.rank TC; return RANK_OPTION;
 \.box_dim TC; return BOX_DIM_OPTION;
