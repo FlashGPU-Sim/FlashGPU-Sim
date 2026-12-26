@@ -3,6 +3,8 @@
 
 #include <iostream>
 #include <map>
+#include <mutex>
+#include <unordered_map>
 
 #if (CUDART_VERSION >= 5000)
 #define __CUDA_RUNTIME_API_H__
@@ -324,4 +326,93 @@ void cuda_device_runtime::launch_all_device_kernels() {
     launch_one_device_kernel();
   }
 }
+
+// ---------------------------------------------------------------------------
+// CUDA graph conditional handles.
+//
+// libcuda's graph layer registers each handle's condition cell here.  The
+// map is process-wide (not per-context) because the handle value itself
+// is the key device code presents; handles are unique per creation.
+// ---------------------------------------------------------------------------
+namespace {
+std::mutex &conditional_registry_lock() {
+  static std::mutex lock;
+  return lock;
+}
+std::unordered_map<unsigned long long, std::atomic<unsigned int> *>
+    &conditional_registry() {
+  static std::unordered_map<unsigned long long,
+                            std::atomic<unsigned int> *>
+      registry;
+  return registry;
+}
+}  // namespace
+
+void flash_graph_conditional_register(
+    unsigned long long handle, std::atomic<unsigned int> *value_cell) {
+  std::lock_guard<std::mutex> guard(conditional_registry_lock());
+  conditional_registry()[handle] = value_cell;
+}
+
+void flash_graph_conditional_unregister(unsigned long long handle) {
+  std::lock_guard<std::mutex> guard(conditional_registry_lock());
+  conditional_registry().erase(handle);
+}
+
+bool flash_graph_conditional_set(unsigned long long handle,
+                                 unsigned int value) {
+  std::atomic<unsigned int> *cell = nullptr;
+  {
+    std::lock_guard<std::mutex> guard(conditional_registry_lock());
+    auto it = conditional_registry().find(handle);
+    if (it == conditional_registry().end()) return false;
+    cell = it->second;
+  }
+  // The cell outlives this call: libcuda unregisters before freeing the
+  // handle, and a kernel still running against a destroyed graph is
+  // already outside CUDA's lifetime rules.  Release semantics mirror a
+  // device store the graph scheduler observes after the kernel retires.
+  cell->store(value, std::memory_order_release);
+  return true;
+}
+
+// Handling device runtime api:
+// void cudaGraphSetConditional(cudaGraphConditionalHandle handle,
+//                              unsigned int value)
+// Compiled device code calls this as an extern PTX function (verified
+// against nvcc 12.8 PTX output); there is no PTX instruction for it.
+void cuda_device_runtime::gpgpusim_cuda_graphSetConditional(
+    const ptx_instruction *pI, ptx_thread_info *thread,
+    const function_info *target_func) {
+  DEV_RUNTIME_REPORT("Calling cudaGraphSetConditional");
+  assert(!target_func->has_return());
+  assert(target_func->num_args() == 2);
+  unsigned long long handle = 0;
+  unsigned int value = 0;
+  for (unsigned arg = 0; arg < 2; arg++) {
+    const operand_info &actual_param_op = pI->operand_lookup(1 + arg);
+    const symbol *formal_param = target_func->get_arg(arg);
+    assert(formal_param->is_param_local());
+    assert(actual_param_op.is_param_local());
+    addr_t from_addr = actual_param_op.get_symbol()->get_address();
+    if (arg == 0) {
+      assert(formal_param->get_size_in_bytes() == sizeof(handle));
+      thread->m_local_mem->read(from_addr, sizeof(handle), &handle);
+    } else {
+      assert(formal_param->get_size_in_bytes() == sizeof(value));
+      thread->m_local_mem->read(from_addr, sizeof(value), &value);
+    }
+  }
+  if (!flash_graph_conditional_set(handle, value)) {
+    printf(
+        "GPGPU-Sim PTX: cudaGraphSetConditional called with unknown "
+        "conditional handle 0x%llx (never created with "
+        "cudaGraphConditionalHandleCreate, or its graph was destroyed); "
+        "aborting instead of silently dropping the condition\n",
+        handle);
+    fflush(stdout);
+    abort();
+  }
+}
+
 #endif
