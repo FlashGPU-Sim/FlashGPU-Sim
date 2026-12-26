@@ -6277,6 +6277,75 @@ void shfl_impl(const ptx_instruction *pI, core_t *core, warp_inst_t inst) {
 
 }
 
+void movmatrix_impl(const ptx_instruction *pI, core_t *core, warp_inst_t inst) {
+  // movmatrix.sync.aligned.m8n8.trans.b16 d, a
+  // Warp-collective transpose of an 8x8 matrix of .b16 elements.
+  // Lane L holds row L/4, columns 2*(L%4) (low half) and 2*(L%4)+1
+  // (high half) of the source; after the transpose lane L holds
+  // column L/4, rows 2*(L%4) (low) and 2*(L%4)+1 (high).
+  bool sync = false, aligned = false, m8n8 = false, trans = false;
+  for (int option : pI->get_options()) {
+    if (option == SYNC_OPTION) sync = true;
+    if (option == ALIGNED_OPTION) aligned = true;
+    if (option == M8N8_OPTION) m8n8 = true;
+    if (option == TRANS_OPTION) trans = true;
+  }
+  if (!sync || !aligned || !m8n8 || !trans || pI->get_type() != B16_TYPE ||
+      pI->get_num_operands() != 2) {
+    printf(
+        "Execution error: only movmatrix.sync.aligned.m8n8.trans.b16 is "
+        "supported\n");
+    assert(0);
+  }
+  unsigned warp_size = core->get_warp_size();
+  if (warp_size != 32) {
+    printf("Execution error: movmatrix requires a 32-lane warp\n");
+    assert(0);
+  }
+  int tid;
+  if (core->get_gpu()->is_functional_sim())
+    tid = inst.warp_id_func() * warp_size;
+  else
+    tid = inst.warp_id() * warp_size;
+
+  // Snapshot every lane's source before any lane writes the possibly
+  // aliased destination (same mechanism as shfl).
+  if (!core->shuffle_sources_valid()) {
+    for (unsigned source_lane = 0; source_lane < warp_size; ++source_lane) {
+      core->shuffle_sources()[source_lane] = 0;
+      if (!inst.active(source_lane)) continue;
+      auto *source = core->get_thread_info()[tid + source_lane];
+      if (!source->predicate_allows(*pI)) continue;
+      core->shuffle_sources()[source_lane] =
+          source->get_operand_value(pI->src1(), pI->dst(), B32_TYPE, source, 1)
+              .u32;
+    }
+    core->mark_shuffle_sources_valid();
+  }
+
+  int lane = inst.current_lane();
+  ptx_thread_info *thread = core->get_thread_info()[tid + lane];
+  // Destination lane L receives elements (row, col) = (2*(L%4), L/4)
+  // in its low half and (2*(L%4)+1, L/4) in its high half. Element
+  // (r, c) lives in source lane r*4 + c/2, half c%2.
+  unsigned col = lane / 4;
+  unsigned row_lo = 2 * (lane % 4);
+  unsigned src_lo_lane = row_lo * 4 + col / 2;
+  unsigned src_hi_lane = (row_lo + 1) * 4 + col / 2;
+  if (!inst.active(src_lo_lane) || !inst.active(src_hi_lane)) {
+    printf(
+        "GPGPU-Sim PTX: WARNING: movmatrix input value unpredictable for "
+        "inactive threads in a warp\n");
+  }
+  uint32_t lo = (core->shuffle_sources()[src_lo_lane] >> ((col % 2) * 16)) &
+                0xFFFFu;
+  uint32_t hi = (core->shuffle_sources()[src_hi_lane] >> ((col % 2) * 16)) &
+                0xFFFFu;
+  ptx_reg_t data;
+  data.u32 = lo | (hi << 16);
+  thread->set_operand_value(pI->dst(), data, B32_TYPE, thread, pI);
+}
+
 void shf_impl(const ptx_instruction *pI, ptx_thread_info *thread) {
   ptx_reg_t a, b, c, d;
   const operand_info &dst = pI->dst();
