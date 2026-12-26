@@ -1048,6 +1048,56 @@ void ptx_thread_info::set_wmma_vector_operand_values(
 
 #define MY_EXCH(a, b) b
 
+void alloca_impl(const ptx_instruction *pI, ptx_thread_info *thread) {
+  // alloca.type ptr, size{, immAlign}: dynamic stack allocation in
+  // local space. The result is a frame-relative local offset usable
+  // directly as an ld.local/st.local address.
+  unsigned i_type = pI->get_type();
+  if ((i_type != U32_TYPE && i_type != U64_TYPE) ||
+      (pI->get_num_operands() != 2 && pI->get_num_operands() != 3)) {
+    printf("Execution error: alloca requires .u32/.u64 and 2-3 operands\n");
+    assert(0);
+  }
+  ptx_reg_t size =
+      thread->get_operand_value(pI->src1(), pI->dst(), i_type, thread, 1);
+  unsigned align = 1;
+  if (pI->get_num_operands() == 3) {
+    if (!pI->src2().is_literal()) {
+      printf("Execution error: alloca alignment must be an immediate\n");
+      assert(0);
+    }
+    align = static_cast<unsigned>(pI->src2().get_literal_value().u64);
+  }
+  ptx_reg_t d;
+  d.u64 = thread->alloca_local(size.u64, align);
+  thread->set_operand_value(pI->dst(), d, i_type, thread, pI);
+}
+
+void stacksave_impl(const ptx_instruction *pI, ptx_thread_info *thread) {
+  unsigned i_type = pI->get_type();
+  if ((i_type != U32_TYPE && i_type != U64_TYPE) ||
+      pI->get_num_operands() != 1) {
+    printf("Execution error: stacksave requires .u32/.u64 and 1 operand\n");
+    assert(0);
+  }
+  ptx_reg_t d;
+  d.u64 = thread->stacksave_local();
+  thread->set_operand_value(pI->dst(), d, i_type, thread, pI);
+}
+
+void stackrestore_impl(const ptx_instruction *pI, ptx_thread_info *thread) {
+  unsigned i_type = pI->get_type();
+  if ((i_type != U32_TYPE && i_type != U64_TYPE) ||
+      pI->get_num_operands() != 1) {
+    printf(
+        "Execution error: stackrestore requires .u32/.u64 and 1 operand\n");
+    assert(0);
+  }
+  ptx_reg_t saved =
+      thread->get_operand_value(pI->dst(), pI->dst(), i_type, thread, 1);
+  thread->stackrestore_local(static_cast<unsigned>(saved.u64));
+}
+
 void abs_impl(const ptx_instruction *pI, ptx_thread_info *thread) {
   ptx_reg_t a, d;
   const operand_info &dst = pI->dst();
