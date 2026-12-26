@@ -93,21 +93,4 @@ bool tcgen05_gather_small_float(const tcgen05_shared_descriptor_t &sd,
   return true;
 }
 
-template <typename Read>
-bool tcgen05_gather_fp4(const tcgen05_shared_descriptor_t &sd, unsigned rows,
-                        unsigned k, std::vector<uint8_t> &values, Read read) {
-  assert(k % 2 == 0);
-  values.resize(rows * k);
-  for (unsigned row = 0; row < rows; ++row)
-    for (unsigned col = 0; col < k; col += 2) {
-      uint8_t pair = 0;
-      const auto address =
-          tcgen05_shared_k_major_packed_byte_address(sd, row, col / 2, k / 2);
-      if (!read(0, address, &pair, 1))
-        return false;
-      values[row * k + col] = pair & 15;
-      values[row * k + col + 1] = pair >> 4;
-    }
-  return true;
-}
 } // namespace flash_gpgpu_sim

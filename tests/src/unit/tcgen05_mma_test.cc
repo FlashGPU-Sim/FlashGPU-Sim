@@ -878,3 +878,22 @@ TEST(Tcgen05Mma, TransposedPackedOperandsChargeEachSharedByteOnce) {
     EXPECT_EQ(physical.size(), rows * k * (format == 5 ? 4 : 6) / 8);
   }
 }
+
+TEST(Tcgen05Mma, CompactFp4GateKeepsRubinShapesAndScaleFormatsOut) {
+  for (unsigned group : {1u, 2u})
+    for (unsigned m : {128u, 256u})
+      for (unsigned id : {0u, 2u}) {
+        const uint32_t raw = ((m / 128) << 27) | (4u << 17) | (1u << 23) |
+                             (1u << 7) | (1u << 10) | (id << 29) | (id << 4);
+        const bool valid = group == 2 || m == 128;
+        EXPECT_EQ(tcgen05_blackwell_fp4_descriptor_supported(raw, group),
+                  valid);
+        for (unsigned bit :
+             {0u, 1u, 2u, 3u, 4u, 6u, 12u, 15u, 16u, 24u, 25u, 26u, 29u, 31u})
+          EXPECT_FALSE(tcgen05_blackwell_fp4_descriptor_supported(
+              raw | (1u << bit), group));
+        EXPECT_FALSE(tcgen05_blackwell_fp4_descriptor_supported(
+            raw & ~(1u << 23), group));
+        EXPECT_FALSE(tcgen05_blackwell_fp4_descriptor_supported(raw, 0));
+      }
+}

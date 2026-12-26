@@ -1,7 +1,7 @@
 #include "../../../trace.h"
 #include "../../gpu-sim.h"
-#include "operands.h"
 #include "ptx_internal.h"
+#include "scaled_mma.h"
 #include "ws_mask.h"
 class ptx_recognizer;
 typedef void *yyscan_t;
@@ -65,24 +65,22 @@ unsigned tcgen05_read_scale_input_d(const ptx_instruction *inst,
   return shift;
 }
 
-static void tcgen05_mma_mixed_ptx(const ptx_instruction *inst,
-                                  ptx_thread_info *thread) {
+static void tcgen05_mma_scaled_ptx(const ptx_instruction *inst,
+                                   ptx_thread_info *thread, bool compact) {
   tcgen05_shared_reads shared_reads;
   assert(inst->get_num_operands() == 7);
   assert(tcgen05_has_option(inst, TCGEN05_BLOCK_SCALE_OPTION));
   assert(!tcgen05_has_option(inst, TCGEN05_BLOCK16_OPTION) &&
-         !tcgen05_has_option(inst, TCGEN05_SCALE_VEC_2X_OPTION) &&
          !tcgen05_has_option(inst, TCGEN05_SCALE_VEC_4X_OPTION));
+  assert(!tcgen05_has_option(inst, compact ? TCGEN05_SCALE_VEC_1X_OPTION
+                                           : TCGEN05_SCALE_VEC_2X_OPTION));
   assert(!inst->operand_lookup(1).is_memory_operand() &&
-         "MXF8F6F4 TMEM-A is not qualified yet");
+         "Block-scaled TMEM-A is not qualified yet");
   const unsigned group = tcgen05_cta_group(inst);
   const auto targets = tcgen05_ptx_targets(inst, thread);
-  const auto idesc = tcgen05_read_operand(inst, thread, 3).u32;
-  assert(tcgen05_blackwell_mixed_descriptor_supported(idesc, group) &&
-         "Unqualified Blackwell mixed MMA descriptor (requires dense K-major "
-         "K32)");
-  const auto desc = tcgen05_decode_mxf8f6f4_mma_descriptor(idesc, group);
-  const unsigned local_m = desc.m / group, local_n = desc.n / group;
+  const auto desc = tcgen05_decode_scaled_descriptor(
+      tcgen05_read_operand(inst, thread, 3).u32, group, compact);
+  const unsigned local_m = desc.m / group;
   const bool folded = group == 2 && desc.m == 128;
   auto scope = [&](unsigned rank) {
     return tcgen05_tmem_scope_t{targets[rank].sm_id, targets[rank].cta_slot,
@@ -93,17 +91,17 @@ static void tcgen05_mma_mixed_ptx(const ptx_instruction *inst,
       tcgen05_eval_address(inst->operand_lookup(0), thread);
   const uint32_t sfa = tcgen05_eval_address(inst->operand_lookup(4), thread);
   const uint32_t sfb = tcgen05_eval_address(inst->operand_lookup(5), thread);
+  assert(!(destination >> 16) && !(sfa >> 16) && !(sfb >> 16));
   const bool accumulate =
       tcgen05_read_enable_input_d(inst->operand_lookup(6), thread);
-  auto read_input = [&](unsigned operand, unsigned rows, uint8_t format,
-                        unsigned rank) {
+  auto read_input = [&](unsigned operand, unsigned rows, uint8_t format) {
     shared_reads.begin_operand();
     const auto sd = tcgen05_decode_mma_shared_descriptor(
         tcgen05_read_u64_operand(inst, thread, operand).u64);
-    std::vector<uint8_t> values(rows * desc.k);
-    const bool ok = tcgen05_gather_mixed_partition(
-        sd, rows, desc.k, format, false, 0, values,
-        [&](unsigned, uint32_t address, void *dst, unsigned bytes) {
+    std::vector<uint8_t> values;
+    const bool ok = tcgen05_gather_scaled(
+        sd, rows, desc.k, group, format, compact, values,
+        [&](unsigned rank, uint32_t address, void *dst, unsigned bytes) {
           shared_reads.add(address, bytes, rank);
           targets[rank].smem->read(address, bytes, dst);
           return true;
@@ -111,15 +109,13 @@ static void tcgen05_mma_mixed_ptx(const ptx_instruction *inst,
     assert(ok);
     return values;
   };
-  std::vector<uint8_t> a, b, sa;
+  const auto a = read_input(1, desc.m, desc.a_type);
+  const auto b = read_input(2, desc.n, desc.b_type);
+  std::vector<uint8_t> sa;
   std::vector<uint32_t> input;
   for (unsigned rank = 0; rank < group; ++rank) {
-    const auto ap = read_input(1, local_m, desc.a_type, rank);
-    const auto bp = read_input(2, local_n, desc.b_type, rank);
-    const auto sp = manager.read_mxf4_scale_matrix(scope(rank), sfa, local_m, 1,
-                                                   desc.a_scale_factor_id);
-    a.insert(a.end(), ap.begin(), ap.end());
-    b.insert(b.end(), bp.begin(), bp.end());
+    const auto sp = manager.read_mxf4_scale_matrix(
+        scope(rank), sfa, local_m, desc.k / 32, desc.a_scale_factor_id);
     sa.insert(sa.end(), sp.begin(), sp.end());
     if (accumulate) {
       const auto dp = manager.read_accumulator(scope(rank), destination,
@@ -127,10 +123,11 @@ static void tcgen05_mma_mixed_ptx(const ptx_instruction *inst,
       input.insert(input.end(), dp.begin(), dp.end());
     }
   }
-  const auto sb = manager.read_mxf4_scale_matrix(scope(0), sfb, desc.n, 1,
-                                                 desc.b_scale_factor_id);
+  // SFB is a replicated full-N image, not a concatenation of two N/2 prefixes.
+  const auto sb = manager.read_mxf4_scale_matrix(
+      scope(0), sfb, desc.n, desc.k / 32, desc.b_scale_factor_id);
   const auto output =
-      tcgen05_mma_mxf8f6f4_compute_words(desc, a, b, sa, sb, input, accumulate);
+      tcgen05_scaled_compute(desc, compact, a, b, sa, sb, input, accumulate);
   for (unsigned rank = 0; rank < group; ++rank) {
     const auto begin = output.begin() + rank * local_m * desc.n;
     manager.write_accumulator(
@@ -140,65 +137,8 @@ static void tcgen05_mma_mixed_ptx(const ptx_instruction *inst,
   }
   inst_t::tcgen05_dyn_info_t timing;
   timing.mma_work = 2ull * desc.m * desc.n * desc.k;
-  timing.mma = tcgen05_metadata(tcgen05_mma_kind::mixed, desc, group);
-  tcgen05_account_shared(timing.mma, shared_reads.reads);
-  const_cast<ptx_instruction *>(inst)->set_tcgen05_dyn_info(
-      thread->get_laneid(), timing);
-}
-
-// Compact FP4 block32 uses the same descriptor, scale layout, addressing and
-// numerical backend as native UTCOMMA. SM107 and CTA2 stay separately gated.
-static void tcgen05_mma_mxf4_ptx(const ptx_instruction *inst,
-                                 ptx_thread_info *thread) {
-  tcgen05_shared_reads shared_reads;
-  tcgen05_assert_cta_group1(inst);
-  assert(inst->get_num_operands() == 7 &&
-         tcgen05_has_option(inst, TCGEN05_BLOCK_SCALE_OPTION));
-  // On Blackwell compact MXFP4, omitted scale size, block32 and
-  // scale_vec::2X select the same two scales per K64 instruction.
-  assert(!tcgen05_has_option(inst, TCGEN05_BLOCK16_OPTION) &&
-         !tcgen05_has_option(inst, TCGEN05_SCALE_VEC_1X_OPTION) &&
-         !tcgen05_has_option(inst, TCGEN05_SCALE_VEC_4X_OPTION));
-  assert(!inst->operand_lookup(1).is_memory_operand());
-  const auto desc = tcgen05_decode_mxf4_mma_descriptor(
-      tcgen05_read_operand(inst, thread, 3).u32, 1);
-  const auto scope = tcgen05_tmem_scope(inst, thread);
-  auto &manager = thread->get_gpu()->get_tcgen05_tmem_manager();
-  const uint32_t dst = tcgen05_eval_address(inst->operand_lookup(0), thread);
-  const uint32_t sa = tcgen05_eval_address(inst->operand_lookup(4), thread);
-  const uint32_t sb = tcgen05_eval_address(inst->operand_lookup(5), thread);
-  assert(!(dst >> 16) && !(sa >> 16) && !(sb >> 16));
-  const bool accumulate =
-      tcgen05_read_enable_input_d(inst->operand_lookup(6), thread);
-  auto read = [&](unsigned operand, unsigned rows) {
-    shared_reads.begin_operand();
-    const auto sd = tcgen05_decode_mma_shared_descriptor(
-        tcgen05_read_u64_operand(inst, thread, operand).u64);
-    std::vector<uint8_t> values;
-    const bool ok = tcgen05_gather_fp4(
-        sd, rows, desc.k, values,
-        [&](unsigned, uint32_t address, void *dst, unsigned bytes) {
-          shared_reads.add(address, bytes);
-          thread->m_shared_mem->read(address, bytes, dst);
-          return true;
-        });
-    assert(ok);
-    return values;
-  };
-  const auto a = read(1, desc.m), b = read(2, desc.n);
-  const auto scales_a = manager.read_mxf4_scale_matrix(
-      scope, sa, desc.m, desc.k / 32, desc.a_scale_factor_id);
-  const auto scales_b = manager.read_mxf4_scale_matrix(
-      scope, sb, desc.n, desc.k / 32, desc.b_scale_factor_id);
-  const auto input = accumulate
-                         ? manager.read_matrix_words(scope, dst, desc.m, desc.n)
-                         : std::vector<uint32_t>{};
-  const auto output = tcgen05_mma_mxf4_compute_words(
-      desc, a, b, scales_a, scales_b, 32, input, accumulate);
-  manager.write_matrix_words(scope, dst, output, desc.m, desc.n);
-  inst_t::tcgen05_dyn_info_t timing;
-  timing.mma_work = 2ull * desc.m * desc.n * desc.k;
-  timing.mma = tcgen05_metadata(tcgen05_mma_kind::fp4, desc);
+  timing.mma = tcgen05_metadata(
+      compact ? tcgen05_mma_kind::fp4 : tcgen05_mma_kind::mixed, desc, group);
   tcgen05_account_shared(timing.mma, shared_reads.reads);
   const_cast<ptx_instruction *>(inst)->set_tcgen05_dyn_info(
       thread->get_laneid(), timing);
@@ -221,7 +161,7 @@ void handle_tcgen05_mma_inst(const ptx_instruction *pI,
     return;
   }
   if (tcgen05_has_option(pI, TCGEN05_KIND_MXF8F6F4_OPTION)) {
-    tcgen05_mma_mixed_ptx(pI, thread);
+    tcgen05_mma_scaled_ptx(pI, thread, false);
     return;
   }
   if (tcgen05_has_option(pI, TCGEN05_KIND_TF32_OPTION)) {
@@ -229,7 +169,7 @@ void handle_tcgen05_mma_inst(const ptx_instruction *pI,
     return;
   }
   if (tcgen05_has_option(pI, TCGEN05_KIND_MXF4_OPTION)) {
-    tcgen05_mma_mxf4_ptx(pI, thread);
+    tcgen05_mma_scaled_ptx(pI, thread, true);
     return;
   }
   assert(tcgen05_has_option(pI, TCGEN05_KIND_F16_OPTION));

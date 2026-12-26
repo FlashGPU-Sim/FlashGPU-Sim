@@ -9,6 +9,7 @@ void register_tcgen_mma_semantics(frontend &target) {
   target.register_semantics("UTCQMMA", mixed_mma);
   target.register_semantics("UTCQMMA.2CTA", mixed_mma);
   target.register_semantics("UTCOMMA", fp4_mma);
+  target.register_semantics("UTCOMMA.2CTA", fp4_mma);
 }
 } // namespace functional_detail
 } // namespace sass

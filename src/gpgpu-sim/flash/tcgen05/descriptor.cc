@@ -202,6 +202,19 @@ bool tcgen05_mxf8f6f4_format_supported(uint8_t format) {
   }
 }
 
+bool tcgen05_blackwell_fp4_descriptor_supported(uint32_t idesc,
+                                                unsigned group) {
+  // Compact dense E2M1 K64, UE8M0 block32. K96/K128 are not SM100 forms.
+  constexpr uint32_t unsupported =
+      (1u << 31) | (7u << 24) | (3u << 15) | (1u << 12) | (1u << 6) | 0xfu;
+  return !(idesc & unsupported) && (idesc & (1u << 23)) &&
+         ((idesc >> 7) & 7) == TCGEN05_MXF4_FORMAT_E2M1 &&
+         ((idesc >> 10) & 3) == TCGEN05_MXF4_FORMAT_E2M1 &&
+         !((idesc >> 29) & 1) && !((idesc >> 4) & 1) &&
+         tcgen05_mxf4_dense_shape_supported(
+             ((idesc >> 27) & 3) * 128, ((idesc >> 17) & 63) * 8, 64, group);
+}
+
 bool tcgen05_blackwell_mixed_descriptor_supported(uint32_t idesc,
                                                   unsigned group) {
   // This is the execution subset, not the full ISA decoder below. Both

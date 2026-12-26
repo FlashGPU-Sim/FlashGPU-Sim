@@ -27,8 +27,16 @@ Rubin-only forms remain outside this change.
   layout backend, including TF32 shared A/B and TMEM A with transposed B.
 - Paired FP6/FP4 folded/full layouts, masks, accumulation and different A/B
   formats. The oracle distinguishes peer CTAs, clusters and physical A halves.
-  New targeted gates pass 6 tests/21 launches and 4 tests/16 launches per
-  frontend. The expanded full suites also cover paired TF32 transpose.
+  The expanded full gates pass 41 tests/103 launches (MMA) and 17 tests/51
+  launches (paired) per frontend, including paired TF32 transpose.
+
+- Compact FP4 K64/block32 paired shared-A, M128 folded and M256 full layouts,
+  two accumulated MMAs and nonzero scale selectors. Distinct peer/cluster signs
+  and per-K-block factors check SFA ownership and the full replicated SFB image.
+  Both frontends now use the common scaled descriptor, packing and arithmetic
+  path. New compact pairs pass 2 tests/4 launches per frontend; existing
+  single-CTA scaled cases pass 4 tests/9 launches. The old runtime rejects the
+  exact new binary through both frontends. Compact TMEM-A remains separate.
 
 Both frontends share arithmetic and layout code. Timed launches test the
 functional and resource-metadata paths together. Acceptance gates use the same
@@ -39,7 +47,7 @@ its cycle totals are not B200 calibration data.
 ## Work still in progress
 
 Mixed-format block-scaled TMEM-A and transpose,
-paired compact FP4, NVFP4/block16, integer/sparse MMA, remaining WS shapes/types,
+NVFP4/block16, integer/sparse MMA, remaining WS shapes/types,
 A collectors/fused ashift, descriptor modes and transfer cross-products are
 tracked separately. A form accepted by `ptxas` is not necessarily executed by
 the simulator. `tests/native/tcgen05_isa/compile_forms.py` makes this distinction
