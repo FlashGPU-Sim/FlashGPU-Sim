@@ -7,7 +7,7 @@
 
 namespace {
 template <bool Mixed, unsigned Compact = 0, unsigned Issuer = 0,
-          unsigned ScaleSyntax = 0>
+          unsigned ScaleSyntax = 0, unsigned NvMode = 0, bool TmemA = false>
 __global__ void mma_commit(float *out) {
   __shared__ __align__(16) unsigned short a[128 * 16], b[8 * 16];
   __shared__ __align__(8) unsigned long long barrier;
@@ -27,7 +27,18 @@ __global__ void mma_commit(float *out) {
   __syncthreads();
   if constexpr (Mixed) {
     const unsigned address = tmem + ((t / 32) << 21);
-    const unsigned scale = Compact ? 0x7f807d7f : 0x7f7f7f7f;
+    if constexpr (TmemA) {
+      static_assert(Compact, "This fixture uses compact FP4 TMEM packing");
+      const unsigned value = 0x22222222u;
+      asm volatile(
+          "tcgen05.st.sync.aligned.32x32b.x8.b32 [%0],"
+          "{%1,%1,%1,%1,%1,%1,%1,%1};" ::"r"(address + 24),
+          "r"(value)
+          : "memory");
+    }
+    const unsigned scale = NvMode == 2 ? 0x403c3438
+                           : Compact   ? 0x7f807d7f
+                                       : 0x7f7f7f7f;
     asm volatile(
         "tcgen05.st.sync.aligned.32x32b.x4.b32 [%0],{%1,%1,%1,%1};" ::"r"(
             address + 16),
@@ -41,6 +52,7 @@ __global__ void mma_commit(float *out) {
     asm volatile("tcgen05.wait::st.sync.aligned;" ::: "memory");
     __syncthreads();
   }
+  asm volatile("tcgen05.fence::after_thread_sync;" ::: "memory");
   asm volatile("fence.proxy.async.shared::cta;" ::: "memory");
   if (t == Issuer) {
     // Canonical interleaved K-major, 16-byte atoms, eight rows per atom.
@@ -50,34 +62,47 @@ __global__ void mma_commit(float *out) {
                                   (8ull << 16) | (16ull << 32) | (1ull << 46);
     if constexpr (Compact) {
       const unsigned id = Compact == 2 ? 2 : 0;
-      const unsigned desc = (1u << 27) | (1u << 23) | (1u << 17) | (1u << 7) |
-                            (1u << 10) | (id << 29) | (id << 4);
-#define COMPACT_MMA(SUFFIX)                                                 \
-      asm volatile(                                                        \
-          "{ .reg .pred p; mov.pred p,0; "                                  \
-          "tcgen05.mma.cta_group::1.kind::mxf4.block_scale" SUFFIX          \
-          " [%0],%1,%2,%3,[%4],[%5],p; mov.pred p,1; "                      \
-          "tcgen05.mma.cta_group::1.kind::mxf4.block_scale" SUFFIX          \
-          " [%0],%1,%2,%3,[%4],[%5],p; }" ::"r"(tmem),                     \
-          "l"(ad), "l"(bd), "r"(desc), "r"(tmem + 16), "r"(tmem + 20)    \
-          : "memory")
-      if constexpr (ScaleSyntax == 1) {
-        COMPACT_MMA("");
+      const unsigned desc = (1u << 27) | (unsigned(NvMode != 2) << 23) |
+                            (1u << 17) | (1u << 7) | (1u << 10) | (id << 29) |
+                            (id << 4);
+#define COMPACT_MMA(A, C, V, KIND, SUFFIX)                                    \
+  asm volatile(                                                               \
+      "{ .reg .pred p; mov.pred p,0; "                                        \
+      "tcgen05.mma.cta_group::1.kind::" KIND ".block_scale" SUFFIX " [%0]," A \
+      ",%2,%3,[%4],[%5],p; mov.pred p,1; "                                    \
+      "tcgen05.mma.cta_group::1.kind::" KIND ".block_scale" SUFFIX " [%0]," A \
+      ",%2,%3,[%4],[%5],p; }" ::"r"(tmem),                                    \
+      C(V), "l"(bd), "r"(desc), "r"(tmem + 16), "r"(tmem + 20)                \
+      : "memory")
+#define COMPACT_SOURCE(KIND, SUFFIX)                   \
+  if constexpr (TmemA) {                               \
+    COMPACT_MMA("[%1]", "r", tmem + 24, KIND, SUFFIX); \
+  } else {                                             \
+    COMPACT_MMA("%1", "l", ad, KIND, SUFFIX);          \
+  }
+      if constexpr (NvMode == 1 || NvMode == 2) {
+        COMPACT_SOURCE("mxf4nvf4", ".block16");
+      } else if constexpr (NvMode == 3) {
+        COMPACT_SOURCE("mxf4nvf4", ".block32");
+      } else if constexpr (ScaleSyntax == 1) {
+        COMPACT_SOURCE("mxf4", "");
       } else if constexpr (ScaleSyntax == 2) {
-        COMPACT_MMA(".scale_vec::2X");
+        COMPACT_SOURCE("mxf4", ".scale_vec::2X");
       } else {
-        COMPACT_MMA(".block32");
+        COMPACT_SOURCE("mxf4", ".block32");
       }
+
+#undef COMPACT_SOURCE
 #undef COMPACT_MMA
     } else if constexpr (Mixed) {
       const unsigned desc = (1u << 27) | (1u << 23) | (1u << 17) | (5u << 7);
-#define MIXED_MMA(SUFFIX)                                                   \
-      asm volatile(                                                        \
-          "{ .reg .pred p; mov.pred p,0; "                                  \
-          "tcgen05.mma.cta_group::1.kind::mxf8f6f4.block_scale" SUFFIX      \
-          " [%0],%1,%2,%3,[%4],[%5],p; }" ::"r"(tmem),                     \
-          "l"(ad), "l"(bd), "r"(desc), "r"(tmem + 16), "r"(tmem + 20)    \
-          : "memory")
+#define MIXED_MMA(SUFFIX)                                          \
+  asm volatile(                                                    \
+      "{ .reg .pred p; mov.pred p,0; "                             \
+      "tcgen05.mma.cta_group::1.kind::mxf8f6f4.block_scale" SUFFIX \
+      " [%0],%1,%2,%3,[%4],[%5],p; }" ::"r"(tmem),                 \
+      "l"(ad), "l"(bd), "r"(desc), "r"(tmem + 16), "r"(tmem + 20)  \
+      : "memory")
       if constexpr (ScaleSyntax == 1) {
         MIXED_MMA(".block32");
       } else if constexpr (ScaleSyntax == 2) {
@@ -191,8 +216,9 @@ void check_scale_alias(float *device) {
   mma_commit<true, Compact, 0, Syntax><<<1, 128>>>(device);
   ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
   std::vector<float> out(128 * 8);
-  ASSERT_EQ(cudaMemcpy(out.data(), device, out.size() * 4, cudaMemcpyDeviceToHost),
-            cudaSuccess);
+  ASSERT_EQ(
+      cudaMemcpy(out.data(), device, out.size() * 4, cudaMemcpyDeviceToHost),
+      cudaSuccess);
   const float expected = Compact == 2 ? 640.0f : Compact == 1 ? 136.0f : 32.0f;
   for (unsigned i = 0; i < out.size(); ++i)
     EXPECT_EQ(out[i], expected) << Compact << ':' << Syntax << ':' << i;
@@ -318,4 +344,36 @@ TEST(Tcgen05Mma, Tf32TmemOperandsAndPartitionLayout) {
   ASSERT_EQ(cudaFree(dst), cudaSuccess);
 }
 
+}  // namespace
+
+namespace {
+template <unsigned Mode, bool TmemA = false>
+void check_nvfp4_single() {
+  float *device = nullptr;
+  std::vector<float> result(128 * 8);
+  ASSERT_EQ(cudaMalloc(&device, result.size() * 4), cudaSuccess);
+  mma_commit<true, 1, 0, 0, Mode, TmemA><<<1, 128>>>(device);
+  ASSERT_EQ(cudaGetLastError(), cudaSuccess);
+  ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+  ASSERT_EQ(cudaMemcpy(result.data(), device, result.size() * 4,
+                       cudaMemcpyDeviceToHost),
+            cudaSuccess);
+  // A=1, B=2, two MMAs; each block16 contributes 64 * scale^2.
+  const float expected = Mode == 1 ? 388.0f : Mode == 2 ? 500.0f : 136.0f;
+  for (unsigned i = 0; i < result.size(); ++i)
+    ASSERT_EQ(result[i], expected) << i;
+  EXPECT_EQ(cudaFree(device), cudaSuccess);
+}
+TEST(Tcgen05Nvfp4, SingleUE8M0Block16) {
+  check_nvfp4_single<1>();
+  check_nvfp4_single<1, true>();
+}
+TEST(Tcgen05Nvfp4, SingleUE4M3Block16) {
+  check_nvfp4_single<2>();
+  check_nvfp4_single<2, true>();
+}
+TEST(Tcgen05Nvfp4, SingleUE8M0Block32) {
+  check_nvfp4_single<3>();
+  check_nvfp4_single<3, true>();
+}
 }  // namespace

@@ -914,3 +914,51 @@ TEST(Tcgen05Mma, MixedPaddedTransposeAllowsEverySmallFloatFormat) {
     EXPECT_EQ(d.k, 32u);
   }
 }
+
+TEST(Tcgen05Mma, Nvfp4ScaleFormatAndBlockSizeBoundaries) {
+  for (unsigned group : {1u, 2u}) {
+    const uint32_t raw = (1u << 27) | (4u << 17) | (1u << 7) | (1u << 10);
+    for (unsigned format : {0u, 1u}) {
+      const uint32_t d = raw | (format << 23);
+      EXPECT_TRUE(tcgen05_blackwell_fp4_descriptor_supported(d, group, 16));
+      EXPECT_EQ(tcgen05_blackwell_fp4_descriptor_supported(d, group, 32),
+                format == 1);
+      EXPECT_FALSE(tcgen05_blackwell_fp4_descriptor_supported(d, group, 8));
+      EXPECT_FALSE(tcgen05_blackwell_fp4_descriptor_supported(d | (2u << 29),
+                                                              group, 16));
+      EXPECT_FALSE(
+          tcgen05_blackwell_fp4_descriptor_supported(d | (2u << 4), group, 16));
+      for (unsigned bit : {2u, 3u, 12u, 24u, 26u, 31u})
+        EXPECT_FALSE(tcgen05_blackwell_fp4_descriptor_supported(d | (1u << bit),
+                                                                group, 16));
+      const auto desc = tcgen05_decode_mxf4_mma_descriptor(d, group, false, 16);
+      EXPECT_EQ(desc.scale_block_size, 16u);
+      EXPECT_EQ(desc.scale_format, format);
+      EXPECT_EQ(tcgen05_metadata(tcgen05_mma_kind::fp4, desc, group).profile,
+                tcgen05_native_profile::unknown);
+    }
+  }
+}
+TEST(Tcgen05Mma, UnsignedE4M3ScalesIncludingSubnormalAndNan) {
+  EXPECT_EQ(tcgen05_ue4m3_to_f32(0), 0.0f);
+  EXPECT_EQ(tcgen05_ue4m3_to_f32(1), 1.0f / 512);
+  EXPECT_EQ(tcgen05_ue4m3_to_f32(7), 7.0f / 512);
+  EXPECT_EQ(tcgen05_ue4m3_to_f32(8), 1.0f / 64);
+  EXPECT_EQ(tcgen05_ue4m3_to_f32(0x38), 1.0f);
+  EXPECT_EQ(tcgen05_ue4m3_to_f32(0x3c), 1.5f);
+  EXPECT_EQ(tcgen05_ue4m3_to_f32(0x7e), 448.0f);
+  EXPECT_TRUE(std::isnan(tcgen05_ue4m3_to_f32(0x7f)));
+}
+TEST(Tcgen05Mma, Nvfp4FourIndependentScaleBlocksAndAccumulate) {
+  const auto d = tcgen05_decode_mxf4_mma_descriptor(
+      (1u << 27) | (1u << 17) | (1u << 7) | (1u << 10), 1, false, 16);
+  std::vector<uint8_t> a(128 * 64, 2), b(8 * 64, 4), sa(128 * 4), sb(8 * 4);
+  const uint8_t av[4] = {0x38, 0x3c, 0x30, 0x40};
+  const uint8_t bv[4] = {0x34, 0x38, 0x40, 0x30};
+  for (unsigned i = 0; i < sa.size(); ++i) sa[i] = av[i % 4];
+  for (unsigned i = 0; i < sb.size(); ++i) sb[i] = bv[i % 4];
+  std::vector<uint32_t> input(128 * 8, tcgen05_f32_to_bits(3.0f));
+  const auto out =
+      tcgen05_mma_mxf4_compute_words(d, a, b, sa, sb, 16, input, true);
+  for (auto value : out) EXPECT_EQ(tcgen05_bits_to_f32(value), 139.0f);
+}

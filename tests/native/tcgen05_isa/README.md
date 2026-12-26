@@ -32,3 +32,12 @@ cannot count as a pass. Reports, raw outputs, clocks and hashes stay separate.
 collector covers correctness and full counters; the final isolated timing and
 competition probes remain separate work. No application-clock change or
 shutdown command is issued.
+
+The NVFP4 execution matrix uses `Tcgen05Nvfp4.*` and
+`Tcgen05Nvfp4Pair.*`: single/paired CTA, shared/TMEM A, block16 with UE8M0
+or UE4M3, and block32 with UE8M0 (including equivalent scale-vector syntax
+and nonzero scale selectors). Block16 consumes four scale bytes from ID0.
+Blackwell does **not** support UE4M3 + block32, UE5M3, or the 128-lane SFA
+layout; those are explicitly excluded even if the generic opcode compiles.
+The new block16 forms have no measured recurrence profile and must not use
+the existing block32 calibration as evidence of timing accuracy.

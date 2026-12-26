@@ -5,8 +5,9 @@ namespace sass {
 namespace functional_detail {
 static step_result scaled_mma(const instruction &inst, warp_state &state,
                               execution_context &context, bool compact) {
-  const unsigned group =
-      (inst.opcode == "UTCQMMA.2CTA" || inst.opcode == "UTCOMMA.2CTA") ? 2 : 1;
+  const unsigned group = inst.opcode.find(".2CTA") != std::string::npos ? 2 : 1;
+  const unsigned block_size =
+      inst.opcode.find(".4X") != std::string::npos ? 16 : 32;
   if (inst.operands.size() != 7 || !context.cta || !context.memory)
     return unsupported(inst,
                        "scaled MMA requires seven operands and CTA memory");
@@ -36,9 +37,10 @@ static step_result scaled_mma(const instruction &inst, warp_state &state,
   if (state.read_uniform_register(metadata.index) != 0)
     return unsupported(inst, "sparse block-scaled metadata is not supported");
   const uint32_t idesc = state.read_uniform_register(dr.index);
-  if (!tcgen05_scaled_descriptor_supported(idesc, group, compact))
-    return unsupported(inst, "unqualified dense block32 descriptor");
-  const auto desc = tcgen05_decode_scaled_descriptor(idesc, group, compact);
+  if (!tcgen05_scaled_descriptor_supported(idesc, group, compact, block_size))
+    return unsupported(inst, "unqualified dense block-scaled descriptor");
+  const auto desc =
+      tcgen05_decode_scaled_descriptor(idesc, group, compact, block_size);
   const unsigned m = desc.m, n = desc.n, mma_k = desc.k;
   tcgen05_shared_descriptor_t ad, bd;
   if ((!tmem_a &&
@@ -104,13 +106,13 @@ static step_result scaled_mma(const instruction &inst, warp_state &state,
   std::vector<uint8_t> sa;
   for (unsigned rank = 0; rank < group; ++rank) {
     const auto part = tmem[rank]->memory.read_mxf4_scale_matrix(
-        {0, 0}, sfa, local_m, mma_k / 32, desc.a_scale_factor_id);
+        {0, 0}, sfa, local_m, mma_k / block_size, desc.a_scale_factor_id);
     sa.insert(sa.end(), part.begin(), part.end());
   }
   // The existing qualified 2x1SM layout replicates the complete SFB image;
   // it must not concatenate the lower N/2 scales from both replicas.
   const auto sb = tmem[0]->memory.read_mxf4_scale_matrix(
-      {0, 0}, sfb, n, mma_k / 32, desc.b_scale_factor_id);
+      {0, 0}, sfb, n, mma_k / block_size, desc.b_scale_factor_id);
 
   const auto &predicate = inst.operands[6];
   const bool accumulate =

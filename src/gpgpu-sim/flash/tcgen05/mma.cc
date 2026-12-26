@@ -114,6 +114,12 @@ float tcgen05_ue8m0_to_f32(uint8_t ue8m0) {
   return std::ldexp(1.0f, static_cast<int>(ue8m0) - 127);
 }
 
+float tcgen05_ue4m3_to_f32(uint8_t value) {
+  // PTX UE4M3 is seven bits, padded with a zero MSB; NaN is 0x7f.
+  assert((value & 0x80) == 0);
+  return narrow_float_to_f32(value, 4, 3, false, true);
+}
+
 // Round to nearest, ties to even, including subnormals, NaNs and overflow.
 uint16_t tcgen05_f32_to_f16(float f32) {
   const uint32_t bits = tcgen05_f32_to_bits(f32);
@@ -232,10 +238,14 @@ std::vector<uint32_t> tcgen05_mma_mxf4_compute_words(
   assert(desc.a_type == TCGEN05_MXF4_FORMAT_E2M1 &&
          desc.b_type == TCGEN05_MXF4_FORMAT_E2M1 &&
          "Only E2M1 TCGen05 MXFP4 inputs are supported");
-  assert(desc.scale_format == TCGEN05_SCALE_FORMAT_UE8M0 &&
-         "Only UE8M0 TCGen05 MXFP4 scale factors are supported");
-  assert(scale_vector_size == 32 &&
-         "TCGen05 MXFP4 block32 requires 32-element scale vectors");
+  assert((desc.scale_format == TCGEN05_SCALE_FORMAT_UE8M0 ||
+          desc.scale_format == TCGEN05_SCALE_FORMAT_UE4M3) &&
+         "Unsupported FP4 scale format");
+  assert((scale_vector_size == 32 || scale_vector_size == 16) &&
+         "Compact FP4 requires block16 or block32 scales");
+  const auto scale_to_f32 = desc.scale_format == TCGEN05_SCALE_FORMAT_UE4M3
+                                ? tcgen05_ue4m3_to_f32
+                                : tcgen05_ue8m0_to_f32;
   assert(desc.k % scale_vector_size == 0 &&
          "TCGen05 MXFP4 K must be divisible by the scale vector size");
   assert(a.size() == desc.m * desc.k &&
@@ -264,10 +274,8 @@ std::vector<uint32_t> tcgen05_mma_mxf4_compute_words(
           a_value = -a_value;
         if (desc.negate_b)
           b_value = -b_value;
-        a_value *=
-            tcgen05_ue8m0_to_f32(scale_a[row * scales_per_row + scale_k]);
-        b_value *=
-            tcgen05_ue8m0_to_f32(scale_b[col * scales_per_row + scale_k]);
+        a_value *= scale_to_f32(scale_a[row * scales_per_row + scale_k]);
+        b_value *= scale_to_f32(scale_b[col * scales_per_row + scale_k]);
         sum += a_value * b_value;
       }
       output[row * desc.n + col] = tcgen05_f32_to_bits(sum);

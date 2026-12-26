@@ -5,8 +5,13 @@
 namespace {
 // Compact K64 uses 32 bytes per row, with no per-16-element shared padding.
 // Peer CTAs own separate M/N partitions; SFB is replicated as a full-N image.
-template <unsigned M, unsigned N, unsigned Selector, bool TmemA = false>
+template <unsigned M, unsigned N, unsigned Selector, bool TmemA = false,
+          unsigned NvMode = 0>
 __global__ __cluster_dims__(2, 1, 1) void compact_pair(float *out) {
+  constexpr unsigned Allocation = NvMode ? 512 : 256;
+  constexpr unsigned ABase = NvMode ? 256 : 64;
+  constexpr unsigned SfaBase = NvMode ? 384 : 128;
+  constexpr unsigned SfbBase = SfaBase + 4;
   __shared__ __align__(16) unsigned a[M / 2 * 8], b[N / 2 * 8];
   __shared__ __align__(8) unsigned long long barrier;
   __shared__ unsigned tmem;
@@ -29,8 +34,9 @@ __global__ __cluster_dims__(2, 1, 1) void compact_pair(float *out) {
     asm volatile("mbarrier.init.shared::cta.b64 [%0],1;" ::"r"(bp) : "memory");
   if (t < 32)
     asm volatile(
-        "tcgen05.alloc.cta_group::2.sync.aligned.shared::cta.b32 [%0],256;" ::
-            "r"((unsigned)__cvta_generic_to_shared(&tmem))
+        "tcgen05.alloc.cta_group::2.sync.aligned.shared::cta.b32 [%0],%1;" ::
+            "r"((unsigned)__cvta_generic_to_shared(&tmem)),
+        "n"(Allocation)
         : "memory");
   __syncthreads();
   if constexpr (TmemA) {
@@ -40,22 +46,25 @@ __global__ __cluster_dims__(2, 1, 1) void compact_pair(float *out) {
           ((t + blockIdx.x / 2 + (M == 128 ? t / 64 : 0)) % 2 ? 8 : 0);
       const unsigned word = nibble * 0x11111111u;
       asm volatile("tcgen05.st.sync.aligned.32x32b.x1.b32 [%0],{%1};" ::"r"(
-                       tmem + 64 + col),
+                       tmem + ABase + col),
                    "r"(word)
                    : "memory");
     }
   }
-  for (unsigned col = 0; col < 4; ++col) {
+  for (unsigned col = 0; col < (N > 128 ? N / 32 : 4); ++col) {
     const unsigned logical_row = t % 32 + col * 32;
     const unsigned half = logical_row >= N / 2;
-    const unsigned sa = 0x7f7e807fu + rank * 0x01010101u;
-    const unsigned sb = 0x7f807d7fu + half * 0x01010101u;
+    const unsigned sa = NvMode == 2 ? 0x38303c38u + rank * 0x08080808u
+                                    : 0x7f7e807fu + rank * 0x01010101u;
+    const unsigned sb = NvMode == 2 ? 0x38403438u + half * 0x08080808u
+                                    : 0x7f807d7fu + half * 0x01010101u;
+    if (col < 4)
+      asm volatile("tcgen05.st.sync.aligned.32x32b.x1.b32 [%0],{%1};" ::"r"(
+                       tmem + SfaBase + col),
+                   "r"(sa)
+                   : "memory");
     asm volatile("tcgen05.st.sync.aligned.32x32b.x1.b32 [%0],{%1};" ::"r"(
-                     tmem + 128 + col),
-                 "r"(sa)
-                 : "memory");
-    asm volatile("tcgen05.st.sync.aligned.32x32b.x1.b32 [%0],{%1};" ::"r"(
-                     tmem + 132 + col),
+                     tmem + SfbBase + col),
                  "r"(sb)
                  : "memory");
   }
@@ -71,24 +80,33 @@ __global__ __cluster_dims__(2, 1, 1) void compact_pair(float *out) {
                                   (8ull << 16) | (16ull << 32) | (1ull << 46);
     const unsigned long long bd = ((unsigned)__cvta_generic_to_shared(b) >> 4) |
                                   (8ull << 16) | (16ull << 32) | (1ull << 46);
-    const unsigned desc = ((M / 128) << 27) | ((N / 8) << 17) | (1u << 23) |
-                          (1u << 7) | (1u << 10) | (Selector << 29) |
-                          (Selector << 4);
-#define COMPACT_PAIR_MMA(A, C, V)                                             \
+    const unsigned desc = ((M / 128) << 27) | ((N / 8) << 17) |
+                          (unsigned(NvMode != 2) << 23) | (1u << 7) |
+                          (1u << 10) | (Selector << 29) | (Selector << 4);
+#define COMPACT_PAIR_MMA(A, C, V, KIND, BLOCK, ALIAS)                         \
   asm volatile(                                                               \
       "{ .reg .pred p; mov.pred p,0; "                                        \
-      "tcgen05.mma.cta_group::2.kind::mxf4.block_scale.block32 [%0]," A       \
+      "tcgen05.mma.cta_group::2.kind::" KIND ".block_scale." BLOCK " [%0]," A \
       ",%2,%3,[%4],[%5],p; "                                                  \
       "mov.pred p,1; "                                                        \
-      "tcgen05.mma.cta_group::2.kind::mxf4.block_scale.scale_vec::2X [%0]," A \
+      "tcgen05.mma.cta_group::2.kind::" KIND ".block_scale." ALIAS " [%0]," A \
       ",%2,%3,[%4],[%5],p; }" ::"r"(tmem),                                    \
-      C(V), "l"(bd), "r"(desc), "r"(tmem + 128), "r"(tmem + 132)              \
+      C(V), "l"(bd), "r"(desc), "r"(tmem + SfaBase), "r"(tmem + SfbBase)      \
       : "memory")
-    if constexpr (TmemA) {
-      COMPACT_PAIR_MMA("[%1]", "r", tmem + 64);
+#define COMPACT_PAIR_SOURCE(KIND, BLOCK, ALIAS)                      \
+  if constexpr (TmemA) {                                             \
+    COMPACT_PAIR_MMA("[%1]", "r", tmem + ABase, KIND, BLOCK, ALIAS); \
+  } else {                                                           \
+    COMPACT_PAIR_MMA("%1", "l", ad, KIND, BLOCK, ALIAS);             \
+  }
+    if constexpr (NvMode == 1 || NvMode == 2) {
+      COMPACT_PAIR_SOURCE("mxf4nvf4", "block16", "scale_vec::4X");
+    } else if constexpr (NvMode == 3) {
+      COMPACT_PAIR_SOURCE("mxf4nvf4", "block32", "scale_vec::2X");
     } else {
-      COMPACT_PAIR_MMA("%1", "l", ad);
+      COMPACT_PAIR_SOURCE("mxf4", "block32", "scale_vec::2X");
     }
+#undef COMPACT_PAIR_SOURCE
 #undef COMPACT_PAIR_MMA
     asm volatile(
         "tcgen05.commit.cta_group::2.mbarrier::arrive::one.shared::cluster."
@@ -119,11 +137,13 @@ __global__ __cluster_dims__(2, 1, 1) void compact_pair(float *out) {
     asm volatile("tcgen05.relinquish_alloc_permit.cta_group::2.sync.aligned;" ::
                      : "memory");
     asm volatile(
-        "tcgen05.dealloc.cta_group::2.sync.aligned.b32 %0,256;" ::"r"(tmem)
+        "tcgen05.dealloc.cta_group::2.sync.aligned.b32 %0,%1;" ::"r"(tmem),
+        "n"(Allocation)
         : "memory");
   }
 }
-template <unsigned M, unsigned N, unsigned Selector, bool TmemA = false>
+template <unsigned M, unsigned N, unsigned Selector, bool TmemA = false,
+          unsigned NvMode = 0>
 void check_compact_pair() {
   float *dst;
   ASSERT_EQ(cudaMalloc(&dst, 2 * M * N * 4), cudaSuccess);
@@ -135,7 +155,8 @@ void check_compact_pair() {
   attr.val.clusterDim = {2, 1, 1};
   cfg.attrs = &attr;
   cfg.numAttrs = 1;
-  ASSERT_EQ(cudaLaunchKernelEx(&cfg, compact_pair<M, N, Selector, TmemA>, dst),
+  ASSERT_EQ(cudaLaunchKernelEx(
+                &cfg, compact_pair<M, N, Selector, TmemA, NvMode>, dst),
             cudaSuccess);
   ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
   std::vector<float> values(2 * M * N);
@@ -148,8 +169,17 @@ void check_compact_pair() {
       // Two K32 blocks, independent UE8M0 scales, then two accumulated MMAs.
       const float sign =
           (row + row / M + (TmemA && M == 128 ? brank : 0)) % 2 ? -1.0f : 1.0f;
-      const float expected = 64.0f * (Selector ? 5 : 3) * (brank + 1) *
-                             (1u << (arank + brank)) * sign;
+      float expected = 64.0f * (Selector ? 5 : 3) * (brank + 1) *
+                       (1u << (arank + brank)) * sign;
+      if constexpr (NvMode == 1 || NvMode == 2) {
+        const float sa[4] = {1, NvMode == 2 ? 1.5f : 2, 0.5f, 1};
+        const float sb[4] = {1, NvMode == 2 ? 0.75f : 0.25f, 2, 1};
+        expected = 0;
+        for (unsigned block = 0; block < 4; ++block)
+          expected += 32.0f * (block < 2 ? 1 : 2) * (brank + 1) *
+                      (block < 2 ? 1 : 2) * sa[block] * sb[block];
+        expected *= (1u << (arank + brank)) * sign;
+      }
       ASSERT_EQ(values[row * N + col], expected)
           << M << ':' << N << ':' << row << ':' << col;
     }
@@ -172,3 +202,21 @@ TEST(Tcgen05ScaledPair, CompactFp4TmemNonzeroScaleSelectors) {
   check_compact_pair<256, 64, 2, true>();
 }
 }  // namespace
+
+TEST(Tcgen05Nvfp4Pair, SharedBlock16BothScaleTypes) {
+  check_compact_pair<128, 64, 0, false, 2>();
+  check_compact_pair<256, 32, 0, false, 1>();
+}
+TEST(Tcgen05Nvfp4Pair, TmemBlock16BothScaleTypes) {
+  check_compact_pair<128, 32, 0, true, 1>();
+  check_compact_pair<256, 64, 0, true, 2>();
+}
+TEST(Tcgen05Nvfp4Pair, Block32AliasesAndNonzeroSelectors) {
+  check_compact_pair<128, 32, 2, false, 3>();
+  check_compact_pair<256, 64, 2, true, 3>();
+}
+
+TEST(Tcgen05Nvfp4Pair, MaximumNFullAndFoldedLayouts) {
+  check_compact_pair<256, 256, 0, false, 2>();
+  check_compact_pair<128, 256, 0, true, 1>();
+}

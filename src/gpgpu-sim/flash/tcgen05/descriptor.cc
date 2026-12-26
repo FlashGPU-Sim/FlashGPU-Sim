@@ -202,12 +202,15 @@ bool tcgen05_mxf8f6f4_format_supported(uint8_t format) {
   }
 }
 
-bool tcgen05_blackwell_fp4_descriptor_supported(uint32_t idesc,
-                                                unsigned group) {
-  // Compact dense E2M1 K64, UE8M0 block32. K96/K128 are not SM100 forms.
+bool tcgen05_blackwell_fp4_descriptor_supported(uint32_t idesc, unsigned group,
+                                                unsigned block_size) {
+  // SM100 K64: UE8M0 block32/16, UE4M3 block16. K96/K128 are excluded.
+  if (block_size != 16 && block_size != 32)
+    return false;
   constexpr uint32_t unsupported =
       (1u << 31) | (7u << 24) | (3u << 15) | (1u << 12) | (1u << 6) | 0xfu;
-  return !(idesc & unsupported) && (idesc & (1u << 23)) &&
+  return !(idesc & unsupported) && (block_size == 16 || (idesc & (1u << 23))) &&
+         (block_size != 16 || ((idesc & ((3u << 29) | (3u << 4))) == 0)) &&
          ((idesc >> 7) & 7) == TCGEN05_MXF4_FORMAT_E2M1 &&
          ((idesc >> 10) & 3) == TCGEN05_MXF4_FORMAT_E2M1 &&
          !((idesc >> 29) & 1) && !((idesc >> 4) & 1) &&
@@ -364,9 +367,9 @@ tcgen05_decode_f16_mma_descriptor(uint32_t idesc, unsigned cta_group, bool ws) {
   return decoded;
 }
 
-tcgen05_mma_descriptor_t tcgen05_decode_mxf4_mma_descriptor(uint32_t idesc,
-                                                            unsigned cta_group,
-                                                            bool sm107) {
+tcgen05_mma_descriptor_t
+tcgen05_decode_mxf4_mma_descriptor(uint32_t idesc, unsigned cta_group,
+                                   bool sm107, unsigned block_size) {
   tcgen05_mma_descriptor_t decoded = {};
   decoded.sparsity_selector = idesc & 0x3;
   decoded.sparse = ((idesc >> 2) & 0x1) != 0;
@@ -379,6 +382,7 @@ tcgen05_mma_descriptor_t tcgen05_decode_mxf4_mma_descriptor(uint32_t idesc,
   decoded.transpose_b = ((idesc >> 16) & 0x1) != 0;
   decoded.n = ((idesc >> 17) & 0x3f) << 3;
   decoded.scale_format = static_cast<uint8_t>((idesc >> 23) & 0x1);
+  decoded.scale_block_size = block_size;
   decoded.m = ((idesc >> 27) & 0x3) << 7;
   decoded.a_scale_factor_id = static_cast<uint8_t>((idesc >> 29) & 0x3);
   const unsigned k_code = ((idesc >> 31) & 1) | (((idesc >> 3) & 1) << 1);
@@ -401,8 +405,15 @@ tcgen05_mma_descriptor_t tcgen05_decode_mxf4_mma_descriptor(uint32_t idesc,
          "Only E2M1 TCGen05 MXFP4 inputs are supported");
   assert(!decoded.transpose_a && !decoded.transpose_b &&
          "TCGen05 MXFP4 E2M1 inputs must be K-major");
-  assert(decoded.scale_format == TCGEN05_SCALE_FORMAT_UE8M0 &&
-         "Only UE8M0 TCGen05 MXFP4 scale factors are supported");
+  assert((block_size == 32 || block_size == 16) &&
+         "Compact FP4 supports block32 or block16");
+  assert((decoded.scale_format == TCGEN05_SCALE_FORMAT_UE8M0 ||
+          block_size == 16) &&
+         "Blackwell UE4M3 requires block16");
+  assert(
+      (block_size != 16 || (decoded.k == 64 && decoded.a_scale_factor_id == 0 &&
+                            decoded.b_scale_factor_id == 0)) &&
+      "Blackwell block16 consumes four scale bytes from ID0");
   if (decoded.k == 64) {
     assert((decoded.a_scale_factor_id == 0 || decoded.a_scale_factor_id == 2) &&
            (decoded.b_scale_factor_id == 0 || decoded.b_scale_factor_id == 2) &&

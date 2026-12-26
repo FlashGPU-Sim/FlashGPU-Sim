@@ -47,7 +47,8 @@ tcgen05_metadata(tcgen05_mma_kind kind, const tcgen05_mma_descriptor_t &d,
   if (kind == tcgen05_mma_kind::mixed && d.a_type == 5 && d.b_type == 0 &&
       d.scale_format == 1)
     r.profile = P::e2m1_e4m3_f32_block32;
-  if (kind == tcgen05_mma_kind::fp4 && d.scale_format == 1)
+  if (kind == tcgen05_mma_kind::fp4 && d.scale_format == 1 &&
+      d.scale_block_size == 32)
     r.profile = P::e2m1_f32_block32;
   return r;
 }

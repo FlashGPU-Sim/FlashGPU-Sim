@@ -54,6 +54,7 @@ struct tcgen05_mma_descriptor_t {
   uint8_t a_scale_factor_id;
   uint8_t b_scale_factor_id;
   uint8_t scale_format;
+  unsigned scale_block_size = 32;
   uint32_t m;
   uint32_t n;
   uint32_t k;
@@ -81,8 +82,9 @@ tcgen05_shared_mn_major_byte_address(const tcgen05_shared_descriptor_t &desc,
 bool tcgen05_mxf4_dense_shape_supported(uint32_t m, uint32_t n, uint32_t k,
                                         unsigned cta_group);
 bool tcgen05_mxf8f6f4_format_supported(uint8_t format);
-// Qualified Blackwell shared-A block32 subsets: compact K64 and padded K32.
-bool tcgen05_blackwell_fp4_descriptor_supported(uint32_t idesc, unsigned group);
+// Blackwell compact K64 block16/block32 and padded K32 block32 descriptors.
+bool tcgen05_blackwell_fp4_descriptor_supported(uint32_t idesc, unsigned group,
+                                                unsigned block_size = 32);
 
 bool tcgen05_blackwell_mixed_descriptor_supported(uint32_t idesc,
                                                   unsigned cta_group);
@@ -106,9 +108,10 @@ bool tcgen05_f16_descriptor_supported(uint32_t idesc, unsigned cta_group,
 tcgen05_mma_descriptor_t tcgen05_decode_f16_mma_descriptor(uint32_t idesc,
                                                            unsigned cta_group,
                                                            bool ws = false);
-tcgen05_mma_descriptor_t tcgen05_decode_mxf4_mma_descriptor(uint32_t idesc,
-                                                            unsigned cta_group,
-                                                            bool sm107 = false);
+tcgen05_mma_descriptor_t
+tcgen05_decode_mxf4_mma_descriptor(uint32_t idesc, unsigned cta_group,
+                                   bool sm107 = false,
+                                   unsigned block_size = 32);
 tcgen05_mma_descriptor_t
 tcgen05_decode_mxf8f6f4_mma_descriptor(uint32_t idesc, unsigned cta_group);
 

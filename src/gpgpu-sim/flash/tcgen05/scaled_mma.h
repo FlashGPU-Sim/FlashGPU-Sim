@@ -3,18 +3,23 @@
 #include "operands.h"
 
 namespace flash_gpgpu_sim {
-// Common block32 data path. Frontends provide storage ownership/access; the
-// descriptor, packing and arithmetic decisions must agree across PTX/SASS.
+// Common block-scaled data path. Frontends provide storage ownership/access;
+// the descriptor, packing and arithmetic decisions must agree across PTX/SASS.
 inline bool tcgen05_scaled_descriptor_supported(uint32_t raw, unsigned group,
-                                                bool compact) {
-  return compact ? tcgen05_blackwell_fp4_descriptor_supported(raw, group)
-                 : tcgen05_blackwell_mixed_descriptor_supported(raw, group);
+                                                bool compact,
+                                                unsigned block_size = 32) {
+  return compact ? tcgen05_blackwell_fp4_descriptor_supported(raw, group,
+                                                              block_size)
+                 : block_size == 32 &&
+                       tcgen05_blackwell_mixed_descriptor_supported(raw, group);
 }
 inline tcgen05_mma_descriptor_t
-tcgen05_decode_scaled_descriptor(uint32_t raw, unsigned group, bool compact) {
-  assert(tcgen05_scaled_descriptor_supported(raw, group, compact));
-  return compact ? tcgen05_decode_mxf4_mma_descriptor(raw, group)
-                 : tcgen05_decode_mxf8f6f4_mma_descriptor(raw, group);
+tcgen05_decode_scaled_descriptor(uint32_t raw, unsigned group, bool compact,
+                                 unsigned block_size = 32) {
+  assert(tcgen05_scaled_descriptor_supported(raw, group, compact, block_size));
+  return compact
+             ? tcgen05_decode_mxf4_mma_descriptor(raw, group, false, block_size)
+             : tcgen05_decode_mxf8f6f4_mma_descriptor(raw, group);
 }
 template <typename Read>
 bool tcgen05_gather_scaled(const tcgen05_shared_descriptor_t &sd, unsigned rows,
@@ -36,7 +41,8 @@ inline std::vector<uint32_t> tcgen05_scaled_compute(
     const std::vector<uint8_t> &a, const std::vector<uint8_t> &b,
     const std::vector<uint8_t> &sa, const std::vector<uint8_t> &sb,
     const std::vector<uint32_t> &input, bool accumulate) {
-  return compact ? tcgen05_mma_mxf4_compute_words(desc, a, b, sa, sb, 32, input,
+  return compact ? tcgen05_mma_mxf4_compute_words(desc, a, b, sa, sb,
+                                                  desc.scale_block_size, input,
                                                   accumulate)
                  : tcgen05_mma_mxf8f6f4_compute_words(desc, a, b, sa, sb, input,
                                                       accumulate);
@@ -59,7 +65,7 @@ inline std::vector<uint32_t> tcgen05_scaled_tmem_compute(
     const std::vector<uint8_t> &b, const std::vector<uint8_t> &sa,
     const std::vector<uint8_t> &sb, const std::vector<uint32_t> &input,
     bool accumulate, bool folded) {
-  const unsigned blocks = desc.k / 32;
+  const unsigned blocks = desc.k / desc.scale_block_size;
   assert(sb.size() == desc.n * blocks);
   return tcgen05_mma_from_tmem(
       desc, physical, b, input, accumulate, folded, 0,

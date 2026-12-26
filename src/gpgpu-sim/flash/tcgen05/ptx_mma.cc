@@ -70,15 +70,29 @@ static void tcgen05_mma_scaled_ptx(const ptx_instruction *inst,
   tcgen05_shared_reads shared_reads;
   assert(inst->get_num_operands() == 7);
   assert(tcgen05_has_option(inst, TCGEN05_BLOCK_SCALE_OPTION));
-  assert(!tcgen05_has_option(inst, TCGEN05_BLOCK16_OPTION) &&
-         !tcgen05_has_option(inst, TCGEN05_SCALE_VEC_4X_OPTION));
+  unsigned scale_options = 0;
+  for (int option : {TCGEN05_BLOCK16_OPTION, TCGEN05_BLOCK32_OPTION,
+                     TCGEN05_SCALE_VEC_1X_OPTION, TCGEN05_SCALE_VEC_2X_OPTION,
+                     TCGEN05_SCALE_VEC_4X_OPTION})
+    scale_options += tcgen05_has_option(inst, option);
+  assert(scale_options <= 1 && "Use one scale-vector size or its block alias");
+  const bool nvfp4 = tcgen05_has_option(inst, TCGEN05_KIND_MXF4NVF4_OPTION);
+  const unsigned block_size =
+      tcgen05_has_option(inst, TCGEN05_BLOCK16_OPTION) ||
+              tcgen05_has_option(inst, TCGEN05_SCALE_VEC_4X_OPTION)
+          ? 16
+          : 32;
+  assert((block_size != 16 || nvfp4) && "block16 requires mxf4nvf4");
+  assert(!nvfp4 || block_size == 16 ||
+         tcgen05_has_option(inst, TCGEN05_BLOCK32_OPTION) ||
+         tcgen05_has_option(inst, TCGEN05_SCALE_VEC_2X_OPTION));
   assert(!tcgen05_has_option(inst, compact ? TCGEN05_SCALE_VEC_1X_OPTION
                                            : TCGEN05_SCALE_VEC_2X_OPTION));
   const bool tmem_a = inst->operand_lookup(1).is_memory_operand();
   const unsigned group = tcgen05_cta_group(inst);
   const auto targets = tcgen05_ptx_targets(inst, thread);
   const auto desc = tcgen05_decode_scaled_descriptor(
-      tcgen05_read_operand(inst, thread, 3).u32, group, compact);
+      tcgen05_read_operand(inst, thread, 3).u32, group, compact, block_size);
   const unsigned local_m = desc.m / group;
   const bool folded = group == 2 && desc.m == 128;
   auto scope = [&](unsigned rank) {
@@ -122,7 +136,7 @@ static void tcgen05_mma_scaled_ptx(const ptx_instruction *inst,
   std::vector<uint32_t> input;
   for (unsigned rank = 0; rank < group; ++rank) {
     const auto sp = manager.read_mxf4_scale_matrix(
-        scope(rank), sfa, local_m, desc.k / 32, desc.a_scale_factor_id);
+        scope(rank), sfa, local_m, desc.k / block_size, desc.a_scale_factor_id);
     sa.insert(sa.end(), sp.begin(), sp.end());
     if (accumulate) {
       const auto dp = manager.read_accumulator(scope(rank), destination,
@@ -132,7 +146,7 @@ static void tcgen05_mma_scaled_ptx(const ptx_instruction *inst,
   }
   // SFB is a replicated full-N image, not a concatenation of two N/2 prefixes.
   const auto sb = manager.read_mxf4_scale_matrix(
-      scope(0), sfb, desc.n, desc.k / 32, desc.b_scale_factor_id);
+      scope(0), sfb, desc.n, desc.k / block_size, desc.b_scale_factor_id);
   std::vector<uint32_t> output;
   if (tmem_a) {
     std::vector<std::vector<uint8_t>> physical(group);
@@ -188,7 +202,8 @@ void handle_tcgen05_mma_inst(const ptx_instruction *pI,
     tcgen05_mma_unscaled_ptx(pI, thread);
     return;
   }
-  if (tcgen05_has_option(pI, TCGEN05_KIND_MXF4_OPTION)) {
+  if (tcgen05_has_option(pI, TCGEN05_KIND_MXF4_OPTION) ||
+      tcgen05_has_option(pI, TCGEN05_KIND_MXF4NVF4_OPTION)) {
     tcgen05_mma_scaled_ptx(pI, thread, true);
     return;
   }
