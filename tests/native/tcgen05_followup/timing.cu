@@ -14,17 +14,21 @@ __device__ __forceinline__ void wait(unsigned bar, unsigned phase) {
   asm volatile("{ .reg .pred p; wait_done: mbarrier.try_wait.parity.shared::cta.b64 p,[%0],%1; @!p bra wait_done; }"
                :: "r"(bar), "r"(phase) : "memory");
 }
-// Op=0: empty commit control; 1: same-address SHIFT; 2: independent-address
-// SHIFT; 3: CP. Serial waits after every operation, burst waits only at end.
+// Op=0: empty commit control; 1: serialized same-address SHIFT;
+// 2: independent SHIFT batches; 3: CP; 4: empty SHIFT-batch control.
 template<unsigned Op, bool Serial, bool Remote, unsigned Copies = 1>
 __global__ void timing(Sample *out, unsigned iterations) {
   static_assert(!Remote || Serial, "Remote probes join local and peer completion each round");
+  static_assert(Op != 1 || Serial, "SHIFT->SHIFT has no implicit dependency ordering");
+  static_assert(Op != 3 || Serial, "Wait before a CP batch reuses its destinations");
+  constexpr bool Batched = !Serial && (Op == 2 || Op == 4);
   __shared__ unsigned base;
   __shared__ __align__(8) unsigned long long barrier[4096];
   __shared__ __align__(1024) unsigned source[128 * 8];
   const unsigned t = threadIdx.x;
   const unsigned bar = (unsigned)__cvta_generic_to_shared(barrier);
-  for (unsigned i = t; i < (Serial ? iterations : 1u); i += 128)
+  const unsigned completions = Serial ? iterations : Batched ? (iterations + 15) / 16 : 1u;
+  for (unsigned i = t; i < completions; i += 128)
     asm volatile("mbarrier.init.shared::cta.b64 [%0],%1;" :: "r"(bar + i * 8), "r"(Remote ? 2u : 1u) : "memory");
   if (t < 32) asm volatile("tcgen05.alloc.cta_group::1.sync.aligned.shared::cta.b32 [%0],128;"
     :: "r"((unsigned)__cvta_generic_to_shared(&base)) : "memory");
@@ -72,8 +76,15 @@ __global__ void timing(Sample *out, unsigned iterations) {
         asm volatile("tcgen05.commit.cta_group::1.mbarrier::arrive::one.shared::cluster.b64 [%0];" :: "r"(target + i * 8) : "memory");
         wait(bar + i * 8, 0);
       }
+      if constexpr (Batched) {
+        if ((i + 1) % 16 == 0 || i + 1 == iterations) {
+          const unsigned batch_bar = bar + (i / 16) * 8;
+          asm volatile("tcgen05.commit.cta_group::1.mbarrier::arrive::one.shared::cluster.b64 [%0];" :: "r"(batch_bar) : "memory");
+          wait(batch_bar, 0);
+        }
+      }
     }
-    if constexpr (!Serial) {
+    if constexpr (!Serial && !Batched) {
       asm volatile("tcgen05.commit.cta_group::1.mbarrier::arrive::one.shared::cluster.b64 [%0];" :: "r"(target) : "memory");
       wait(bar, 0);
     }
@@ -89,7 +100,7 @@ __global__ void timing(Sample *out, unsigned iterations) {
   unsigned count = Op == 2 ? (iterations + 15) / 16 : iterations;
   unsigned row = t % 32 + count;
   if (row > 31) row = 31;
-  unsigned expected = Op == 0 ? t + 1 : Op == 3 ? 0x12345678u : (t / 32) * 32 + row + 1;
+  unsigned expected = Op == 0 || Op == 4 ? t + 1 : Op == 3 ? 0x12345678u : (t / 32) * 32 + row + 1;
   // No atomics in the measured window. Every warp contributes its own failure.
   out[blockIdx.x].actual[t] = got;
   if (got != expected) atomicAdd(&out[blockIdx.x].check, 1);
@@ -136,7 +147,7 @@ void run(unsigned iterations, unsigned rep) {
 }
 int main(int argc, char **argv) {
   if (argc > 1 && argv[1][0] == '-') {
-    std::puts("Usage: timing [repetitions=3] [short_iterations=64]; long=4*short. Ops: 0 control, 1 dependent SHIFT, 2 independent SHIFT, 3 CP. All launches cluster2,128threads/CTA.");
+    std::puts("Usage: timing [repetitions=3] [short_iterations=64]; long=4*short. Ops: 0 control, 1 serialized SHIFT, 2 independent SHIFT batches16, 3 CP, 4 empty batch control. All launches cluster2,128threads/CTA.");
     return 0;
   }
   if (const char *choice = std::getenv("TCGEN05_PROBE_CASE")) requested_case = std::atoi(choice);
@@ -148,7 +159,7 @@ int main(int argc, char **argv) {
     for (unsigned n : {short_n, 4 * short_n}) {
       run<0,true,false>(n,rep); run<0,true,true>(n,rep);
       run<0,false,false>(n,rep);
-      run<1,true,false>(n,rep); run<1,false,false>(n,rep);
+      run<1,true,false>(n,rep); run<4,false,false>(n,rep);
       run<2,false,false>(n,rep);
       run<3,true,false>(n,rep); run<3,true,true>(n,rep);
       run<3,true,false,8>(n,rep); run<3,true,true,8>(n,rep);

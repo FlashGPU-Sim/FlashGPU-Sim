@@ -49,3 +49,9 @@ The remote empty-commit control uses the same two-arrival protocol. These are
 completion-observation measurements, not an isolated one-way NoC latency.
 Earlier r4 clock samples must not be compared as if they used this protocol;
 the new native/simulator pair requires its own local replay qualification.
+
+SHIFT→SHIFT is also absent from PTX's implicit-dependency list. The default
+matrix therefore keeps same-address SHIFT serialized and drains independent
+16-destination SHIFT batches before wrapping. Op4 is the matching empty batch
+control, replacing the earlier unqualified same-address burst. There are still
+20 launches per repeat (two lengths), but case4/14 now have different semantics.
