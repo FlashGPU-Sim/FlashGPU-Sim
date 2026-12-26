@@ -147,12 +147,14 @@ configured by `setup_environment`; avoid mixing native and simulator libraries.
 ## CI
 
 The [CI selections](ci/jobs.toml) and [PR workflow](../.github/workflows/pr-tests.yml)
-currently define six functional jobs:
+include the following functional jobs:
 
 | Job | Coverage |
 | --- | --- |
 | `sm100-core` | Unit, integration, barrier and TMA |
-| `sm120-core` | Unit, integration, barrier, TMA, MMA and GPT-2 trace |
+| `sm120-core` | Unit, core regressions, vector memory, barrier, MMA and GPT-2 trace |
+| `sm120-integration` | Portable SM120 integration tests |
+| `sm120-tma` | SM120 TMA tests |
 | `sm90-core` | Unit, integration, barrier and WGMMA |
 | `sm90-cluster` | Cluster and DSM integration on `SM90_H200` |
 | `sm90-fa2` | Numerically checked forward smoke cases |
