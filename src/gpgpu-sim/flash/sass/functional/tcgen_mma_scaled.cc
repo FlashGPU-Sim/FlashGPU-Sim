@@ -20,14 +20,15 @@ static step_result scaled_mma(const instruction &inst, warp_state &state,
        context.cluster->memories.size() < (context.cga_cta_id & ~1u) + 2))
     return unsupported(inst, "paired scaled MMA requires two resident CTAs");
   operand ar, br, dr, sr, metadata;
-  uint32_t destination = 0;
-  if (!wrapped_uniform(inst.operands[0], "gdesc", ar) ||
+  uint32_t destination = 0, a_address = 0;
+  const bool tmem_a = tmem_address(inst.operands[0], state, a_address);
+  if ((!tmem_a && !wrapped_uniform(inst.operands[0], "gdesc", ar)) ||
       !wrapped_uniform(inst.operands[1], "gdesc", br) ||
       !tmem_address(inst.operands[2], state, destination) ||
       !wrapped_uniform(inst.operands[3], "tmem", metadata) ||
       !wrapped_uniform(inst.operands[4], "idesc", dr) ||
       !wrapped_uniform(inst.operands[5], "tmem", sr) ||
-      ar.index >= kZeroUniformRegister - 1 ||
+      (!tmem_a && ar.index >= kZeroUniformRegister - 1) ||
       br.index >= kZeroUniformRegister - 1 ||
       sr.index >= kZeroUniformRegister - 1 ||
       inst.operands[6].kind != operand_kind::kUniformPredicate)
@@ -40,10 +41,11 @@ static step_result scaled_mma(const instruction &inst, warp_state &state,
   const auto desc = tcgen05_decode_scaled_descriptor(idesc, group, compact);
   const unsigned m = desc.m, n = desc.n, mma_k = desc.k;
   tcgen05_shared_descriptor_t ad, bd;
-  if (!shared_descriptor(read_uniform_register_pair(state, ar.index), ad,
-                         context) ||
+  if ((!tmem_a &&
+       !shared_descriptor(read_uniform_register_pair(state, ar.index), ad,
+                          context, desc.transpose_a)) ||
       !shared_descriptor(read_uniform_register_pair(state, br.index), bd,
-                         context))
+                         context, desc.transpose_b))
     return unsupported(inst, "unqualified scaled MMA shared descriptor");
   const uint32_t sfa = state.read_uniform_register(sr.index);
   // Native SASS prints only the first register of this address pair.
@@ -52,7 +54,10 @@ static step_result scaled_mma(const instruction &inst, warp_state &state,
   functional_memory *memories[2] = {nullptr, nullptr};
   const unsigned local_m = m / group;
   const bool folded = group == 2 && m == 128;
-  if (destination >> 16 || sfa >> 16 || sfb >> 16)
+  if (!tcgen05_mma_tmem_alignment_supported(local_m, folded, destination,
+                                            tmem_a, a_address) ||
+      (tmem_a && desc.transpose_a) || destination >> 16 || sfa >> 16 ||
+      sfb >> 16)
     return unsupported(inst, "unqualified scaled MMA TMEM row base");
   for (unsigned rank = 0; rank < group; ++rank) {
     auto *cta = group == 2
@@ -72,11 +77,17 @@ static step_result scaled_mma(const instruction &inst, warp_state &state,
       if (!tmem[rank]->contains(sfa + (r << 16), (local_m + 31) / 32) ||
           !tmem[rank]->contains(sfb + (r << 16), (n + 31) / 32))
         return unsupported(inst, "scaled MMA scales exceed allocation");
+    if (tmem_a)
+      for (unsigned r = 0; r < 128; ++r)
+        if (!tmem[rank]->contains(a_address + (r << 16),
+                                  mma_k / (compact ? 8 : 4)))
+          return unsupported(inst, "scaled MMA A exceeds allocation");
   }
   mma_shared_reads shared_reads;
   std::vector<uint8_t> a(m * mma_k), b(n * mma_k);
   auto read_input = [&](const tcgen05_shared_descriptor_t &sd, unsigned rows,
-                        uint8_t format, std::vector<uint8_t> &values) {
+                        uint8_t format, bool transpose,
+                        std::vector<uint8_t> &values) {
     shared_reads.begin_operand();
     return tcgen05_gather_scaled(
         sd, rows, mma_k, group, format, compact, values,
@@ -84,9 +95,11 @@ static step_result scaled_mma(const instruction &inst, warp_state &state,
           shared_reads.add(address, bytes, owner);
           return memories[owner]->read(memory_space::kShared, address, dst,
                                        bytes);
-        });
+        },
+        transpose);
   };
-  if (!read_input(ad, m, desc.a_type, a) || !read_input(bd, n, desc.b_type, b))
+  if ((!tmem_a && !read_input(ad, m, desc.a_type, desc.transpose_a, a)) ||
+      !read_input(bd, n, desc.b_type, desc.transpose_b, b))
     return unsupported(inst, "scaled MMA inputs outside mapped shared memory");
   std::vector<uint8_t> sa;
   for (unsigned rank = 0; rank < group; ++rank) {
@@ -109,8 +122,20 @@ static step_result scaled_mma(const instruction &inst, warp_state &state,
           read_accumulator(*tmem[rank], destination, local_m, n, folded);
       input.insert(input.end(), part.begin(), part.end());
     }
-  const auto output =
-      tcgen05_scaled_compute(desc, compact, a, b, sa, sb, input, accumulate);
+  std::vector<uint32_t> output;
+  if (tmem_a) {
+    std::vector<std::vector<uint8_t>> physical(group);
+    for (unsigned rank = 0; rank < group; ++rank)
+      physical[rank] = tcgen05_unpack_scaled_a(
+          tmem[rank]->memory.read_matrix_words({0, 0}, a_address, 128,
+                                               mma_k / (compact ? 8 : 4)),
+          desc.a_type, compact);
+    output = tcgen05_scaled_tmem_compute(desc, compact, physical, b, sa, sb,
+                                         input, accumulate, folded);
+  } else {
+    output =
+        tcgen05_scaled_compute(desc, compact, a, b, sa, sb, input, accumulate);
+  }
   for (unsigned rank = 0; rank < group; ++rank) {
     const auto begin = output.begin() + rank * local_m * n;
     write_accumulator(*tmem[rank], destination,
@@ -120,7 +145,9 @@ static step_result scaled_mma(const instruction &inst, warp_state &state,
   context.tcgen_mma_effect = {true,   true,  desc.m, desc.n,
                               desc.k, group, compact};
   context.tcgen_mma_effect.timing = tcgen05_metadata(
-      compact ? tcgen05_mma_kind::fp4 : tcgen05_mma_kind::mixed, desc, group);
+      compact ? tcgen05_mma_kind::fp4 : tcgen05_mma_kind::mixed, desc, group,
+      tmem_a);
+  context.tcgen_mma_effect.tmem_a = tmem_a;
   context.tcgen_mma_effect.shared_reads = std::move(shared_reads.reads);
   advance(inst, state);
   return {step_status::kAdvanced, {}};

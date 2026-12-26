@@ -5,7 +5,7 @@
 namespace {
 // Compact K64 uses 32 bytes per row, with no per-16-element shared padding.
 // Peer CTAs own separate M/N partitions; SFB is replicated as a full-N image.
-template <unsigned M, unsigned N, unsigned Selector>
+template <unsigned M, unsigned N, unsigned Selector, bool TmemA = false>
 __global__ __cluster_dims__(2, 1, 1) void compact_pair(float *out) {
   __shared__ __align__(16) unsigned a[M / 2 * 8], b[N / 2 * 8];
   __shared__ __align__(8) unsigned long long barrier;
@@ -33,6 +33,18 @@ __global__ __cluster_dims__(2, 1, 1) void compact_pair(float *out) {
             "r"((unsigned)__cvta_generic_to_shared(&tmem))
         : "memory");
   __syncthreads();
+  if constexpr (TmemA) {
+    for (unsigned col = 0; col < 8; ++col) {
+      const unsigned nibble =
+          (col < 4 ? 2 : 4) |
+          ((t + blockIdx.x / 2 + (M == 128 ? t / 64 : 0)) % 2 ? 8 : 0);
+      const unsigned word = nibble * 0x11111111u;
+      asm volatile("tcgen05.st.sync.aligned.32x32b.x1.b32 [%0],{%1};" ::"r"(
+                       tmem + 64 + col),
+                   "r"(word)
+                   : "memory");
+    }
+  }
   for (unsigned col = 0; col < 4; ++col) {
     const unsigned logical_row = t % 32 + col * 32;
     const unsigned half = logical_row >= N / 2;
@@ -62,14 +74,22 @@ __global__ __cluster_dims__(2, 1, 1) void compact_pair(float *out) {
     const unsigned desc = ((M / 128) << 27) | ((N / 8) << 17) | (1u << 23) |
                           (1u << 7) | (1u << 10) | (Selector << 29) |
                           (Selector << 4);
-    asm volatile(
-        "{ .reg .pred p; mov.pred p,0; "
-        "tcgen05.mma.cta_group::2.kind::mxf4.block_scale.block32 "
-        "[%0],%1,%2,%3,[%4],[%5],p; mov.pred p,1; "
-        "tcgen05.mma.cta_group::2.kind::mxf4.block_scale.scale_vec::2X "
-        "[%0],%1,%2,%3,[%4],[%5],p; }" ::"r"(tmem),
-        "l"(ad), "l"(bd), "r"(desc), "r"(tmem + 128), "r"(tmem + 132)
-        : "memory");
+#define COMPACT_PAIR_MMA(A, C, V)                                             \
+  asm volatile(                                                               \
+      "{ .reg .pred p; mov.pred p,0; "                                        \
+      "tcgen05.mma.cta_group::2.kind::mxf4.block_scale.block32 [%0]," A       \
+      ",%2,%3,[%4],[%5],p; "                                                  \
+      "mov.pred p,1; "                                                        \
+      "tcgen05.mma.cta_group::2.kind::mxf4.block_scale.scale_vec::2X [%0]," A \
+      ",%2,%3,[%4],[%5],p; }" ::"r"(tmem),                                    \
+      C(V), "l"(bd), "r"(desc), "r"(tmem + 128), "r"(tmem + 132)              \
+      : "memory")
+    if constexpr (TmemA) {
+      COMPACT_PAIR_MMA("[%1]", "r", tmem + 64);
+    } else {
+      COMPACT_PAIR_MMA("%1", "l", ad);
+    }
+#undef COMPACT_PAIR_MMA
     asm volatile(
         "tcgen05.commit.cta_group::2.mbarrier::arrive::one.shared::cluster."
         "multicast::cluster.b64 [%0],%1;" ::"r"(bp),
@@ -103,7 +123,7 @@ __global__ __cluster_dims__(2, 1, 1) void compact_pair(float *out) {
         : "memory");
   }
 }
-template <unsigned M, unsigned N, unsigned Selector>
+template <unsigned M, unsigned N, unsigned Selector, bool TmemA = false>
 void check_compact_pair() {
   float *dst;
   ASSERT_EQ(cudaMalloc(&dst, 2 * M * N * 4), cudaSuccess);
@@ -115,7 +135,7 @@ void check_compact_pair() {
   attr.val.clusterDim = {2, 1, 1};
   cfg.attrs = &attr;
   cfg.numAttrs = 1;
-  ASSERT_EQ(cudaLaunchKernelEx(&cfg, compact_pair<M, N, Selector>, dst),
+  ASSERT_EQ(cudaLaunchKernelEx(&cfg, compact_pair<M, N, Selector, TmemA>, dst),
             cudaSuccess);
   ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
   std::vector<float> values(2 * M * N);
@@ -126,7 +146,8 @@ void check_compact_pair() {
     for (unsigned col = 0; col < N; ++col) {
       const unsigned arank = row / (M / 2) % 2, brank = col / (N / 2);
       // Two K32 blocks, independent UE8M0 scales, then two accumulated MMAs.
-      const float sign = (row + row / M) % 2 ? -1.0f : 1.0f;
+      const float sign =
+          (row + row / M + (TmemA && M == 128 ? brank : 0)) % 2 ? -1.0f : 1.0f;
       const float expected = 64.0f * (Selector ? 5 : 3) * (brank + 1) *
                              (1u << (arank + brank)) * sign;
       ASSERT_EQ(values[row * N + col], expected)
@@ -141,5 +162,13 @@ TEST(Tcgen05ScaledPair, CompactFp4FoldedAndFullLayouts) {
 TEST(Tcgen05ScaledPair, CompactFp4NonzeroScaleSelectors) {
   check_compact_pair<128, 64, 2>();
   check_compact_pair<256, 64, 2>();
+}
+TEST(Tcgen05ScaledPair, CompactFp4TmemFoldedAndFullLayouts) {
+  check_compact_pair<128, 32, 0, true>();
+  check_compact_pair<256, 32, 0, true>();
+}
+TEST(Tcgen05ScaledPair, CompactFp4TmemNonzeroScaleSelectors) {
+  check_compact_pair<128, 64, 2, true>();
+  check_compact_pair<256, 64, 2, true>();
 }
 }  // namespace

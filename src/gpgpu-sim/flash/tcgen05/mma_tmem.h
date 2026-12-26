@@ -55,7 +55,8 @@ tcgen05_mma_from_tmem(const tcgen05_mma_descriptor_t &desc,
     }
     auto part_desc = desc;
     part_desc.n = part_n;
-    const auto result = compute(part_desc, a, part_b, part_input, accumulate);
+    const auto result =
+        compute(part_desc, a, part_b, part_input, accumulate, part * part_n);
     for (unsigned row = 0; row < m; ++row)
       for (unsigned col = 0; col < part_n; ++col)
         output[row * n + part * part_n + col] = result[row * part_n + col];

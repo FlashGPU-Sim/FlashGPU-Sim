@@ -217,11 +217,8 @@ bool tcgen05_blackwell_fp4_descriptor_supported(uint32_t idesc,
 
 bool tcgen05_blackwell_mixed_descriptor_supported(uint32_t idesc,
                                                   unsigned group) {
-  // This is the execution subset, not the full ISA decoder below. Both
-  // adapters currently gather padded K-major operands only; accepting the
-  // otherwise legal eight-bit transpose would feed a different layout to MMA.
-  constexpr uint32_t unsupported =
-      (1u << 31) | (7u << 24) | (3u << 15) | (1u << 6) | 0xfu;
+  // SM100 padded K32, with shared A/B transpose or non-transposed TMEM A.
+  constexpr uint32_t unsupported = (1u << 31) | (7u << 24) | (1u << 6) | 0xfu;
   return !(idesc & unsupported) && (idesc & (1u << 23)) &&
          tcgen05_mxf8f6f4_format_supported((idesc >> 7) & 7) &&
          tcgen05_mxf8f6f4_format_supported((idesc >> 10) & 7) &&
@@ -460,14 +457,11 @@ tcgen05_decode_mxf8f6f4_mma_descriptor(uint32_t idesc, unsigned cta_group) {
   assert(decoded.scale_format == TCGEN05_SCALE_FORMAT_UE8M0 &&
          "TCGen05 MXF8F6F4 requires UE8M0 scale factors");
 
-  // PTX only defines MN-major (transpose) narrow inputs for eight-bit element
-  // formats.  DeepGEMM uses K-major operands, but validate the descriptor here
-  // so other callers do not accidentally reinterpret padded FP4/FP6 storage.
-  assert((!decoded.transpose_a ||
+  // The compact K64 transpose restriction does not apply to padded K32.
+  // K64 itself remains outside the SM100 execution gate above.
+  assert((decoded.k != 64 || !decoded.transpose_a ||
           tcgen05_mxf8f6f4_format_bits(decoded.a_type) == 8) &&
-         (!decoded.transpose_b ||
-          tcgen05_mxf8f6f4_format_bits(decoded.b_type) == 8) &&
-         "TCGen05 MXF8F6F4 transpose requires an eight-bit operand");
+         "K64 MXF8F6F4 transposed shared A requires an eight-bit operand");
   assert(tcgen05_mxf8f6f4_dense_shape_supported(decoded.m, decoded.n, decoded.k,
                                                 cta_group) &&
          "Unsupported dense TCGen05 MXF8F6F4 shape");

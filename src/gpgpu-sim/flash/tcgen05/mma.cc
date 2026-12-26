@@ -456,10 +456,10 @@ std::vector<uint32_t> tcgen05_mma_f16_tmem_a_compute_words(
   assert(desc.k == 16);
   return tcgen05_mma_from_tmem(
       desc, physical_a, b, input, accumulate, folded, lane_origin,
-      [scale_input_d](const tcgen05_mma_descriptor_t &d,
-                      const std::vector<uint16_t> &a,
-                      const std::vector<uint16_t> &b,
-                      const std::vector<uint32_t> &input, bool accumulate) {
+      [scale_input_d](
+          const tcgen05_mma_descriptor_t &d, const std::vector<uint16_t> &a,
+          const std::vector<uint16_t> &b, const std::vector<uint32_t> &input,
+          bool accumulate, unsigned) {
         return tcgen05_mma_f16_compute_words(d, a, b, input, accumulate,
                                              scale_input_d);
       });

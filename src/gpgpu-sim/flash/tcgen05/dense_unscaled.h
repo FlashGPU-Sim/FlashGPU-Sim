@@ -75,7 +75,7 @@ std::vector<uint32_t> tcgen05_dense_unscaled_tmem_compute(
   return tcgen05_mma_from_tmem(
       desc, physical, b, input, accumulate, folded, lane_origin,
       [scale_input_d](const auto &d, const auto &a, const auto &b,
-                      const auto &input, bool accumulate) {
+                      const auto &input, bool accumulate, unsigned) {
         return tcgen05_dense_unscaled_compute(d, a, b, input, accumulate,
                                               scale_input_d);
       });

@@ -74,8 +74,7 @@ static void tcgen05_mma_scaled_ptx(const ptx_instruction *inst,
          !tcgen05_has_option(inst, TCGEN05_SCALE_VEC_4X_OPTION));
   assert(!tcgen05_has_option(inst, compact ? TCGEN05_SCALE_VEC_1X_OPTION
                                            : TCGEN05_SCALE_VEC_2X_OPTION));
-  assert(!inst->operand_lookup(1).is_memory_operand() &&
-         "Block-scaled TMEM-A is not qualified yet");
+  const bool tmem_a = inst->operand_lookup(1).is_memory_operand();
   const unsigned group = tcgen05_cta_group(inst);
   const auto targets = tcgen05_ptx_targets(inst, thread);
   const auto desc = tcgen05_decode_scaled_descriptor(
@@ -92,12 +91,18 @@ static void tcgen05_mma_scaled_ptx(const ptx_instruction *inst,
   const uint32_t sfa = tcgen05_eval_address(inst->operand_lookup(4), thread);
   const uint32_t sfb = tcgen05_eval_address(inst->operand_lookup(5), thread);
   assert(!(destination >> 16) && !(sfa >> 16) && !(sfb >> 16));
+  const uint32_t aptr =
+      tmem_a ? tcgen05_eval_address(inst->operand_lookup(1), thread) : 0;
+  assert(tcgen05_mma_tmem_alignment_supported(local_m, folded, destination,
+                                              tmem_a, aptr));
+  assert(!tmem_a || !desc.transpose_a);
   const bool accumulate =
       tcgen05_read_enable_input_d(inst->operand_lookup(6), thread);
   auto read_input = [&](unsigned operand, unsigned rows, uint8_t format) {
     shared_reads.begin_operand();
+    const bool transpose = operand == 1 ? desc.transpose_a : desc.transpose_b;
     const auto sd = tcgen05_decode_mma_shared_descriptor(
-        tcgen05_read_u64_operand(inst, thread, operand).u64);
+        tcgen05_read_u64_operand(inst, thread, operand).u64, transpose);
     std::vector<uint8_t> values;
     const bool ok = tcgen05_gather_scaled(
         sd, rows, desc.k, group, format, compact, values,
@@ -105,11 +110,13 @@ static void tcgen05_mma_scaled_ptx(const ptx_instruction *inst,
           shared_reads.add(address, bytes, rank);
           targets[rank].smem->read(address, bytes, dst);
           return true;
-        });
+        },
+        transpose);
     assert(ok);
     return values;
   };
-  const auto a = read_input(1, desc.m, desc.a_type);
+  const auto a =
+      tmem_a ? std::vector<uint8_t>{} : read_input(1, desc.m, desc.a_type);
   const auto b = read_input(2, desc.n, desc.b_type);
   std::vector<uint8_t> sa;
   std::vector<uint32_t> input;
@@ -126,8 +133,20 @@ static void tcgen05_mma_scaled_ptx(const ptx_instruction *inst,
   // SFB is a replicated full-N image, not a concatenation of two N/2 prefixes.
   const auto sb = manager.read_mxf4_scale_matrix(
       scope(0), sfb, desc.n, desc.k / 32, desc.b_scale_factor_id);
-  const auto output =
-      tcgen05_scaled_compute(desc, compact, a, b, sa, sb, input, accumulate);
+  std::vector<uint32_t> output;
+  if (tmem_a) {
+    std::vector<std::vector<uint8_t>> physical(group);
+    for (unsigned rank = 0; rank < group; ++rank)
+      physical[rank] = tcgen05_unpack_scaled_a(
+          manager.read_matrix_words(scope(rank), aptr, 128,
+                                    desc.k / (compact ? 8 : 4)),
+          desc.a_type, compact);
+    output = tcgen05_scaled_tmem_compute(desc, compact, physical, b, sa, sb,
+                                         input, accumulate, folded);
+  } else {
+    output =
+        tcgen05_scaled_compute(desc, compact, a, b, sa, sb, input, accumulate);
+  }
   for (unsigned rank = 0; rank < group; ++rank) {
     const auto begin = output.begin() + rank * local_m * desc.n;
     manager.write_accumulator(
@@ -137,8 +156,9 @@ static void tcgen05_mma_scaled_ptx(const ptx_instruction *inst,
   }
   inst_t::tcgen05_dyn_info_t timing;
   timing.mma_work = 2ull * desc.m * desc.n * desc.k;
-  timing.mma = tcgen05_metadata(
-      compact ? tcgen05_mma_kind::fp4 : tcgen05_mma_kind::mixed, desc, group);
+  timing.mma = tcgen05_metadata(compact ? tcgen05_mma_kind::fp4
+                                        : tcgen05_mma_kind::mixed,
+                                desc, group, tmem_a);
   tcgen05_account_shared(timing.mma, shared_reads.reads);
   const_cast<ptx_instruction *>(inst)->set_tcgen05_dyn_info(
       thread->get_laneid(), timing);

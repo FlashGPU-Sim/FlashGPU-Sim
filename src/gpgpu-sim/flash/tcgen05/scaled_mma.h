@@ -1,5 +1,5 @@
 #pragma once
-#include "mma.h"
+#include "dense_unscaled.h"
 #include "operands.h"
 
 namespace flash_gpgpu_sim {
@@ -20,14 +20,14 @@ template <typename Read>
 bool tcgen05_gather_scaled(const tcgen05_shared_descriptor_t &sd, unsigned rows,
                            unsigned k, unsigned group, uint8_t format,
                            bool compact, std::vector<uint8_t> &values,
-                           Read read) {
+                           Read read, bool transpose = false) {
   assert(group && rows % group == 0);
   values.resize(rows * k);
   for (unsigned rank = 0; rank < group; ++rank)
     if (!tcgen05_gather_mixed_partition(sd, rows / group, k,
                                         compact ? TCGEN05_MXF8F6F4_FORMAT_E2M1
                                                 : format,
-                                        compact, rank, values, read))
+                                        compact, rank, values, read, transpose))
       return false;
   return true;
 }
@@ -40,5 +40,36 @@ inline std::vector<uint32_t> tcgen05_scaled_compute(
                                                   accumulate)
                  : tcgen05_mma_mxf8f6f4_compute_words(desc, a, b, sa, sb, input,
                                                       accumulate);
+}
+// Compact FP4 packs two raw nibbles per byte. Mixed K32 instead uses
+// byte containers (FP4 in bits 5:2), as does ordinary small-float MMA.
+inline std::vector<uint8_t>
+tcgen05_unpack_scaled_a(const std::vector<uint32_t> &words, uint8_t format,
+                        bool compact) {
+  if (!compact)
+    return tcgen05_unpack_dense_a<uint8_t>(words, format);
+  std::vector<uint8_t> values(words.size() * 8);
+  for (unsigned i = 0; i < values.size(); ++i)
+    values[i] = (words[i / 8] >> ((i % 8) * 4)) & 15;
+  return values;
+}
+inline std::vector<uint32_t> tcgen05_scaled_tmem_compute(
+    const tcgen05_mma_descriptor_t &desc, bool compact,
+    const std::vector<std::vector<uint8_t>> &physical,
+    const std::vector<uint8_t> &b, const std::vector<uint8_t> &sa,
+    const std::vector<uint8_t> &sb, const std::vector<uint32_t> &input,
+    bool accumulate, bool folded) {
+  const unsigned blocks = desc.k / 32;
+  assert(sb.size() == desc.n * blocks);
+  return tcgen05_mma_from_tmem(
+      desc, physical, b, input, accumulate, folded, 0,
+      [&](const auto &d, const auto &a, const auto &part_b,
+          const auto &part_input, bool add, unsigned first_column) {
+        const std::vector<uint8_t> part_sb(sb.begin() + first_column * blocks,
+                                           sb.begin() +
+                                               (first_column + d.n) * blocks);
+        return tcgen05_scaled_compute(d, compact, a, part_b, sa, part_sb,
+                                      part_input, add);
+      });
 }
 } // namespace flash_gpgpu_sim

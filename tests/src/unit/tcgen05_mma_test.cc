@@ -2,6 +2,7 @@
 
 #include "gpgpu-sim/flash/tcgen05.h"
 #include "gpgpu-sim/flash/tcgen05/dense_unscaled.h"
+#include "gpgpu-sim/flash/tcgen05/scaled_mma.h"
 
 #include <cmath>
 #include <cstring>
@@ -734,13 +735,12 @@ TEST(Tcgen05Mma, MixedExecutionGateIsSharedAndNarrowerThanIsaDecoder) {
                       (group == 1 ? m == 128 : n % 16 == 0));
           }
   const auto raw = make_mxf8f6f4_idesc(32, 0, 1);
-  // Transposed FP8 is a valid ISA descriptor; the current operand gather is
-  // K-major only. The PTX execution path must not equate these two gates.
+  // Padded K32 transpose is accepted by both shared frontend paths.
   for (unsigned transpose : {1u << 15, 1u << 16, 3u << 15}) {
     const auto decoded =
         tcgen05_decode_mxf8f6f4_mma_descriptor(raw | transpose, 1);
     EXPECT_TRUE(decoded.transpose_a || decoded.transpose_b);
-    EXPECT_FALSE(
+    EXPECT_TRUE(
         tcgen05_blackwell_mixed_descriptor_supported(raw | transpose, 1));
   }
   for (unsigned bit : {0u, 1u, 2u, 3u, 6u, 24u, 25u, 26u, 31u})
@@ -896,4 +896,21 @@ TEST(Tcgen05Mma, CompactFp4GateKeepsRubinShapesAndScaleFormatsOut) {
             raw & ~(1u << 23), group));
         EXPECT_FALSE(tcgen05_blackwell_fp4_descriptor_supported(raw, 0));
       }
+}
+
+TEST(Tcgen05Mma, CompactAndMixedTmemAUseDifferentFp4Containers) {
+  const std::vector<uint32_t> words{0xa7cb5ad3};
+  EXPECT_EQ(tcgen05_unpack_scaled_a(words, 1, true),
+            (std::vector<uint8_t>{3, 13, 10, 5, 11, 12, 7, 10}));
+  EXPECT_EQ(tcgen05_unpack_scaled_a(words, 5, false),
+            (std::vector<uint8_t>{4, 6, 2, 9}));
+}
+TEST(Tcgen05Mma, MixedPaddedTransposeAllowsEverySmallFloatFormat) {
+  for (unsigned format : {0u, 1u, 3u, 4u, 5u}) {
+    const auto raw = make_mxf8f6f4_idesc(32, format, format) | (3u << 15);
+    ASSERT_TRUE(tcgen05_blackwell_mixed_descriptor_supported(raw, 1));
+    const auto d = tcgen05_decode_mxf8f6f4_mma_descriptor(raw, 1);
+    EXPECT_TRUE(d.transpose_a && d.transpose_b);
+    EXPECT_EQ(d.k, 32u);
+  }
 }
