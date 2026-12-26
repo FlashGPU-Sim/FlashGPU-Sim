@@ -35,24 +35,22 @@ int32_t saturate_s32(int64_t value) {
 
 } // namespace
 
-void wgmma_m64n8k32_int8_impl(const ptx_instruction *pI, core_t *core,
+void wgmma_m64nXk32_int8_impl(const ptx_instruction *pI, core_t *core,
                               warp_inst_t &inst, bool a_is_signed,
                               bool b_is_signed) {
   constexpr int M = 64;
-  constexpr int N = 8;
   constexpr int K = 32;
+  const int N = pI->get_wgmma_shape_n();
 
   const operand_info &dst = pI->operand_lookup(0);
   const operand_info &src_a = pI->operand_lookup(1);
   const operand_info &src_b_desc = pI->operand_lookup(2);
-  const operand_info &scale_d_pred = pI->operand_lookup(3);
-  if (!dst.is_vector() || dst.get_vect_nelem() != 4 || !src_a.is_vector() ||
-      src_a.get_vect_nelem() != 4) {
-    return;
-  }
+  wgmma_require(dst.is_vector() &&
+                    dst.get_vect_nelem() == static_cast<unsigned>(N / 2),
+                "int8 accumulator register count must be N/2");
 
   int32_t A_mat[M * K];
-  int32_t B_mat[N * K];
+  int32_t B_mat[256 * K];
   for (int i = 0; i < M * K; ++i)
     A_mat[i] = 0;
   for (int i = 0; i < N * K; ++i)
@@ -60,6 +58,13 @@ void wgmma_m64n8k32_int8_impl(const ptx_instruction *pI, core_t *core,
 
   unsigned thread_count = wgmma_thread_count(core, inst);
   ptx_thread_info *representative_thread = wgmma_thread(core, inst, 0);
+  // Integer variants carry no scale/transpose immediates (K-major only);
+  // overflow behavior is selected by the .satfinite modifier.
+  const wgmma_imm_operands_t imm =
+      wgmma_parse_imm_operands(pI, core, inst, /*has_scale=*/false,
+                               /*has_trans=*/false);
+  const bool saturate = pI->get_wgmma_saturate();
+
   ptx_reg_t b_desc_reg = representative_thread->get_operand_value(
       src_b_desc, src_b_desc, U64_TYPE, representative_thread, 0);
   uint64_t b_desc = static_cast<uint64_t>(b_desc_reg.u64);
@@ -75,44 +80,55 @@ void wgmma_m64n8k32_int8_impl(const ptx_instruction *pI, core_t *core,
     }
   }
 
-  for (unsigned thrd = 0; thrd < thread_count; ++thrd) {
-    ptx_thread_info *thread = wgmma_thread(core, inst, thrd);
-    unsigned lane = wgmma_lane(thread);
-    int tid_mma_col = lane % 4;
-    int tid_row = (lane / 4) % 8;
-    int tid_m_block = lane / 32;
+  if (imm.a_from_register) {
+    wgmma_require(src_a.get_vect_nelem() == 4,
+                  "register A operand must hold 4 packed int8x4 registers");
+    for (unsigned thrd = 0; thrd < thread_count; ++thrd) {
+      ptx_thread_info *thread = wgmma_thread(core, inst, thrd);
+      unsigned lane = wgmma_lane(thread);
+      int tid_mma_col = lane % 4;
+      int tid_row = (lane / 4) % 8;
+      int tid_m_block = lane / 32;
 
-    ptx_reg_t a_regs[4];
-    thread->get_vector_operand_values(src_a, a_regs, 4);
+      ptx_reg_t a_regs[4];
+      thread->get_vector_operand_values(src_a, a_regs, 4);
 
-    for (int reg = 0; reg < 4; ++reg) {
-      int reg_row_block = reg & 0x1;
-      int reg_k_block = (reg >> 1) & 0x1;
-      int row = tid_row + 16 * tid_m_block + 8 * reg_row_block;
-      int k0 = 4 * tid_mma_col + 16 * reg_k_block;
+      for (int reg = 0; reg < 4; ++reg) {
+        int reg_row_block = reg & 0x1;
+        int reg_k_block = (reg >> 1) & 0x1;
+        int row = tid_row + 16 * tid_m_block + 8 * reg_row_block;
+        int k0 = 4 * tid_mma_col + 16 * reg_k_block;
 
-      for (int byte = 0; byte < 4; ++byte)
-        A_mat[row * K + k0 + byte] =
-            int8_value(packed_u8(a_regs[reg], byte), a_is_signed);
+        for (int byte = 0; byte < 4; ++byte)
+          A_mat[row * K + k0 + byte] =
+              int8_value(packed_u8(a_regs[reg], byte), a_is_signed);
+      }
+    }
+  } else {
+    ptx_reg_t a_desc_reg = representative_thread->get_operand_value(
+        src_a, src_a, U64_TYPE, representative_thread, 0);
+    uint64_t a_desc = static_cast<uint64_t>(a_desc_reg.u64);
+    for (int row = 0; row < M; ++row) {
+      for (int k = 0; k < K; ++k) {
+        uint8_t a_bits = 0;
+        unsigned a_smem_addr =
+            wgmma_gmma_k_major_smem_addr(a_desc, row, k, sizeof(uint8_t), K);
+        representative_thread->m_shared_mem->read(a_smem_addr, sizeof(a_bits),
+                                                  &a_bits);
+        A_mat[row * K + k] = int8_value(a_bits, a_is_signed);
+      }
     }
   }
 
   for (unsigned thrd = 0; thrd < thread_count; ++thrd) {
     ptx_thread_info *thread = wgmma_thread(core, inst, thrd);
     unsigned lane = wgmma_lane(thread);
+    bool include_c = wgmma_include_accumulator(pI, thread);
 
-    ptx_reg_t c_regs[4];
-    thread->get_vector_operand_values(dst, c_regs, 4);
-
-    ptx_reg_t pred = thread->get_operand_value(scale_d_pred, scale_d_pred,
-                                               PRED_TYPE, thread, 0);
-    bool include_c = (pred.pred & 0x1u) == 0;
-
-    ptx_reg_t d_regs[4];
-    for (int reg = 0; reg < 4; ++reg) {
+    for (unsigned reg = 0; reg < dst.get_vect_nelem(); ++reg) {
       int row = 0;
       int col = 0;
-      wgmma_m64n8_accumulator_coord(lane, reg, row, col);
+      wgmma_m64nX_accumulator_coord(lane, static_cast<int>(reg), row, col);
 
       int64_t product = 0;
       for (int k = 0; k < K; ++k) {
@@ -120,12 +136,15 @@ void wgmma_m64n8k32_int8_impl(const ptx_instruction *pI, core_t *core,
                    static_cast<int64_t>(B_mat[col * K + k]);
       }
 
-      int64_t result = product + (include_c ? c_regs[reg].s32 : 0);
-      d_regs[reg].s32 = saturate_s32(result);
+      int64_t result =
+          product + (include_c ? thread->get_reg(dst.vec_symbol(reg)).s32 : 0);
+      ptx_reg_t d_reg;
+      // Without .satfinite the s32 accumulator wraps modulo 2^32.
+      d_reg.s32 = saturate
+                      ? saturate_s32(result)
+                      : static_cast<int32_t>(static_cast<uint32_t>(result));
+      thread->set_reg(dst.vec_symbol(reg), d_reg);
     }
-
-    thread->set_vector_operand_values(dst, d_regs[0], d_regs[1], d_regs[2],
-                                      d_regs[3]);
   }
 }
 
