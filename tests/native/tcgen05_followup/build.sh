@@ -13,6 +13,8 @@ flags=(-std=c++17 -O3 -lineinfo -gencode arch=compute_100a,code=sm_100a -gencode
 mkdir "$out/source" "$out/objects" "$out/cubins" "$out/ptx"
 cp "$root/tests/native/tcgen05_followup/"{timing.cu,collect.sh,README.md} "$out/source/"
 cp "$root/tests/native/tcgen05_followup/collect.sh" "$out/collect.sh"
+cp "$root/tests/native/tcgen05_followup/collect_timing.py" "$out/"
+cp "$root/tests/native/tcgen05_isa/collect_correctness.py" "$out/"
 cp "$root/tests/native/tcgen05_boundaries/allocation_pressure.cu" "$out/source/"
 for name in tmem_shift_commit_test tmem_fence_handoff_test tmem_allocation_test; do
   cp "$root/tests/src/tcgen05/$name.cu" "$out/source/"

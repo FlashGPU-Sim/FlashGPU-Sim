@@ -3,15 +3,17 @@
 Build locally using `build.sh NEW_DIRECTORY` with CUDA 13.3; ship the complete
 result. Native and simulator executables are linked from identical device
 objects; disassembly equality is checked. No compilation is needed on B200.
-`collect.sh NEW_DIRECTORY` runs correctness, clock windows, allocator timeline,
-and NCU full/base-clock profiles. It never changes application clocks or shuts
+`collect_timing.py NEW_DIRECTORY` runs each clock probe in a fresh process and
+continues after a failed case, then collects allocator timelines and NCU full.
+The complete ISA package's collector covers numerical tests independently.
+The older `collect.sh` remains a fail-fast standalone shortcut. Neither changes application clocks nor shuts
 the machine down. Copy and hash-verify the result before releasing the server.
 
 ## Experiments
 
 * 12 correctness tests: existing SHIFT/remote commit, same-warp CP→MMA,
   new cross-warp CP completion→MMA, physical-address reuse and capacity pressure.
-* SHIFT: dependent-address serial completion, dependent-address burst, and
+* SHIFT: dependent-address serial completion and batches of
   16 independent 8-column destinations. Empty-loop/commit controls share the
   loop-counter instruction. Two lengths (64 and 256), three repetitions.
 * Notification: identical one/eight-CP work followed by local versus remote
