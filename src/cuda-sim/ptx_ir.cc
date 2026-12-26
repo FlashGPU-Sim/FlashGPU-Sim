@@ -1795,6 +1795,21 @@ ptx_instruction::ptx_instruction(
       case TCGEN05_WARPX4_OPTION:
       case TCGEN05_WARPX2_02_13_OPTION:
       case TCGEN05_WARPX2_01_23_OPTION:
+        break;
+      case TCGEN05_B8X16_OPTION:
+      case TCGEN05_B6X16_P32_OPTION:
+      case TCGEN05_B4X16_P64_OPTION:
+        // Decompression formats are tcgen05.cp qualifiers only; anywhere
+        // else (e.g. a TMA sub-byte tensor type) they must fail closed
+        // rather than parse and be silently ignored.
+        if (opcode != TCGEN05_CP_OP) {
+          printf("Error: tcgen05.cp decompression format option on "
+                 "non-tcgen05.cp opcode %s: %s\n",
+                 g_opcode_string[opcode], source ? source : "");
+          fflush(stdout);
+          exit(1);
+        }
+        break;
       case TCGEN05_PACK_16B_OPTION:
       case TCGEN05_UNPACK_16B_OPTION:
       case TCGEN05_BEFORE_THREAD_SYNC_OPTION:

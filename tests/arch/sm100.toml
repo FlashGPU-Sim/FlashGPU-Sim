@@ -79,4 +79,6 @@ sources = [
   "unit/rop_delay_output_test.cc",
   "unit/tcgen05_tmem_test.cc",
   "unit/tcgen05_timing_test.cc",
+  "unit/tcgen05_cp_test.cc",
+  "integration/tcgen05_cp_decompress_multicast_test.cu",
 ]
