@@ -522,6 +522,7 @@ breakaddr  TC; yylval->int_value = BREAKADDR_OP; return OPCODE;
 \.x8 TC; return X8_OPTION;
 \.x64 TC; return X64_OPTION;
 \.x128 TC; return X128_OPTION;
+\.sp TC; return TCGEN05_SP_OPTION;
 \.ws TC; return TCGEN05_WS_OPTION;
 \.collector::b0::discard TC; return TCGEN05_COLLECTOR_B0_DISCARD_OPTION;
 \.collector::b0::fill TC; return TCGEN05_COLLECTOR_B0_FILL_OPTION;

@@ -17,7 +17,7 @@ struct tcgen05_mma_metadata {
   tcgen05_mma_kind kind = tcgen05_mma_kind::half;
   tcgen05_native_profile profile = tcgen05_native_profile::unknown;
   unsigned m = 0, n = 0, k = 0, group = 1;
-  bool tmem_a = false, ws = false;
+  bool tmem_a = false, ws = false, sparse = false;
   unsigned shared_bytes[2][2] = {}; // peer rank, 128KiB address region
 };
 // Profile lookup is deliberately exact. Different accumulators, transpose,
@@ -34,6 +34,7 @@ tcgen05_metadata(tcgen05_mma_kind kind, const tcgen05_mma_descriptor_t &d,
   r.group = group;
   r.tmem_a = tmem_a;
   r.ws = ws;
+  r.sparse = d.sparse;
   if (d.sparse || d.transpose_a || d.transpose_b || d.d_type != 1 ||
       collector_reuse)
     return r;

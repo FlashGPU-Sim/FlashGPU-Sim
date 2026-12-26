@@ -61,8 +61,8 @@ tcgen05_dense_unscaled_compute(const tcgen05_mma_descriptor_t &desc,
       for (auto &word : input_f32)
         word = tcgen05_f32_to_bits(tcgen05_f16_to_f32(uint16_t(word)));
     auto output = tcgen05_mma_mxf8f6f4_compute_words(
-        desc, a, b, std::vector<uint8_t>(desc.m, 127),
-        std::vector<uint8_t>(desc.n, 127), input_f32, accumulate);
+        desc, a, b, std::vector<uint8_t>(desc.m * desc.k / 32, 127),
+        std::vector<uint8_t>(desc.n * desc.k / 32, 127), input_f32, accumulate);
     if (desc.d_type == TCGEN05_MMA_TYPE_FIELD_F16)
       for (auto &word : output)
         word = tcgen05_f32_to_f16(tcgen05_bits_to_f32(word));

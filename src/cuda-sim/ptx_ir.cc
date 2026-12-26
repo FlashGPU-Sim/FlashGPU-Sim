@@ -1833,6 +1833,7 @@ ptx_instruction::ptx_instruction(
       case X8_OPTION:
       case X64_OPTION:
       case X128_OPTION:
+      case TCGEN05_SP_OPTION:
       case TCGEN05_WS_OPTION:
       case TCGEN05_COLLECTOR_B0_DISCARD_OPTION:
       case TCGEN05_COLLECTOR_B0_FILL_OPTION:

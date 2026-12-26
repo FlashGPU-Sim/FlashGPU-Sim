@@ -5,6 +5,11 @@
 #include "mma_test_layout.h"
 
 namespace {
+__host__ __device__ unsigned sparse_indices(unsigned physical, unsigned chunk,
+                                             unsigned seed) {
+  const unsigned patterns[] = {4, 8, 12, 9, 13, 6, 14};
+  return patterns[(physical * 3 + chunk + seed) % 7];
+}
 __host__ __device__ int operand_value(unsigned index, unsigned k, unsigned seed,
                                       bool sign, bool b) {
   const int magnitude = (sign ? (b ? 60 : 100) : (b ? 220 : 190)) +
@@ -16,13 +21,14 @@ __host__ __device__ unsigned mask_word(unsigned rank, unsigned partition) {
 }
 template <unsigned G, unsigned M, unsigned N, bool SA, bool SB, bool TA,
           bool Saturate, bool Mask, unsigned Init, bool Accumulate,
-          unsigned Swizzle = 0>
+          unsigned Swizzle = 0, bool Sparse = false>
 __global__ __cluster_dims__(G, 1, 1) void integer_mma(unsigned *out) {
   constexpr unsigned LM = M / G, LN = N / G;
   constexpr bool Fold = G == 2 && M == 128;
   constexpr unsigned PN = Fold ? N / 2 : N;
   using A = MmaTestLayout<Swizzle, false, LM, 32, 1>;
-  using B = MmaTestLayout<Swizzle, false, LN, 32, 1>;
+  constexpr unsigned BK = Sparse ? 64 : 32;
+  using B = MmaTestLayout<Swizzle, false, LN, BK, 1>;
   __shared__ __align__(1024) unsigned char a[A::Storage], b[B::Storage];
   __shared__ __align__(8) unsigned long long barrier;
   __shared__ unsigned base;
@@ -31,9 +37,9 @@ __global__ __cluster_dims__(G, 1, 1) void integer_mma(unsigned *out) {
   for (unsigned i = t; i < LM * 32; i += 128)
     a[A::offset(i / 32, i % 32)] =
         (unsigned char)operand_value(i / 32, i % 32, seed, SA, false);
-  for (unsigned i = t; i < LN * 32; i += 128)
-    b[B::offset(i / 32, i % 32)] =
-        (unsigned char)operand_value(i / 32, i % 32, seed, SB, true);
+  for (unsigned i = t; i < LN * BK; i += 128)
+    b[B::offset(i / BK, i % BK)] =
+        (unsigned char)operand_value(i / BK, i % BK, seed, SB, true);
   const unsigned bar = (unsigned)__cvta_generic_to_shared(&barrier);
   if (!t)
     asm volatile("mbarrier.init.shared::cta.b64 [%0],1;" ::"r"(bar) : "memory");
@@ -56,6 +62,15 @@ __global__ __cluster_dims__(G, 1, 1) void integer_mma(unsigned *out) {
         "tcgen05.st.sync.aligned.32x32b.x1.b32 [%0],{%1};" ::"r"(base + col),
         "r"(Init)
         : "memory");
+  if constexpr (Sparse) {
+    for (unsigned word = 0; word < 2; ++word) {
+      unsigned packed = 0;
+      for (unsigned chunk = 0; chunk < 8; ++chunk)
+        packed |= sparse_indices(t, word * 8 + chunk, seed) << (chunk * 4);
+      asm volatile("tcgen05.st.sync.aligned.32x32b.x1.b32 [%0],{%1};" ::
+          "r"(base + 288 + word), "r"(packed) : "memory");
+    }
+  }
   if constexpr (TA) {
     const unsigned logical_row = Fold       ? t % 64
                                  : LM == 64 ? t / 32 * 16 + t % 16
@@ -94,7 +109,7 @@ __global__ __cluster_dims__(G, 1, 1) void integer_mma(unsigned *out) {
                                   ((unsigned long long)Swizzle << 61);
     const unsigned desc = (M / 16 << 24) | (N / 8 << 17) | (unsigned(SA) << 7) |
                           (unsigned(SB) << 10) | (2u << 4) |
-                          (unsigned(Saturate) << 3);
+                          (unsigned(Saturate) << 3) | (unsigned(Sparse) << 2);
     const unsigned ma[8] = {
         Mask ? mask_word(0, 0) : 0, Mask ? mask_word(0, 1) : 0,
         Mask ? mask_word(0, 2) : 0, Mask ? mask_word(0, 3) : 0,
@@ -117,11 +132,29 @@ __global__ __cluster_dims__(G, 1, 1) void integer_mma(unsigned *out) {
       "r"(ma[2]), "r"(ma[3]), "r"(ma[4]), "r"(ma[5]), "r"(ma[6]), "r"(ma[7]), \
       "r"(unsigned(Accumulate))                                               \
       : "memory")
+#define I8_SP_SINGLE(AOP, CONSTRAINT, VALUE)                                  \
+  asm volatile(                                                               \
+      "{ .reg .pred p; setp.ne.u32 p,%9,0; "                                  \
+      "tcgen05.mma.sp.cta_group::1.kind::i8 [%0]," AOP                         \
+      ",%2,[%3],%4,{%5,%6,%7,%8},p; }" :: "r"(base),                          \
+      CONSTRAINT(VALUE), "l"(bd), "r"(base + 288), "r"(desc),                  \
+      "r"(ma[0]), "r"(ma[1]), "r"(ma[2]), "r"(ma[3]),                         \
+      "r"(unsigned(Accumulate)) : "memory")
+#define I8_SP_PAIR(AOP, CONSTRAINT, VALUE)                                    \
+  asm volatile(                                                               \
+      "{ .reg .pred p; setp.ne.u32 p,%13,0; "                                 \
+      "tcgen05.mma.sp.cta_group::2.kind::i8 [%0]," AOP                         \
+      ",%2,[%3],%4,{%5,%6,%7,%8,%9,%10,%11,%12},p; }" :: "r"(base),           \
+      CONSTRAINT(VALUE), "l"(bd), "r"(base + 288), "r"(desc),                  \
+      "r"(ma[0]), "r"(ma[1]), "r"(ma[2]), "r"(ma[3]), "r"(ma[4]),             \
+      "r"(ma[5]), "r"(ma[6]), "r"(ma[7]), "r"(unsigned(Accumulate)) : "memory")
     if constexpr (G == 1) {
       if constexpr (TA) {
-        I8_SINGLE("[%1]", "r", base + 256);
+        if constexpr (Sparse) { I8_SP_SINGLE("[%1]", "r", base + 256); }
+        else { I8_SINGLE("[%1]", "r", base + 256); }
       } else {
-        I8_SINGLE("%1", "l", ad);
+        if constexpr (Sparse) { I8_SP_SINGLE("%1", "l", ad); }
+        else { I8_SINGLE("%1", "l", ad); }
       }
       asm volatile(
           "tcgen05.commit.cta_group::1.mbarrier::arrive::one.b64 [%0];" ::"r"(
@@ -129,9 +162,11 @@ __global__ __cluster_dims__(G, 1, 1) void integer_mma(unsigned *out) {
           : "memory");
     } else {
       if constexpr (TA) {
-        I8_PAIR("[%1]", "r", base + 256);
+        if constexpr (Sparse) { I8_SP_PAIR("[%1]", "r", base + 256); }
+        else { I8_PAIR("[%1]", "r", base + 256); }
       } else {
-        I8_PAIR("%1", "l", ad);
+        if constexpr (Sparse) { I8_SP_PAIR("%1", "l", ad); }
+        else { I8_PAIR("%1", "l", ad); }
       }
       asm volatile(
           "tcgen05.commit.cta_group::2.mbarrier::arrive::one.shared::cluster."
@@ -141,6 +176,8 @@ __global__ __cluster_dims__(G, 1, 1) void integer_mma(unsigned *out) {
     }
 #undef I8_SINGLE
 #undef I8_PAIR
+#undef I8_SP_SINGLE
+#undef I8_SP_PAIR
   }
   asm volatile(
       "{ .reg .pred p; wait: mbarrier.try_wait.parity.shared::cta.b64 "
@@ -178,7 +215,7 @@ __global__ __cluster_dims__(G, 1, 1) void integer_mma(unsigned *out) {
 }
 template <unsigned G, unsigned M, unsigned N, bool SA, bool SB, bool TA = false,
           bool Saturate = false, bool Mask = false, unsigned Init = 0x11223344,
-          bool Accumulate = false, unsigned Swizzle = 0>
+          bool Accumulate = false, unsigned Swizzle = 0, bool Sparse = false>
 void check_integer() {
   constexpr unsigned LM = M / G, LN = N / G;
   constexpr bool Fold = G == 2 && M == 128;
@@ -194,7 +231,7 @@ void check_integer() {
   cfg.numAttrs = 1;
   ASSERT_EQ(cudaLaunchKernelEx(&cfg,
                                integer_mma<G, M, N, SA, SB, TA, Saturate, Mask,
-                                           Init, Accumulate, Swizzle>,
+                                           Init, Accumulate, Swizzle, Sparse>,
                                dst),
             cudaSuccess);
   ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
@@ -216,7 +253,9 @@ void check_integer() {
       for (unsigned k = 0; k < 32; ++k)
         expected +=
             operand_value(arow, k, cluster * G + rank, SA, false) *
-            operand_value(col % LN, k, cluster * G + col / LN, SB, true);
+            operand_value(col % LN,
+                Sparse ? (k / 2 * 4 + ((sparse_indices(physical, k / 2, cluster * G + rank) >> (k % 2 * 2)) & 3)) : k,
+                cluster * G + col / LN, SB, true);
       if (Saturate)
         expected = expected > 2147483647ll    ? 2147483647ll
                    : expected < -2147483648ll ? -2147483648ll
@@ -261,5 +300,23 @@ TEST(Tcgen05IntegerMma, PairedMasksAndSaturation) {
   check_integer<2, 128, 64, true, false, true, true, true, 0x80000100, true>();
   check_integer<2, 256, 32, true, true, false, false, true, 0x7fffff00, true,
                 4>();
+}
+TEST(Tcgen05SparseByteMma, IntegerSharedAndTmem) {
+  check_integer<1, 64, 24, true, false, false, false, false, 7, true, 0, true>();
+  check_integer<1, 128, 48, false, true, true, false, false, 7, true, 4, true>();
+}
+TEST(Tcgen05SparseByteMma, IntegerMasksAndSaturation) {
+  check_integer<1, 64, 16, true, true, true, true, true, 0x7fffff00, true, 4, true>();
+  check_integer<1, 128, 32, true, false, false, false, true, 0x80000100, true, 2, true>();
+}
+TEST(Tcgen05SparseByteMma, PairedIntegerFoldedAndFull) {
+  check_integer<2, 128, 32, true, true, false, false, false, 7, true, 0, true>();
+  check_integer<2, 128, 64, true, false, true, false, false, 7, true, 0, true>();
+  check_integer<2, 256, 64, false, true, false, false, false, 7, true, 4, true>();
+  check_integer<2, 256, 256, false, false, true, false, false, 7, true, 2, true>();
+}
+TEST(Tcgen05SparseByteMma, PairedIntegerMasksAndSaturation) {
+  check_integer<2, 128, 64, true, false, true, true, true, 0x80000100, true, 0, true>();
+  check_integer<2, 256, 32, true, true, false, false, true, 0x7fffff00, true, 4, true>();
 }
 }  // namespace

@@ -3,6 +3,11 @@
 #include <vector>
 #include "mma_test_layout.h"
 
+__host__ __device__ unsigned pair_sparse_indices(unsigned row, unsigned chunk, unsigned rank) {
+  const unsigned indices[] = {4, 8, 12, 9, 13, 6, 14};
+  return indices[(row + chunk + rank * 3) % 7];
+}
+
 template <unsigned Kind>
 __device__ unsigned pair_element(float value) {
   if constexpr (Kind == 2) return __float_as_uint(value);
@@ -45,14 +50,15 @@ __device__ unsigned pair_packed_word(float a, unsigned rank, unsigned word,
 // aliasing.
 template <unsigned M, unsigned N, bool TmemA, bool Masked, unsigned Shift = 0,
           unsigned Kind = 2, unsigned BKind = Kind, bool TransposeA = false,
-          bool TransposeB = false, bool BlockScaled = false>
+          bool TransposeB = false, bool BlockScaled = false, bool Sparse = false>
 __global__ __cluster_dims__(2, 1, 1) void paired_unscaled_mma(float *out) {
   static_assert((!TransposeA && !TransposeB) || Kind == 2);
   static_assert(!BlockScaled || (Kind != 2 && Shift == 0 && !Masked));
   constexpr unsigned Alloc = BlockScaled ? 256 : 128;
   static_assert(!TmemA || !TransposeA);
   using A = MmaTestLayout<0, TransposeA, M / 2, 8, 4>;
-  using B = MmaTestLayout<0, TransposeB, N / 2, 8, 4>;
+  constexpr unsigned BWords = Sparse ? 16 : 8;
+  using B = MmaTestLayout<0, TransposeB, N / 2, BWords, 4>;
   __shared__ __align__(16) unsigned a[A::Storage / 4], b[B::Storage / 4];
   __shared__ __align__(8) unsigned long long barrier;
   __shared__ unsigned tmem;
@@ -67,8 +73,8 @@ __global__ __cluster_dims__(2, 1, 1) void paired_unscaled_mma(float *out) {
         Kind >= 3 ? pair_packed_word<Kind>(value, rank, k, false)
                   : pair_a_word<Kind>(value);
   }
-  for (unsigned i = t; i < N / 2 * 8; i += 128) {
-    const unsigned row = i / 8, k = i % 8;
+  for (unsigned i = t; i < N / 2 * BWords; i += 128) {
+    const unsigned row = i / BWords, k = i % BWords;
     unsigned bits = 0;
     if constexpr (BKind >= 3)
       bits = pair_packed_word<BKind>(0, rank, k, true);
@@ -102,6 +108,16 @@ __global__ __cluster_dims__(2, 1, 1) void paired_unscaled_mma(float *out) {
         "[%0],{%1,%1,%1,%1,%1,%1,%1,%1};" ::"r"(tmem + 64),
         "r"(bits)
         : "memory");
+    asm volatile("tcgen05.wait::st.sync.aligned;" ::: "memory");
+  }
+  if constexpr (Sparse) {
+    for (unsigned word = 0; word < 2; ++word) {
+      unsigned bits = 0;
+      for (unsigned chunk = 0; chunk < 8; ++chunk)
+        bits |= pair_sparse_indices(t, word * 8 + chunk, rank) << (chunk * 4);
+      asm volatile("tcgen05.st.sync.aligned.32x32b.x1.b32 [%0],{%1};" ::
+          "r"(tmem + 96 + word), "r"(bits) : "memory");
+    }
     asm volatile("tcgen05.wait::st.sync.aligned;" ::: "memory");
   }
   if constexpr (BlockScaled) {
@@ -141,7 +157,7 @@ __global__ __cluster_dims__(2, 1, 1) void paired_unscaled_mma(float *out) {
                             (BlockScaled ? (1u << 23) : 0x10) | (Kind << 7) |
                             (BKind << 10) | (1u << 13) |
                             (unsigned(TransposeA) << 15) |
-                            (unsigned(TransposeB) << 16);  // negate A
+                            (unsigned(TransposeB) << 16) | (Sparse ? 4u : 0u);  // negate A
       const unsigned mask = Masked && round ? 1 : 0;
 #define ISSUE_DENSE(KIND, SCALE, A, CONSTRAINT, VALUE)              \
   asm volatile(                                                     \
@@ -152,7 +168,19 @@ __global__ __cluster_dims__(2, 1, 1) void paired_unscaled_mma(float *out) {
       CONSTRAINT(VALUE), "l"(bd), "r"(desc), "r"(round), "r"(mask), \
       "r"(mask << 1), "r"(mask << 2), "r"(mask << 3), "n"(Shift)    \
       : "memory")
-      if constexpr (BlockScaled) {
+      if constexpr (Sparse) {
+        static_assert(!BlockScaled && Kind != 2 && Shift == 0);
+#define ISSUE_SPARSE(A, C, V) \
+        asm volatile( \
+            "{ .reg .pred p; setp.ne.u32 p,%4,0; " \
+            "tcgen05.mma.sp.cta_group::2.kind::f8f6f4 [%0]," A \
+            ",%2,[%9],%3,{%5,%6,%7,%8,%8,%7,%6,%5},p; }" :: "r"(tmem), \
+            C(V), "l"(bd), "r"(desc), "r"(round), "r"(mask), \
+            "r"(mask << 1), "r"(mask << 2), "r"(mask << 3), "r"(tmem + 96) : "memory")
+        if constexpr (TmemA) { ISSUE_SPARSE("[%1]", "r", tmem + 64); }
+        else { ISSUE_SPARSE("%1", "l", ad); }
+#undef ISSUE_SPARSE
+      } else if constexpr (BlockScaled) {
 #define ISSUE_SCALED(A, C, V)                                                \
   asm volatile(                                                              \
       "{ .reg .pred p; setp.ne.u32 p,%6,0; "                                 \
@@ -227,7 +255,7 @@ __global__ __cluster_dims__(2, 1, 1) void paired_unscaled_mma(float *out) {
 template <unsigned M, unsigned N, bool TmemA, bool Masked = false,
           unsigned Shift = 0, unsigned Kind = 2, unsigned BKind = Kind,
           bool TransposeA = false, bool TransposeB = false,
-          bool BlockScaled = false>
+          bool BlockScaled = false, bool Sparse = false>
 void check_unscaled_pair() {
   float *dst = nullptr;
   ASSERT_EQ(cudaMalloc(&dst, 2 * M * N * sizeof(float)), cudaSuccess);
@@ -242,7 +270,7 @@ void check_unscaled_pair() {
   ASSERT_EQ(cudaLaunchKernelEx(
                 &cfg,
                 paired_unscaled_mma<M, N, TmemA, Masked, Shift, Kind, BKind,
-                                    TransposeA, TransposeB, BlockScaled>,
+                                    TransposeA, TransposeB, BlockScaled, Sparse>,
                 dst),
             cudaSuccess);
   ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
@@ -257,7 +285,7 @@ void check_unscaled_pair() {
           M == 128 ? row % 64 + (col / (N / 2)) * 64 : row % 128;
       const unsigned mask_bit = rank ? 3 - lane / 32 : lane / 32;
       const bool masked = Masked && lane % 32 == mask_bit;
-      const float dot =
+      float dot =
           Kind >= 3
               ? -48.0f * (rank + 1) * (row % 2 + 1) * (col / (N / 2) + 1) *
                     ((row / M + (TmemA && M == 128 ? col / (N / 2) : 0)) % 2
@@ -266,6 +294,19 @@ void check_unscaled_pair() {
               : (Kind == 2 ? -20.0f : -80.0f) * (rank + 1) * (row % 4 + 1) *
                     (row / M + 1) * (col / (N / 2) + 1) *
                     (TmemA && M == 128 ? col / (N / 2) + 1 : 1);
+      if constexpr (Sparse) {
+        const float av = Kind >= 3 ? float((rank + 1) * (row % 2 + 1)) *
+            ((row / M + (TmemA && M == 128 ? col / (N / 2) : 0)) % 2 ? -1.0f : 1.0f)
+            : float((rank + 1) * (row % 4 + 1) * (row / M + 1) *
+                (TmemA && M == 128 ? col / (N / 2) + 1 : 1));
+        dot = 0;
+        for (unsigned k = 0; k < 32; ++k) {
+          const unsigned indices = pair_sparse_indices(lane, k / 2, rank);
+          const unsigned bk = k / 2 * 4 + ((indices >> (k % 2 * 2)) & 3);
+          const float bv = float((col / (N / 2) + 1) * (bk % (BKind >= 3 ? 2 : 4) + 1));
+          dot -= av * bv;
+        }
+      }
       EXPECT_EQ(values[row * N + col],
                 (masked ? 1.0f : 1.0f + 1.0f / (1u << Shift)) * dot *
                     (BlockScaled ? float(1u << (rank + col / (N / 2))) : 1.0f))
@@ -338,4 +379,19 @@ TEST(Tcgen05ScaledPair, MixedTmemFp8AndFp4) {
 TEST(Tcgen05ScaledPair, MixedTmemFp6AndDifferentFormats) {
   check_unscaled_pair<128, 32, true, false, 0, 3, 4, false, false, true>();
   check_unscaled_pair<256, 64, true, false, 0, 4, 5, false, false, true>();
+}
+
+TEST(Tcgen05SparseByteMma, PairedFloat8SharedAndTmem) {
+  check_unscaled_pair<128, 32, false, false, 0, 0, 0, false, false, false, true>();
+  check_unscaled_pair<256, 64, false, true, 0, 1, 1, false, false, false, true>();
+  check_unscaled_pair<128, 64, true, true, 0, 0, 1, false, false, false, true>();
+  check_unscaled_pair<256, 32, true, false, 0, 1, 0, false, false, false, true>();
+}
+TEST(Tcgen05SparseByteMma, PairedSmallFloatSharedAndTmem) {
+  check_unscaled_pair<128, 32, false, true, 0, 3, 3, false, false, false, true>();
+  check_unscaled_pair<256, 32, true, true, 0, 3, 5, false, false, false, true>();
+  check_unscaled_pair<256, 32, false, false, 0, 4, 0, false, false, false, true>();
+  check_unscaled_pair<128, 64, true, false, 0, 4, 4, false, false, false, true>();
+  check_unscaled_pair<128, 32, false, true, 0, 5, 1, false, false, false, true>();
+  check_unscaled_pair<256, 32, true, true, 0, 5, 3, false, false, false, true>();
 }

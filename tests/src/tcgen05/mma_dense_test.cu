@@ -21,6 +21,10 @@ enum PatternFlags : unsigned {
   kShiftBase = 256,
   kNegatedAccumulatorPredicate = 512
 };
+unsigned sparse_pattern(unsigned row, unsigned chunk) {
+  constexpr unsigned patterns[] = {4, 8, 12, 9, 13, 6, 14};
+  return patterns[(row * 3 + chunk) % 7];
+}
 float pattern_a(unsigned row, unsigned k, bool half_output) {
   float value = float((row % 3 + 1 + row / 64) * (k % 2 + 1));
   if (half_output)
@@ -51,7 +55,7 @@ unsigned packed_bits(float value) {
   }
   std::abort();
 }
-template <unsigned Kind, unsigned M, unsigned N, bool TmemA, unsigned Flags>
+template <unsigned Kind, unsigned M, unsigned N, bool TmemA, unsigned Flags, bool Sparse = false>
 struct PatternLayouts {
   static constexpr unsigned Mode = (Flags & 224) == kSwizzle32          ? 6
                                    : (Flags & 224) == kSwizzle64        ? 4
@@ -63,13 +67,13 @@ struct PatternLayouts {
         bool(Flags &kTransposeA), TmemA ? 128 : M, Kind < 2 ? 16 : 32,
         Kind<2 ? 2 : 1, TmemA ? 0 : Prefix>;
   using B = MmaTestLayout < Mode, bool(Flags &kTransposeB), N,
-        Kind < 2 ? 16 : 32, Kind<2 ? 2 : 1, Prefix>;
+        (Kind < 2 ? 16 : 32) * (Sparse ? 2 : 1), Kind<2 ? 2 : 1, Prefix>;
 };
 template <unsigned Kind, unsigned M, unsigned N = 16, bool WS = false,
-          bool TmemA = false, unsigned Flags = 0, bool BlockScaled = false>
+          bool TmemA = false, unsigned Flags = 0, bool BlockScaled = false, bool Sparse = false>
 __global__ void dense_patterns(const unsigned char *input, float *output) {
   constexpr unsigned K = Kind < 2 ? 16 : 32;
-  constexpr unsigned ARows = TmemA ? 128 : M, Alloc = BlockScaled     ? 512
+  constexpr unsigned ARows = TmemA ? 128 : M, Alloc = (BlockScaled || Sparse) ? 512
                                                       : (WS || TmemA) ? 256
                                                                       : 32;
   static_assert(!BlockScaled ||
@@ -77,7 +81,7 @@ __global__ void dense_patterns(const unsigned char *input, float *output) {
   constexpr unsigned Origin = Flags & kUpperDatapaths ? 16 : 0;
   static_assert(!TmemA || !(Flags & kTransposeA));
   static_assert(!Origin || (M == 64 && !WS));
-  using Layouts = PatternLayouts<Kind, M, N, TmemA, Flags>;
+  using Layouts = PatternLayouts<Kind, M, N, TmemA, Flags, Sparse>;
   using A = typename Layouts::A;
   using B = typename Layouts::B;
   __shared__ __align__(1024) unsigned char a[A::Storage], b[B::Storage];
@@ -127,6 +131,17 @@ __global__ void dense_patterns(const unsigned char *input, float *output) {
     __syncthreads();
     asm volatile("tcgen05.fence::after_thread_sync;" ::: "memory");
   }
+  if constexpr (Sparse) {
+    const auto *metadata = reinterpret_cast<const unsigned *>(input + A::Storage + B::Storage);
+    for (unsigned word = 0; word < 2; ++word) {
+      const unsigned packed = metadata[t * 2 + word];
+      asm volatile("tcgen05.st.sync.aligned.32x32b.x1.b32 [%0],{%1};" ::
+          "r"(base + 384 + word), "r"(packed) : "memory");
+    }
+    asm volatile("tcgen05.wait::st.sync.aligned; tcgen05.fence::before_thread_sync;" ::: "memory");
+    __syncthreads();
+    asm volatile("tcgen05.fence::after_thread_sync;" ::: "memory");
+  }
   const unsigned destination = base + (Origin << 16);
   asm volatile("fence.proxy.async.shared::cta;" ::: "memory");
   if (t == 0) {
@@ -148,7 +163,7 @@ __global__ void dense_patterns(const unsigned char *input, float *output) {
                           (format << 7) | (format << 10) | (1u << 13) |
                           ((Flags & kTransposeA ? 1u : 0u) << 15) |
                           ((Flags & kTransposeB ? 1u : 0u) << 16) |
-                          ((Flags & kNegateB ? 1u : 0u) << 14);
+                          ((Flags & kNegateB ? 1u : 0u) << 14) | (Sparse ? 4u : 0u);
 #define DENSE_MMA(KIND)                                                      \
   asm volatile(                                                              \
       "{ .reg .pred p; mov.pred p,0; tcgen05.mma.cta_group::1.kind::" KIND   \
@@ -156,7 +171,21 @@ __global__ void dense_patterns(const unsigned char *input, float *output) {
       " [%0],%1,%2,%3,p; }" ::"r"(destination),                              \
       "l"(ad), "l"(bd), "r"(desc)                                            \
       : "memory")
-    if constexpr (BlockScaled) {
+    if constexpr (Sparse) {
+      static_assert(Kind >= 2 && !WS && !BlockScaled);
+#define SPARSE_MMA(A, C, V) \
+      asm volatile( \
+          "{ .reg .pred p; mov.pred p,0; " \
+          "tcgen05.mma.sp.cta_group::1.kind::f8f6f4 [%0]," A \
+          ",%2,[%4],%3,p; mov.pred p,1; " \
+          "tcgen05.mma.sp.cta_group::1.kind::f8f6f4 [%0]," A \
+          ",%2,[%4],%3,p; }" :: "r"(destination), C(V), "l"(bd), "r"(desc), \
+          "r"(base + 384 + (Origin << 16)) : "memory")
+      if constexpr (TmemA) {
+        SPARSE_MMA("[%1]", "r", base + 128 + (Origin << 16));
+      } else { SPARSE_MMA("%1", "l", ad); }
+#undef SPARSE_MMA
+    } else if constexpr (BlockScaled) {
 #define SCALED_MMA(A, C, V)                                                 \
   asm volatile(                                                             \
       "{ .reg .pred p; mov.pred p,0; "                                      \
@@ -262,17 +291,17 @@ __global__ void dense_patterns(const unsigned char *input, float *output) {
   }
 }
 template <unsigned Kind, unsigned M, unsigned N = 16, bool WS = false,
-          bool TmemA = false, unsigned Flags = 0, bool BlockScaled = false>
+          bool TmemA = false, unsigned Flags = 0, bool BlockScaled = false, bool Sparse = false>
 void check_dense() {
   constexpr unsigned K = Kind < 2 ? 16 : 32, bytes = Kind < 2 ? 2 : 1;
   constexpr unsigned ARows = TmemA ? 128 : M;
-  using Layouts = PatternLayouts<Kind, M, N, TmemA, Flags>;
+  using Layouts = PatternLayouts<Kind, M, N, TmemA, Flags, Sparse>;
   using A = typename Layouts::A;
   using B = typename Layouts::B;
-  std::vector<unsigned char> input(A::Storage + B::Storage);
+  std::vector<unsigned char> input(A::Storage + B::Storage + (Sparse ? 1024 : 0));
   auto fill = [&](unsigned rows, unsigned start, bool is_b) {
     for (unsigned r = 0; r < rows; ++r)
-      for (unsigned k = 0; k < K; ++k) {
+      for (unsigned k = 0; k < K * (Sparse && is_b ? 2 : 1); ++k) {
         float value = Kind >= 4 ? packed_pattern(r, k, is_b)
                       : is_b
                           ? float(int((r + k) % 5) - 2)
@@ -316,13 +345,20 @@ void check_dense() {
   };
   fill(ARows, 0, false);
   fill(N, A::Storage, true);
+  if constexpr (Sparse) {
+    auto *metadata = reinterpret_cast<unsigned *>(input.data() + A::Storage + B::Storage);
+    for (unsigned row = 0; row < 128; ++row)
+      for (unsigned word = 0; word < 2; ++word)
+        for (unsigned chunk = 0; chunk < 8; ++chunk)
+          metadata[row * 2 + word] |= sparse_pattern(row, word * 8 + chunk) << (chunk * 4);
+  }
   unsigned char *in = nullptr;
   float *out = nullptr;
   ASSERT_EQ(cudaMalloc(&in, input.size()), cudaSuccess);
   ASSERT_EQ(cudaMalloc(&out, 2 * M * N * 4), cudaSuccess);
   ASSERT_EQ(cudaMemcpy(in, input.data(), input.size(), cudaMemcpyHostToDevice),
             cudaSuccess);
-  dense_patterns<Kind, M, N, WS, TmemA, Flags, BlockScaled>
+  dense_patterns<Kind, M, N, WS, TmemA, Flags, BlockScaled, Sparse>
       <<<2, 128>>>(in, out);
   ASSERT_EQ(cudaGetLastError(), cudaSuccess);
   ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
@@ -340,13 +376,16 @@ void check_dense() {
                                             (Flags & kUpperDatapaths ? 16 : 0)
                                       : r;
         float dot = 0;
-        for (unsigned k = 0; k < K; ++k)
+        for (unsigned k = 0; k < K; ++k) {
+          const unsigned physical_row = M == 128 ? r : r / 16 * 32 + r % 16 + (Flags & kUpperDatapaths ? 16 : 0);
+          const unsigned bk = Sparse ? k / 2 * 4 + ((sparse_pattern(physical_row, k / 2) >> (k % 2 * 2)) & 3) : k;
           dot += (Flags & kNegateB ? 1 : -1) *
                  (Kind >= 4
                       ? packed_pattern(ar, k, false)
                       : pattern_a(ar, k, Kind < 2 && (Flags & kHalfOutput))) *
-                 (Kind >= 4 ? packed_pattern(n, k, true)
-                            : float(int((n + k) % 5) - 2));
+                 (Kind >= 4 ? packed_pattern(n, bk, true)
+                            : float(int((n + bk) % 5) - 2));
+        }
         expected = Flags & kHalfOutput
                        ? __half2float(__float2half(
                              __half2float(__float2half(dot)) + dot))
@@ -489,4 +528,21 @@ TEST(Tcgen05Mma, MixedTmemWithTransposedB) {
   check_dense<2, 128, 16, false, true, kTransposeB | kSwizzle32, true>();
   check_dense<4, 128, 16, false, true, kTransposeB | kSwizzle64, true>();
   check_dense<6, 128, 16, false, true, kTransposeB | kSwizzle64, true>();
+}
+
+TEST(Tcgen05SparseByteMma, Float8SharedAndTmem) {
+  check_dense<2, 64, 8, false, false, 0, false, true>();
+  check_dense<3, 128, 16, false, true, kTransposeB, false, true>();
+}
+TEST(Tcgen05SparseByteMma, Float8TransposeAndHalfOutput) {
+  check_dense<2, 64, 24, false, false, kTransposeA | kTransposeB | kHalfOutput, false, true>();
+  check_dense<3, 64, 16, false, true, kUpperDatapaths | kSwizzle64, false, true>();
+}
+TEST(Tcgen05SparseByteMma, PackedSmallFloatSharedAndTmem) {
+  check_dense<4, 128, 16, false, false, kTransposeA | kTransposeB, false, true>();
+  check_dense<4, 64, 16, false, true, 0, false, true>();
+  check_dense<5, 64, 16, false, false, kSwizzle128, false, true>();
+  check_dense<5, 128, 16, false, true, kTransposeB, false, true>();
+  check_dense<6, 128, 16, false, false, kTransposeA, false, true>();
+  check_dense<6, 64, 16, false, true, kUpperDatapaths | kTransposeB, false, true>();
 }

@@ -36,7 +36,8 @@ inline std::vector<uint32_t> tcgen05_mma_i8_compute_words(
     const tcgen05_mma_descriptor_t &d, const std::vector<uint8_t> &a,
     const std::vector<uint8_t> &b, const std::vector<uint32_t> &input,
     bool accumulate) {
-  assert(d.d_type == 2 && d.a_type <= 1 && d.b_type <= 1 && d.k == 32);
+  assert(d.d_type == 2 && d.a_type <= 1 && d.b_type <= 1 &&
+         (d.k == 32 || (d.sparse && d.k == 64)));
   assert(!d.transpose_a && !d.transpose_b && !d.negate_a && !d.negate_b);
   assert(a.size() == d.m * d.k && b.size() == d.n * d.k);
   assert(!accumulate || input.size() == d.m * d.n);

@@ -1,7 +1,7 @@
 #include "../../gpu-sim.h"
-#include "dense_unscaled.h"
 #include "operands.h"
 #include "ptx_internal.h"
+#include "sparse_mma.h"
 class ptx_recognizer;
 typedef void *yyscan_t;
 #include "ptx.tab.h"
@@ -16,18 +16,23 @@ static void dense_unscaled_mma_ptx(const ptx_instruction *inst,
   const bool tmem_a = inst->operand_lookup(1).is_memory_operand();
   constexpr bool tf32 = std::is_same_v<T, uint32_t>;
   const bool integer = tcgen05_has_option(inst, TCGEN05_KIND_I8_OPTION);
-  const auto raw = tcgen05_read_operand(inst, thread, 3).u32;
-  const auto desc = integer ? tcgen05_decode_i8_mma_descriptor(raw, group)
-                    : tf32  ? tcgen05_decode_tf32_mma_descriptor(raw, group)
-                            : tcgen05_decode_fp8_mma_descriptor(raw, group);
+  const bool sparse = tcgen05_has_option(inst, TCGEN05_SP_OPTION);
+  assert(!sparse || !tf32);
+  const unsigned descriptor_operand = sparse ? 4 : 3;
+  const auto raw = tcgen05_read_operand(inst, thread, descriptor_operand).u32;
+  const auto desc =
+      sparse    ? tcgen05_decode_sparse_byte_descriptor(raw, group, integer)
+      : integer ? tcgen05_decode_i8_mma_descriptor(raw, group)
+      : tf32    ? tcgen05_decode_tf32_mma_descriptor(raw, group)
+                : tcgen05_decode_fp8_mma_descriptor(raw, group);
   const auto m = desc.m, n = desc.n, local_m = m / group;
   const bool folded = group == 2 && m == 128;
-  unsigned enable = 4;
+  unsigned enable = descriptor_operand + 1;
   std::vector<uint32_t> disable_lanes(4 * group, 0);
-  if (inst->operand_lookup(4).is_vector()) {
-    disable_lanes = tcgen05_read_disable_output_lanes(inst->operand_lookup(4),
-                                                      thread, group);
-    enable = 5;
+  if (inst->operand_lookup(enable).is_vector()) {
+    disable_lanes = tcgen05_read_disable_output_lanes(
+        inst->operand_lookup(enable), thread, group);
+    ++enable;
   }
   assert(tf32 || inst->get_num_operands() == enable + 1);
   const unsigned scale_input_d =
@@ -53,7 +58,8 @@ static void dense_unscaled_mma_ptx(const ptx_instruction *inst,
     shared_reads.begin_operand();
     std::vector<T> values;
     const bool ok = tcgen05_gather_unscaled(
-        sd, rows, desc.k, group, format, transpose, values,
+        sd, rows, sparse && operand == 1 ? desc.k / 2 : desc.k, group, format,
+        transpose, values,
         [&](unsigned rank, uint32_t address, void *value, unsigned bytes) {
           shared_reads.add(address, bytes, rank);
           targets[rank].smem->read(address, bytes, value);
@@ -71,7 +77,33 @@ static void dense_unscaled_mma_ptx(const ptx_instruction *inst,
       input.insert(input.end(), part.begin(), part.end());
     }
   std::vector<uint32_t> output;
-  if (tmem_a) {
+  if (sparse) {
+    if constexpr (!tf32) {
+      const uint32_t meta =
+          tcgen05_eval_address(inst->operand_lookup(3), thread);
+      assert((meta >> 16) == (dst >> 16));
+      std::vector<std::vector<uint32_t>> metadata(group);
+      std::vector<std::vector<uint8_t>> physical, expanded;
+      if (tmem_a)
+        physical.resize(group);
+      for (unsigned rank = 0; rank < group; ++rank) {
+        metadata[rank] =
+            tm.read_matrix_words(scope(rank), meta & 0xffff, 128, 2);
+        if (tmem_a)
+          physical[rank] = tcgen05_unpack_dense_a<uint8_t>(
+              tm.read_matrix_words(scope(rank), aptr & 0xffff, 128, 8),
+              desc.a_type);
+      }
+      const bool valid = tcgen05_expand_sparse_byte_a(
+          desc, tmem_a ? std::vector<uint8_t>{} : gather(1, m), physical,
+          metadata, folded, dst >> 16, expanded);
+      assert(valid && "Invalid sparse MMA metadata indices");
+      auto expanded_desc = desc;
+      expanded_desc.transpose_a = false;
+      output = tcgen05_dense_unscaled_tmem_compute(
+          expanded_desc, expanded, b, input, accumulate, folded, dst >> 16, 0);
+    }
+  } else if (tmem_a) {
     std::vector<std::vector<T>> physical(group);
     for (unsigned rank = 0; rank < group; ++rank)
       physical[rank] = tcgen05_unpack_dense_a<T>(
@@ -92,7 +124,7 @@ static void dense_unscaled_mma_ptx(const ptx_instruction *inst,
                          local_m, n, folded, disable_lanes.data() + rank * 4);
   }
   inst_t::tcgen05_dyn_info_t timing;
-  timing.mma_work = 2ull * m * n * desc.k;
+  timing.mma_work = 2ull * m * n * desc.k / (sparse ? 2 : 1);
   timing.mma = tcgen05_metadata(integer ? tcgen05_mma_kind::i8
                                 : tf32  ? tcgen05_mma_kind::tf32
                                         : tcgen05_mma_kind::fp8,

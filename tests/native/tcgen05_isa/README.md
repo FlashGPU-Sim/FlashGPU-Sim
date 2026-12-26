@@ -41,3 +41,11 @@ Blackwell does **not** support UE4M3 + block32, UE5M3, or the 128-lane SFA
 layout; those are explicitly excluded even if the generic opcode compiles.
 The new block16 forms have no measured recurrence profile and must not use
 the existing block32 calibration as evidence of timing accuracy.
+
+`Tcgen05SparseByteMma.*` covers SM100 ordinary K64 sparse I8 and
+f8f6f4, including nonuniform 2:4 indices, shared/TMEM A, folded/full CTA2,
+transpose, packed FP6/FP4, output masks and integer saturation. Both frontends
+use the common expansion and MMA backends. Sparse work counts actual nonzero
+multiply-adds, with the logical K retained in metadata; no dense recurrence
+profile is substituted. Half/TF32, block-scaled and WS sparse forms are not
+covered by this suite. Native correctness and timing remain to be measured.

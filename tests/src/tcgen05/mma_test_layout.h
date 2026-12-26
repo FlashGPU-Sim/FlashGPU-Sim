@@ -8,11 +8,13 @@ template <unsigned Mode, bool Transpose, unsigned Rows, unsigned K,
 struct MmaTestLayout {
   static_assert(Mode != 1 || Transpose, "32B atoms require MN-major");
   static constexpr unsigned Width = Mode == 6 ? 32 : Mode == 4 ? 64 : 128;
+  static_assert(!Mode || Transpose || Width >= K * Bytes,
+                "K-major rows must fit within the swizzle width");
   static constexpr unsigned KAtom = Mode == 1 ? 4 : 8;
   static constexpr unsigned MnAtom = Width / Bytes;
   static constexpr unsigned Lbo = !Mode ? 128 : Transpose ? K * Width : 16;
   static constexpr unsigned Sbo =
-      !Mode ? (Transpose ? K * 16 : 256) : (Transpose ? KAtom : 8) * Width;
+      !Mode ? (Transpose ? K * 16 : 8 * ((K * Bytes + 15) / 16) * 16) : (Transpose ? KAtom : 8) * Width;
   static constexpr unsigned Storage =
       !Mode ? (Transpose ? ((Rows * Bytes + 15) / 16) * K * 16
                          : ((Rows + 7) / 8) * 8 * ((K * Bytes + 15) / 16) * 16)
@@ -25,7 +27,7 @@ struct MmaTestLayout {
       address = Transpose ? (row / (16 / Bytes)) * Sbo +
                                 (row % (16 / Bytes)) * Bytes + (k / 8) * 128 +
                                 (k % 8) * 16
-                          : (row / 8) * 256 + (row % 8) * 16 +
+                          : (row / 8) * Sbo + (row % 8) * 16 +
                                 (k * Bytes / 16) * 128 + k * Bytes % 16;
       return address;
     }

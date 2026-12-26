@@ -1433,6 +1433,22 @@ TEST(SassTimingProjectionTest, TcgenMmaReadsAllDescriptorAndScaleRegisters) {
   }
 }
 
+TEST(SassTimingProjectionTest, SparseMmaReadsMetadataAddress) {
+  for (const char *op :
+       {"UTCQMMA", "UTCQMMA.2CTA", "UTCIMMA", "UTCIMMA.2CTA"}) {
+    const timing_instruction inst(official_instruction(
+        0, op, "gdesc[UR2],gdesc[UR4],tmem[UR6],tmem[UR12],idesc[UR8],UP0"));
+    std::vector<unsigned> sources;
+    for (unsigned i = 0; i < inst.incount; ++i)
+      sources.push_back(inst.arch_reg.src[i]);
+    for (unsigned reg : {2u, 3u, 4u, 5u, 6u, 8u, 12u})
+      EXPECT_NE(std::find(sources.begin(), sources.end(), 257u + reg),
+                sources.end())
+          << op << ':' << reg;
+    EXPECT_EQ(inst.tcgen05_info.operation, inst_t::tcgen05_static_info_t::MMA);
+  }
+}
+
 TEST(SassTimingProjectionTest, TmemCopyUsesCommonShapeTimingIndices) {
   const char *opcodes[] = {
       "UTCCP.T.S", "UTCCP.T.S.128dp128bit", "UTCCP.T.S.2x64dp128bit_lw02_lw13",

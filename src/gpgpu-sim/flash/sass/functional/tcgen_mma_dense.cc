@@ -42,8 +42,10 @@ static step_result half_mma_scaled(const instruction &inst, warp_state &state,
       br.index >= kZeroUniformRegister - 1 ||
       inst.operands.back().kind != operand_kind::kUniformPredicate)
     return unsupported(inst, "unqualified UTCHMMA operand layout");
-  if (state.read_uniform_register(metadata.index) != 0)
-    return unsupported(inst, "half MMA sparse/masked metadata is unqualified");
+  const uint32_t idesc = state.read_uniform_register(dr.index);
+  const bool sparse = idesc & 4;
+  if (!sparse && state.read_uniform_register(metadata.index) != 0)
+    return unsupported(inst, "dense MMA requires a zero metadata operand");
   std::vector<uint32_t> disable_lanes(4 * group, 0);
   uint64_t ws_mask = 0;
   if (inst.operands.size() == 7) {
@@ -59,7 +61,6 @@ static step_result half_mma_scaled(const instruction &inst, warp_state &state,
       return unsupported(inst, "invalid MMA output-lane mask");
     }
   }
-  const uint32_t idesc = state.read_uniform_register(dr.index);
   const unsigned m = ((idesc >> 24) & 31) * 16;
   const unsigned n = ((idesc >> 17) & 63) * 8;
   const unsigned af = (idesc >> 7) & 7, bf = (idesc >> 10) & 7;

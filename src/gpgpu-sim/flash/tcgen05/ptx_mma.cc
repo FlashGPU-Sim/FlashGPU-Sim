@@ -182,6 +182,9 @@ void handle_tcgen05_mma_inst(const ptx_instruction *pI,
                              ptx_thread_info *thread) {
   assert(pI->get_num_operands() >= 5);
   const bool ws = tcgen05_has_option(pI, TCGEN05_WS_OPTION);
+  assert(!tcgen05_has_option(pI, TCGEN05_SP_OPTION) ||
+         (!ws && (tcgen05_has_option(pI, TCGEN05_KIND_I8_OPTION) ||
+                  tcgen05_has_option(pI, TCGEN05_KIND_F8F6F4_OPTION))));
   const auto collector = ws_collector_control(pI);
   assert((!ws || tcgen05_has_option(pI, TCGEN05_KIND_F16_OPTION)) &&
          "Only F16/BF16 WS MMA has been qualified");

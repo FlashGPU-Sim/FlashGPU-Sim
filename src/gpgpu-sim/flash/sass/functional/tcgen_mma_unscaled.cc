@@ -1,4 +1,4 @@
-#include "../../tcgen05/dense_unscaled.h"
+#include "../../tcgen05/sparse_mma.h"
 #include "tcgen_mma_internal.h"
 namespace flash_gpgpu_sim {
 namespace sass {
@@ -18,14 +18,18 @@ dense_unscaled_mma(const instruction &inst, warp_state &state,
        inst.opcode == "UTCIMMA.2CTA")
           ? 2
           : 1;
-  if (inst.opcode == "UTCHMMA.WS" ||
-      !(integer ? tcgen05_i8_descriptor_supported(idesc, group)
-        : tf32  ? tcgen05_tf32_descriptor_supported(idesc, group)
-                : tcgen05_fp8_descriptor_supported(idesc, group)))
+  const bool sparse = idesc & 4;
+  if (inst.opcode == "UTCHMMA.WS" || (tf32 && sparse) ||
+      !(sparse ? tcgen05_sparse_byte_descriptor_supported(idesc, group, integer)
+        : integer ? tcgen05_i8_descriptor_supported(idesc, group)
+        : tf32    ? tcgen05_tf32_descriptor_supported(idesc, group)
+                  : tcgen05_fp8_descriptor_supported(idesc, group)))
     return unsupported(inst, "unqualified unscaled MMA descriptor");
-  const auto desc = integer ? tcgen05_decode_i8_mma_descriptor(idesc, group)
-                    : tf32  ? tcgen05_decode_tf32_mma_descriptor(idesc, group)
-                            : tcgen05_decode_fp8_mma_descriptor(idesc, group);
+  const auto desc =
+      sparse    ? tcgen05_decode_sparse_byte_descriptor(idesc, group, integer)
+      : integer ? tcgen05_decode_i8_mma_descriptor(idesc, group)
+      : tf32    ? tcgen05_decode_tf32_mma_descriptor(idesc, group)
+                : tcgen05_decode_fp8_mma_descriptor(idesc, group);
   const auto m = desc.m, n = desc.n, local_m = m / group;
   const bool folded = group == 2 && m == 128;
   if (!tcgen05_mma_tmem_alignment_supported(local_m, folded, destination,
@@ -39,6 +43,11 @@ dense_unscaled_mma(const instruction &inst, warp_state &state,
       !shared_descriptor(read_uniform_register_pair(state, br.index), bd,
                          context, desc.transpose_b))
     return unsupported(inst, "unqualified unscaled shared descriptor");
+  uint32_t metadata_address = 0;
+  if (sparse && (!tmem_address(inst.operands[3], state, metadata_address) ||
+                 (metadata_address >> 16) != (destination >> 16)))
+    return unsupported(inst,
+                       "sparse metadata and destination alignment differ");
   functional_tcgen_state *tmem[2] = {};
   functional_memory *memories[2] = {};
   for (unsigned rank = 0; rank < group; ++rank) {
@@ -59,18 +68,23 @@ dense_unscaled_mma(const instruction &inst, warp_state &state,
                                 folded ? n / 2 : n))
         return unsupported(inst, "unscaled MMA destination exceeds allocation");
     }
+    if (sparse)
+      for (unsigned row = 0; row < 128; ++row)
+        if (!tmem[rank]->contains((metadata_address & 0xffff) + (row << 16), 2))
+          return unsupported(inst, "sparse metadata exceeds allocation");
     if (tmem_a)
       for (unsigned row = 0; row < 128; ++row)
         if (!tmem[rank]->contains((a_address & 0xffff) + (row << 16),
-                                  desc.k * sizeof(T) / 4))
+                                  desc.k * sizeof(T) / (sparse ? 8 : 4)))
           return unsupported(inst, "unscaled MMA A exceeds allocation");
   }
   mma_shared_reads shared_reads;
   auto gather = [&](const tcgen05_shared_descriptor_t &sd, unsigned rows,
-                    uint8_t format, bool transpose, std::vector<T> &values) {
+                    unsigned k, uint8_t format, bool transpose,
+                    std::vector<T> &values) {
     shared_reads.begin_operand();
     return tcgen05_gather_unscaled(
-        sd, rows, desc.k, group, format, transpose, values,
+        sd, rows, k, group, format, transpose, values,
         [&](unsigned rank, uint32_t address, void *dst, unsigned bytes) {
           shared_reads.add(address, bytes, rank);
           return memories[rank]->read(memory_space::kShared, address, dst,
@@ -78,8 +92,9 @@ dense_unscaled_mma(const instruction &inst, warp_state &state,
         });
   };
   std::vector<T> a, b;
-  if ((!tmem_a && !gather(ad, m, desc.a_type, desc.transpose_a, a)) ||
-      !gather(bd, n, desc.b_type, desc.transpose_b, b))
+  if ((!tmem_a && !gather(ad, m, sparse ? desc.k / 2 : desc.k, desc.a_type,
+                          desc.transpose_a, a)) ||
+      !gather(bd, n, desc.k, desc.b_type, desc.transpose_b, b))
     return unsupported(inst, "unscaled input outside mapped shared memory");
   const auto &predicate = inst.operands.back();
   const bool accumulate =
@@ -92,7 +107,31 @@ dense_unscaled_mma(const instruction &inst, warp_state &state,
       input.insert(input.end(), part.begin(), part.end());
     }
   std::vector<uint32_t> output;
-  if (tmem_a) {
+  if (sparse) {
+    if constexpr (!tf32) {
+      std::vector<std::vector<uint32_t>> metadata(group);
+      std::vector<std::vector<uint8_t>> physical, expanded;
+      if (tmem_a)
+        physical.resize(group);
+      for (unsigned rank = 0; rank < group; ++rank) {
+        metadata[rank] = tmem[rank]->memory.read_matrix_words(
+            {0, 0}, metadata_address & 0xffff, 128, 2);
+        if (tmem_a)
+          physical[rank] = tcgen05_unpack_dense_a<uint8_t>(
+              tmem[rank]->memory.read_matrix_words({0, 0}, a_address & 0xffff,
+                                                   128, 8),
+              desc.a_type);
+      }
+      if (!tcgen05_expand_sparse_byte_a(desc, a, physical, metadata, folded,
+                                        destination >> 16, expanded))
+        return unsupported(inst, "invalid sparse MMA metadata indices");
+      auto expanded_desc = desc;
+      expanded_desc.transpose_a = false;
+      output = tcgen05_dense_unscaled_tmem_compute(expanded_desc, expanded, b,
+                                                   input, accumulate, folded,
+                                                   destination >> 16, 0);
+    }
+  } else if (tmem_a) {
     std::vector<std::vector<T>> physical(group);
     for (unsigned rank = 0; rank < group; ++rank)
       physical[rank] = tcgen05_unpack_dense_a<T>(

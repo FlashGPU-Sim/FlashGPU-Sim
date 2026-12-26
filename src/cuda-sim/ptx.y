@@ -312,6 +312,7 @@ class ptx_recognizer;
 %token	X8_OPTION;
 %token	X64_OPTION;
 %token	X128_OPTION;
+%token	TCGEN05_SP_OPTION;
 %token	TCGEN05_WS_OPTION;
 %token	TCGEN05_COLLECTOR_B0_DISCARD_OPTION;
 %token	TCGEN05_COLLECTOR_B0_FILL_OPTION;
@@ -811,6 +812,7 @@ option: type_spec
 	| X8_OPTION { recognizer->add_option(X8_OPTION); }
 	| X64_OPTION { recognizer->add_option(X64_OPTION); }
 	| X128_OPTION { recognizer->add_option(X128_OPTION); }
+	| TCGEN05_SP_OPTION { recognizer->add_option(TCGEN05_SP_OPTION); }
 	| TCGEN05_WS_OPTION { recognizer->add_option(TCGEN05_WS_OPTION); }
 	| TCGEN05_COLLECTOR_B0_DISCARD_OPTION { recognizer->add_option(TCGEN05_COLLECTOR_B0_DISCARD_OPTION); }
 	| TCGEN05_COLLECTOR_B0_FILL_OPTION { recognizer->add_option(TCGEN05_COLLECTOR_B0_FILL_OPTION); }
