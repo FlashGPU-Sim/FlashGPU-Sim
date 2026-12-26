@@ -1,7 +1,7 @@
 {
   "architecture": "sm120",
   "group": "mma",
-  "expected_tests": 29,
+  "expected_tests": 30,
   "cases": [
     {
       "gtest_filter": "MMAF16*.*",
@@ -17,7 +17,7 @@
     },
     {
       "gtest_filter": "MMAS8*.*",
-      "expected_tests": 8
+      "expected_tests": 9
     }
   ]
 }

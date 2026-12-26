@@ -764,10 +764,12 @@ TEST(SassFunctionalTest, ExecutesSignedM16N8K32IntegerFragments) {
   } while (result.status != step_status::kExited);
 
   for (unsigned lane = 0; lane < 32; ++lane) {
-    EXPECT_EQ(static_cast<int32_t>(state.read_register(lane, 40)), -48);
-    EXPECT_EQ(static_cast<int32_t>(state.read_register(lane, 41)), -48);
-    EXPECT_EQ(static_cast<int32_t>(state.read_register(lane, 42)), -80);
-    EXPECT_EQ(static_cast<int32_t>(state.read_register(lane, 43)), -80);
+    // Hardware (sm_121): row groupID sums a0*b0 + a2*b1 = 1 - 6, row
+    // groupID + 8 sums a1*b0 + a3*b1 = 2 - 8, each over 16 k elements.
+    EXPECT_EQ(static_cast<int32_t>(state.read_register(lane, 40)), -80);
+    EXPECT_EQ(static_cast<int32_t>(state.read_register(lane, 41)), -80);
+    EXPECT_EQ(static_cast<int32_t>(state.read_register(lane, 42)), -96);
+    EXPECT_EQ(static_cast<int32_t>(state.read_register(lane, 43)), -96);
   }
 }
 

@@ -408,8 +408,11 @@ step_result execute_imma_s8(const instruction &inst, warp_state &state,
       matrix_a[group][k0 + byte] = signed_byte(a0, byte);
       matrix_b[k0 + byte][group] = signed_byte(b0, byte);
       if (k32) {
-        matrix_a[group][k0 + 16 + byte] = signed_byte(a1, byte);
-        matrix_a[group + 8][k0 + byte] =
+        // 8-bit m16n8k32 A rows interleave by register: a0/a2 are in row
+        // group, a1/a3 in row group + 8 (a0/a1 cover k [0,16), a2/a3
+        // cover k [16,32)), matching the PTX fragment layout.
+        matrix_a[group + 8][k0 + byte] = signed_byte(a1, byte);
+        matrix_a[group][k0 + 16 + byte] =
             signed_byte(state.read_register(lane, a_base->index + 2), byte);
         matrix_a[group + 8][k0 + 16 + byte] =
             signed_byte(state.read_register(lane, a_base->index + 3), byte);
