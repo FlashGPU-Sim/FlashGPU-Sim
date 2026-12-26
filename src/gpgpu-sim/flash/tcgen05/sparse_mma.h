@@ -22,6 +22,36 @@ tcgen05_decode_sparse_byte_descriptor(uint32_t raw, unsigned group,
   d.k = 64;
   return d;
 }
+template <typename T>
+bool tcgen05_sparse_unscaled_descriptor_supported(uint32_t raw, unsigned group,
+                                                  bool integer = false) {
+  if constexpr (std::is_same_v<T, uint8_t>)
+    return tcgen05_sparse_byte_descriptor_supported(raw, group, integer);
+  if ((raw & 6) != 4)
+    return false; // half/TF32 selector is 0 or 1
+  if constexpr (std::is_same_v<T, uint16_t>)
+    return tcgen05_f16_descriptor_supported(raw & ~7u, group);
+  else
+    return tcgen05_tf32_descriptor_supported(raw & ~7u, group);
+}
+template <typename T>
+tcgen05_mma_descriptor_t
+tcgen05_decode_sparse_unscaled_descriptor(uint32_t raw, unsigned group,
+                                          bool integer = false) {
+  assert(tcgen05_sparse_unscaled_descriptor_supported<T>(raw, group, integer));
+  if constexpr (std::is_same_v<T, uint8_t>)
+    return tcgen05_decode_sparse_byte_descriptor(raw, group, integer);
+  else {
+    auto d = std::is_same_v<T, uint16_t>
+                 ? tcgen05_decode_f16_mma_descriptor(raw & ~7u, group)
+                 : tcgen05_decode_tf32_mma_descriptor(raw & ~7u, group);
+    d.sparse = true;
+    d.sparsity_selector = raw & 1;
+    d.k *= 2;
+    return d;
+  }
+}
+
 inline bool tcgen05_sparse_pair_valid(unsigned nibble) {
   // PTX explicitly includes 0x6: first element at index 2, second at 1.
   return nibble == 4 || nibble == 8 || nibble == 12 || nibble == 9 ||
@@ -31,43 +61,63 @@ inline bool tcgen05_sparse_pair_valid(unsigned nibble) {
 // Convert shared logical A or TMEM physical A into expanded physical images.
 // The existing common TMEM assembler then handles CTA2 folded N partitions.
 // Metadata may differ between the two folded images even for shared A.
-inline bool tcgen05_expand_sparse_byte_a(
-    const tcgen05_mma_descriptor_t &d, const std::vector<uint8_t> &shared_a,
-    const std::vector<std::vector<uint8_t>> &tmem_a,
-    const std::vector<std::vector<uint32_t>> &metadata, bool folded,
-    unsigned origin, std::vector<std::vector<uint8_t>> &expanded) {
+template <typename T>
+bool tcgen05_expand_sparse_a(const tcgen05_mma_descriptor_t &d,
+                             const std::vector<T> &shared_a,
+                             const std::vector<std::vector<T>> &tmem_a,
+                             const std::vector<std::vector<uint32_t>> &metadata,
+                             bool folded, unsigned origin,
+                             std::vector<std::vector<T>> &expanded) {
   const unsigned group = metadata.size();
-  assert(d.sparse && d.k == 64 && (group == 1 || group == 2));
+  constexpr bool bytes = std::is_same_v<T, uint8_t>;
+  constexpr bool tf32 = std::is_same_v<T, uint32_t>;
+  constexpr unsigned elements = tf32 ? 1 : 2, chunk_width = tf32 ? 2 : 4;
+  const unsigned packed_k = d.k / 2, chunks = d.k / chunk_width;
+  assert(d.sparse && (group == 1 || group == 2));
+  assert(d.k == (bytes ? 64u : tf32 ? 16u : 32u));
   const unsigned local_m = d.m / group;
-  assert((tmem_a.empty() && shared_a.size() == d.m * 32) ||
+  assert((tmem_a.empty() && shared_a.size() == d.m * packed_k) ||
          tmem_a.size() == group);
   assert(origin == 0 || (!folded && local_m == 64 && origin == 16));
-  expanded.assign(group, std::vector<uint8_t>(128 * 64, 0));
+  expanded.assign(group, std::vector<T>(128 * d.k, 0));
   for (unsigned rank = 0; rank < group; ++rank) {
     assert(metadata[rank].size() == 256);
-    assert(tmem_a.empty() || tmem_a[rank].size() == 128 * 32);
+    assert(tmem_a.empty() || tmem_a[rank].size() == 128 * packed_k);
     for (unsigned row = 0; row < local_m; ++row)
       for (unsigned part = 0; part < (folded ? 2u : 1u); ++part) {
         const unsigned physical = folded ? row + part * 64
                                   : local_m == 64
                                       ? row / 16 * 32 + row % 16 + origin
                                       : row;
-        for (unsigned chunk = 0; chunk < 16; ++chunk) {
+        for (unsigned chunk = 0; chunk < chunks; ++chunk) {
+          // F16/TF32 metadata swaps row-bit 3 with the upper K half.
+          // Each selector chooses one 32-bit column (PTX Figures287-290).
+          // Byte formats instead use consecutive nibbles across two columns.
+          const unsigned meta_row =
+              bytes ? physical
+                    : (physical / 16) * 16 + physical % 8 + (chunk / 4) * 8;
+          const unsigned word = bytes ? chunk / 8 : d.sparsity_selector;
+          const unsigned shift =
+              bytes ? chunk % 8 * 4
+                    : (physical % 16 / 8) * 16 + (chunk % 4) * 4;
           const unsigned indices =
-              (metadata[rank][physical * 2 + chunk / 8] >> (chunk % 8 * 4)) &
-              15;
-          if (!tcgen05_sparse_pair_valid(indices))
+              (metadata[rank][meta_row * 2 + word] >> shift) & 15;
+          if (tf32 ? (indices != 4 && indices != 14)
+                   : !tcgen05_sparse_pair_valid(indices))
             return false;
-          for (unsigned element = 0; element < 2; ++element) {
-            const unsigned compressed_k = chunk * 2 + element;
+          for (unsigned element = 0; element < elements; ++element) {
+            const unsigned compressed_k = chunk * elements + element;
             const unsigned a_index =
-                d.transpose_a ? compressed_k * d.m + rank * local_m + row
-                              : (rank * local_m + row) * 32 + compressed_k;
-            const auto value = tmem_a.empty()
-                                   ? shared_a[a_index]
-                                   : tmem_a[rank][physical * 32 + compressed_k];
-            expanded[rank][physical * 64 + chunk * 4 +
-                           ((indices >> (element * 2)) & 3)] = value;
+                d.transpose_a
+                    ? compressed_k * d.m + rank * local_m + row
+                    : (rank * local_m + row) * packed_k + compressed_k;
+            const auto value =
+                tmem_a.empty()
+                    ? shared_a[a_index]
+                    : tmem_a[rank][physical * packed_k + compressed_k];
+            expanded[rank][physical * d.k + chunk * chunk_width +
+                           (tf32 ? unsigned(indices == 14)
+                                 : ((indices >> (element * 2)) & 3))] = value;
           }
         }
       }

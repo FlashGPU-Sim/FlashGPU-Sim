@@ -242,16 +242,22 @@ TEST(Tcgen05Mma, MixedScaleSyntaxAliases) {
 }  // namespace
 
 namespace {
-template <unsigned M>
+template <unsigned M, bool Sparse = false, bool SharedA = false, bool Selector = false>
 __global__ void tf32_tmem_mma(float *out) {
-  __shared__ __align__(16) float b[64];
+  constexpr unsigned K = Sparse ? 16 : 8;
+  __shared__ __align__(16) float b[8 * K], a[M * 8];
   __shared__ __align__(8) unsigned long long barrier;
   __shared__ unsigned tmem;
   const unsigned t = threadIdx.x, warp = t / 32, lane = t % 32;
-  for (unsigned i = t; i < 64; i += 128) {
-    unsigned col = i / 8, k = i % 8;
+  for (unsigned i = t; i < 8 * K; i += 128) {
+    unsigned col = i / K, k = i % K;
     b[col * 4 + (k / 4) * 32 + k % 4] = float(int(col) - int(k));
   }
+  if constexpr (SharedA)
+    for (unsigned i = t; i < M * 8; i += 128) {
+      const unsigned r = i / 8, k = i % 8;
+      a[(r / 8) * 64 + r % 8 * 4 + k / 4 * 32 + k % 4] = float(r + k + 1);
+    }
   unsigned bar = (unsigned)__cvta_generic_to_shared(&barrier);
   if (!t)
     asm volatile("mbarrier.init.shared::cta.b64 [%0],1;" ::"r"(bar) : "memory");
@@ -272,6 +278,19 @@ __global__ void tf32_tmem_mma(float *out) {
       "r"(values[0]), "r"(values[1]), "r"(values[2]), "r"(values[3]),
       "r"(values[4]), "r"(values[5]), "r"(values[6]), "r"(values[7])
       : "memory");
+  if constexpr (Sparse) {
+    for (unsigned word = 0; word < 2; ++word) {
+      unsigned packed = 0;
+      for (unsigned nibble = 0; nibble < 8; ++nibble) {
+        const unsigned physical = t / 16 * 16 + t % 8 + nibble / 4 * 8;
+        const unsigned chunk = t % 16 / 8 * 4 + nibble % 4;
+        if (word == unsigned(Selector))
+          packed |= ((physical + chunk) % 2 ? 14u : 4u) << (nibble * 4);
+      }
+      asm volatile("tcgen05.st.sync.aligned.32x32b.x1.b32 [%0],{%1};" ::
+          "r"(tmem + 24 + word), "r"(packed) : "memory");
+    }
+  }
   asm volatile("tcgen05.wait::st.sync.aligned;" ::: "memory");
   __syncthreads();
   asm volatile("fence.proxy.async.shared::cta;" ::: "memory");
@@ -281,13 +300,27 @@ __global__ void tf32_tmem_mma(float *out) {
           ((unsigned)__cvta_generic_to_shared(b) >> 4) | (8ull << 16) |
           (16ull << 32) | (1ull << 46);
       const unsigned idesc =
-          ((M / 16) << 24) | (1u << 17) | 0x10 | (2u << 7) | (2u << 10);
+          ((M / 16) << 24) | (1u << 17) | 0x10 | (2u << 7) | (2u << 10) | (Sparse ? 4u | unsigned(Selector) : 0u);
+      if constexpr (Sparse) {
+        const unsigned long long ad = ((unsigned)__cvta_generic_to_shared(a) >> 4) |
+            (8ull << 16) | (16ull << 32) | (1ull << 46);
+#define SPARSE_TF32(A, C, V) \
+        asm volatile( \
+          "{ .reg .pred p; setp.ne.u32 p,%4,0; " \
+          "tcgen05.mma.sp.cta_group::1.kind::tf32 [%0]," A \
+          ",%2,[%5],%3,p; }" :: "r"(tmem), C(V), "l"(bd), "r"(idesc), \
+          "r"(round), "r"(tmem + 24) : "memory")
+        if constexpr (SharedA) { SPARSE_TF32("%1", "l", ad); }
+        else { SPARSE_TF32("[%1]", "r", tmem + 16); }
+#undef SPARSE_TF32
+      } else {
       asm volatile(
           "{ .reg .pred p; setp.ne.u32 p,%4,0; "
           "tcgen05.mma.cta_group::1.kind::tf32 [%0],[%1],%2,%3,p; }" ::"r"(
               tmem),
           "r"(tmem + 16), "l"(bd), "r"(idesc), "r"(round)
           : "memory");
+      }
       asm volatile(
           "tcgen05.commit.cta_group::1.mbarrier::arrive::one.b64 [%0];" ::"r"(
               bar)
@@ -342,6 +375,35 @@ TEST(Tcgen05Mma, Tf32TmemOperandsAndPartitionLayout) {
       }
   }
   ASSERT_EQ(cudaFree(dst), cudaSuccess);
+}
+
+template <unsigned M, bool SharedA, bool Selector>
+void check_sparse_tf32_single() {
+  float *dst = nullptr;
+  ASSERT_EQ(cudaMalloc(&dst, M * 8 * 4), cudaSuccess);
+  tf32_tmem_mma<M, true, SharedA, Selector><<<1, 128>>>(dst);
+  ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+  std::vector<float> out(M * 8);
+  ASSERT_EQ(cudaMemcpy(out.data(), dst, out.size() * 4, cudaMemcpyDeviceToHost), cudaSuccess);
+  for (unsigned r = 0; r < M; ++r)
+    for (unsigned c = 0; c < 8; ++c) {
+      const unsigned physical = M == 64 ? r / 16 * 32 + r % 16 : r;
+      float expected = 0;
+      for (unsigned k = 0; k < 8; ++k) {
+        const unsigned bk = 2 * k + (physical + k) % 2;
+        expected += float(r + k + 1) * float(int(c) - int(bk));
+      }
+      ASSERT_EQ(out[r * 8 + c], 2 * expected) << r << ':' << c;
+    }
+  ASSERT_EQ(cudaFree(dst), cudaSuccess);
+}
+TEST(Tcgen05SparseHalfMma, Tf32SingleSharedSelectors) {
+  check_sparse_tf32_single<64, true, false>();
+  check_sparse_tf32_single<128, true, true>();
+}
+TEST(Tcgen05SparseHalfMma, Tf32SingleTmemSelectors) {
+  check_sparse_tf32_single<64, false, true>();
+  check_sparse_tf32_single<128, false, false>();
 }
 
 }  // namespace

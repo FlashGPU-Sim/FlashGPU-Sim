@@ -1434,8 +1434,8 @@ TEST(SassTimingProjectionTest, TcgenMmaReadsAllDescriptorAndScaleRegisters) {
 }
 
 TEST(SassTimingProjectionTest, SparseMmaReadsMetadataAddress) {
-  for (const char *op :
-       {"UTCQMMA", "UTCQMMA.2CTA", "UTCIMMA", "UTCIMMA.2CTA"}) {
+  for (const char *op : {"UTCHMMA", "UTCHMMA.2CTA", "UTCQMMA", "UTCQMMA.2CTA",
+                         "UTCIMMA", "UTCIMMA.2CTA"}) {
     const timing_instruction inst(official_instruction(
         0, op, "gdesc[UR2],gdesc[UR4],tmem[UR6],tmem[UR12],idesc[UR8],UP0"));
     std::vector<unsigned> sources;

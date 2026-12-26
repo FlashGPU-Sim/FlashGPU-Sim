@@ -66,7 +66,7 @@ static step_result half_mma_scaled(const instruction &inst, warp_state &state,
   const unsigned af = (idesc >> 7) & 7, bf = (idesc >> 10) & 7;
   if (inst.opcode == "UTCIMMA" || inst.opcode == "UTCIMMA.2CTA" ||
       inst.opcode == "UTCQMMA" || inst.opcode == "UTCQMMA.2CTA" || af == 2 ||
-      bf == 2)
+      bf == 2 || sparse)
     return unscaled_mma(inst, state, context, idesc, tmem_a, a_address,
                         destination, ar, br, disable_lanes.data(),
                         scale_input_d);

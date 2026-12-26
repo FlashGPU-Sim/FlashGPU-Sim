@@ -19,7 +19,8 @@ enum PatternFlags : unsigned {
   kSwizzle128 = 96,
   kSwizzle128Atom32 = 128,
   kShiftBase = 256,
-  kNegatedAccumulatorPredicate = 512
+  kNegatedAccumulatorPredicate = 512,
+  kSparseSelector1 = 1024
 };
 unsigned sparse_pattern(unsigned row, unsigned chunk) {
   constexpr unsigned patterns[] = {4, 8, 12, 9, 13, 6, 14};
@@ -163,7 +164,7 @@ __global__ void dense_patterns(const unsigned char *input, float *output) {
                           (format << 7) | (format << 10) | (1u << 13) |
                           ((Flags & kTransposeA ? 1u : 0u) << 15) |
                           ((Flags & kTransposeB ? 1u : 0u) << 16) |
-                          ((Flags & kNegateB ? 1u : 0u) << 14) | (Sparse ? 4u : 0u);
+                          ((Flags & kNegateB ? 1u : 0u) << 14) | (Sparse ? 4u | (Flags & kSparseSelector1 ? 1u : 0u) : 0u);
 #define DENSE_MMA(KIND)                                                      \
   asm volatile(                                                              \
       "{ .reg .pred p; mov.pred p,0; tcgen05.mma.cta_group::1.kind::" KIND   \
@@ -172,18 +173,22 @@ __global__ void dense_patterns(const unsigned char *input, float *output) {
       "l"(ad), "l"(bd), "r"(desc)                                            \
       : "memory")
     if constexpr (Sparse) {
-      static_assert(Kind >= 2 && !WS && !BlockScaled);
-#define SPARSE_MMA(A, C, V) \
+      static_assert(!WS && !BlockScaled);
+#define SPARSE_MMA(KIND, A, C, V) \
       asm volatile( \
           "{ .reg .pred p; mov.pred p,0; " \
-          "tcgen05.mma.sp.cta_group::1.kind::f8f6f4 [%0]," A \
+          "tcgen05.mma.sp.cta_group::1.kind::" KIND " [%0]," A \
           ",%2,[%4],%3,p; mov.pred p,1; " \
-          "tcgen05.mma.sp.cta_group::1.kind::f8f6f4 [%0]," A \
+          "tcgen05.mma.sp.cta_group::1.kind::" KIND " [%0]," A \
           ",%2,[%4],%3,p; }" :: "r"(destination), C(V), "l"(bd), "r"(desc), \
           "r"(base + 384 + (Origin << 16)) : "memory")
       if constexpr (TmemA) {
-        SPARSE_MMA("[%1]", "r", base + 128 + (Origin << 16));
-      } else { SPARSE_MMA("%1", "l", ad); }
+        if constexpr (Kind < 2) { SPARSE_MMA("f16", "[%1]", "r", base + 128 + (Origin << 16)); }
+        else { SPARSE_MMA("f8f6f4", "[%1]", "r", base + 128 + (Origin << 16)); }
+      } else {
+        if constexpr (Kind < 2) { SPARSE_MMA("f16", "%1", "l", ad); }
+        else { SPARSE_MMA("f8f6f4", "%1", "l", ad); }
+      }
 #undef SPARSE_MMA
     } else if constexpr (BlockScaled) {
 #define SCALED_MMA(A, C, V)                                                 \
@@ -348,9 +353,12 @@ void check_dense() {
   if constexpr (Sparse) {
     auto *metadata = reinterpret_cast<unsigned *>(input.data() + A::Storage + B::Storage);
     for (unsigned row = 0; row < 128; ++row)
-      for (unsigned word = 0; word < 2; ++word)
-        for (unsigned chunk = 0; chunk < 8; ++chunk)
-          metadata[row * 2 + word] |= sparse_pattern(row, word * 8 + chunk) << (chunk * 4);
+      for (unsigned chunk = 0; chunk < K / 2; ++chunk) {
+        const unsigned meta_row = Kind < 2 ? row / 16 * 16 + row % 8 + chunk / 4 * 8 : row;
+        const unsigned word = Kind < 2 ? (Flags & kSparseSelector1 ? 1 : 0) : chunk / 8;
+        const unsigned shift = Kind < 2 ? row % 16 / 8 * 16 + chunk % 4 * 4 : chunk % 8 * 4;
+        metadata[meta_row * 2 + word] |= sparse_pattern(row, chunk) << shift;
+      }
   }
   unsigned char *in = nullptr;
   float *out = nullptr;
@@ -545,4 +553,19 @@ TEST(Tcgen05SparseByteMma, PackedSmallFloatSharedAndTmem) {
   check_dense<5, 128, 16, false, true, kTransposeB, false, true>();
   check_dense<6, 128, 16, false, false, kTransposeA, false, true>();
   check_dense<6, 64, 16, false, true, kUpperDatapaths | kTransposeB, false, true>();
+}
+
+TEST(Tcgen05SparseHalfMma, F16SharedTransposeAndSelectors) {
+  check_dense<0, 64, 16, false, false, kSparseSelector1, false, true>();
+  check_dense<0, 128, 24, false, false, kTransposeA | kTransposeB, false, true>();
+  check_dense<0, 128, 16, false, false, kHalfOutput | kSparseSelector1 | kSwizzle64, false, true>();
+}
+TEST(Tcgen05SparseHalfMma, Bf16SharedAndTmem) {
+  check_dense<1, 128, 16, false, false, kTransposeA | kSparseSelector1, false, true>();
+  check_dense<1, 64, 16, false, true, kUpperDatapaths | kTransposeB, false, true>();
+  check_dense<1, 128, 16, false, true, kSparseSelector1 | kSwizzle128, false, true>();
+}
+TEST(Tcgen05SparseHalfMma, F16TmemAlignmentAndHalfOutput) {
+  check_dense<0, 64, 16, false, true, kUpperDatapaths | kHalfOutput | kSparseSelector1, false, true>();
+  check_dense<0, 128, 24, false, true, kTransposeB, false, true>();
 }

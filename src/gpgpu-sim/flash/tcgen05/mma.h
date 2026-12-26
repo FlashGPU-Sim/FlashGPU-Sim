@@ -24,7 +24,7 @@ std::vector<uint32_t> tcgen05_mma_tf32_compute_words(
     const std::vector<uint32_t> &b, const std::vector<uint32_t> &input_d,
     bool accumulate, bool negate_a = false, bool negate_b = false,
     unsigned scale_input_d = 0, bool transpose_a = false,
-    bool transpose_b = false);
+    bool transpose_b = false, unsigned reduction_k = 8);
 
 std::vector<uint32_t> tcgen05_mma_f16_compute_words(
     const tcgen05_mma_descriptor_t &desc, const std::vector<uint16_t> &a,

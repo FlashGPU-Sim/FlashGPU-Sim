@@ -1,16 +1,22 @@
 #include <cuda_runtime.h>
+#include <cuda_fp16.h>
 #include <gtest/gtest.h>
 #include <vector>
 #include "mma_test_layout.h"
 
-__host__ __device__ unsigned pair_sparse_indices(unsigned row, unsigned chunk, unsigned rank) {
+__host__ __device__ unsigned pair_sparse_indices(unsigned row, unsigned chunk, unsigned rank, bool tf32 = false) {
+  if (tf32) return (row + chunk + rank) % 2 ? 14u : 4u;
   const unsigned indices[] = {4, 8, 12, 9, 13, 6, 14};
   return indices[(row + chunk + rank * 3) % 7];
 }
 
+// Probe kind codes: E4M3=0, E5M2=1, TF32=2, E2M3=3, E3M2=4, E2M1=5,
+// F16=6, BF16=7. This last pair is a test tag, not an instruction type field.
 template <unsigned Kind>
 __device__ unsigned pair_element(float value) {
   if constexpr (Kind == 2) return __float_as_uint(value);
+  if constexpr (Kind == 6) return __half_as_ushort(__float2half_rn(value));
+  if constexpr (Kind == 7) return __float_as_uint(value) >> 16;
   // All probe magnitudes are normal and exactly representable. Build
   // their bytes without introducing an unrelated packed CVT into this fixture.
   const unsigned bits = __float_as_uint(value);
@@ -25,7 +31,7 @@ template <unsigned Kind>
 __device__ unsigned pair_a_word(float value) {
   unsigned bits = pair_element<Kind>(value);
   if constexpr (Kind == 5) bits <<= 2;  // FP4 TMEM uses bits 5:2.
-  return Kind == 2 ? bits : bits * 0x01010101u;
+  return Kind == 2 ? bits : Kind >= 6 ? bits * 0x00010001u : bits * 0x01010101u;
 }
 
 // Pack a 16-element atom independently of simulator address helpers. FP6/4
@@ -50,7 +56,7 @@ __device__ unsigned pair_packed_word(float a, unsigned rank, unsigned word,
 // aliasing.
 template <unsigned M, unsigned N, bool TmemA, bool Masked, unsigned Shift = 0,
           unsigned Kind = 2, unsigned BKind = Kind, bool TransposeA = false,
-          bool TransposeB = false, bool BlockScaled = false, bool Sparse = false>
+          bool TransposeB = false, bool BlockScaled = false, bool Sparse = false, bool Selector = false>
 __global__ __cluster_dims__(2, 1, 1) void paired_unscaled_mma(float *out) {
   static_assert((!TransposeA && !TransposeB) || Kind == 2);
   static_assert(!BlockScaled || (Kind != 2 && Shift == 0 && !Masked));
@@ -66,20 +72,23 @@ __global__ __cluster_dims__(2, 1, 1) void paired_unscaled_mma(float *out) {
   for (unsigned i = t; i < M / 2 * 8; i += 128) {
     const unsigned row = i / 8, k = i % 8;
     const float value =
-        Kind >= 3 ? float((rank + 1) * (row % 2 + 1)) *
+        (Kind >= 3 && Kind <= 5) ? float((rank + 1) * (row % 2 + 1)) *
                         (blockIdx.x / 2 ? -1.0f : 1.0f)
                   : float((rank + 1) * (row % 4 + 1) * (blockIdx.x / 2 + 1));
     a[A::offset(row, k) / 4] =
-        Kind >= 3 ? pair_packed_word<Kind>(value, rank, k, false)
+        (Kind >= 3 && Kind <= 5) ? pair_packed_word<Kind>(value, rank, k, false)
                   : pair_a_word<Kind>(value);
   }
   for (unsigned i = t; i < N / 2 * BWords; i += 128) {
     const unsigned row = i / BWords, k = i % BWords;
     unsigned bits = 0;
-    if constexpr (BKind >= 3)
+    if constexpr ((BKind >= 3 && BKind <= 5))
       bits = pair_packed_word<BKind>(0, rank, k, true);
     else if constexpr (BKind == 2)
       bits = pair_element<BKind>(float((rank + 1) * (k % 4 + 1)));
+    else if constexpr (BKind >= 6)
+      for (unsigned elem = 0; elem < 2; ++elem)
+        bits |= pair_element<BKind>(float((rank + 1) * ((k * 2 + elem) % 4 + 1))) << (16 * elem);
     else
       for (unsigned elem = 0; elem < 4; ++elem)
         bits |= pair_element<BKind>(float((rank + 1) * (elem + 1)))
@@ -98,7 +107,7 @@ __global__ __cluster_dims__(2, 1, 1) void paired_unscaled_mma(float *out) {
   __syncthreads();
   if constexpr (TmemA) {
     const unsigned bits = pair_a_word<Kind>(
-        Kind >= 3 ? float((rank + 1) * (t % 2 + 1)) *
+        (Kind >= 3 && Kind <= 5) ? float((rank + 1) * (t % 2 + 1)) *
                         ((blockIdx.x / 2 + (M == 128 ? t / 64 : 0)) % 2 ? -1.0f
                                                                         : 1.0f)
                   : float((rank + 1) * (t % 4 + 1) * (blockIdx.x / 2 + 1) *
@@ -113,8 +122,16 @@ __global__ __cluster_dims__(2, 1, 1) void paired_unscaled_mma(float *out) {
   if constexpr (Sparse) {
     for (unsigned word = 0; word < 2; ++word) {
       unsigned bits = 0;
-      for (unsigned chunk = 0; chunk < 8; ++chunk)
-        bits |= pair_sparse_indices(t, word * 8 + chunk, rank) << (chunk * 4);
+      for (unsigned nibble = 0; nibble < 8; ++nibble) {
+        if constexpr (Kind == 2 || Kind >= 6) {
+          const unsigned row = t / 16 * 16 + t % 8 + nibble / 4 * 8;
+          const unsigned chunk = t % 16 / 8 * 4 + nibble % 4;
+          if (word == unsigned(Selector))
+            bits |= pair_sparse_indices(row, chunk, rank, Kind == 2) << (nibble * 4);
+        } else {
+          bits |= pair_sparse_indices(t, word * 8 + nibble, rank) << (nibble * 4);
+        }
+      }
       asm volatile("tcgen05.st.sync.aligned.32x32b.x1.b32 [%0],{%1};" ::
           "r"(tmem + 96 + word), "r"(bits) : "memory");
     }
@@ -154,10 +171,10 @@ __global__ __cluster_dims__(2, 1, 1) void paired_unscaled_mma(float *out) {
           (uint64_t(B::Lbo / 16) << 16) | (uint64_t(B::Sbo / 16) << 32) |
           (1ull << 46);
       const unsigned desc = ((M / 16) << 24) | ((N / 8) << 17) |
-                            (BlockScaled ? (1u << 23) : 0x10) | (Kind << 7) |
-                            (BKind << 10) | (1u << 13) |
+                            (BlockScaled ? (1u << 23) : 0x10) | ((Kind >= 6 ? Kind - 6 : Kind) << 7) |
+                            ((BKind >= 6 ? BKind - 6 : BKind) << 10) | (1u << 13) |
                             (unsigned(TransposeA) << 15) |
-                            (unsigned(TransposeB) << 16) | (Sparse ? 4u : 0u);  // negate A
+                            (unsigned(TransposeB) << 16) | (Sparse ? 4u | unsigned(Selector) : 0u);  // negate A
       const unsigned mask = Masked && round ? 1 : 0;
 #define ISSUE_DENSE(KIND, SCALE, A, CONSTRAINT, VALUE)              \
   asm volatile(                                                     \
@@ -169,16 +186,23 @@ __global__ __cluster_dims__(2, 1, 1) void paired_unscaled_mma(float *out) {
       "r"(mask << 1), "r"(mask << 2), "r"(mask << 3), "n"(Shift)    \
       : "memory")
       if constexpr (Sparse) {
-        static_assert(!BlockScaled && Kind != 2 && Shift == 0);
-#define ISSUE_SPARSE(A, C, V) \
+        static_assert(!BlockScaled && (Kind == 2 || Kind >= 6 || (Shift == 0 && !Selector)));
+#define ISSUE_SPARSE(KIND, SCALE, A, C, V) \
         asm volatile( \
             "{ .reg .pred p; setp.ne.u32 p,%4,0; " \
-            "tcgen05.mma.sp.cta_group::2.kind::f8f6f4 [%0]," A \
-            ",%2,[%9],%3,{%5,%6,%7,%8,%8,%7,%6,%5},p; }" :: "r"(tmem), \
+            "tcgen05.mma.sp.cta_group::2.kind::" KIND " [%0]," A \
+            ",%2,[%9],%3,{%5,%6,%7,%8,%8,%7,%6,%5},p" SCALE "; }" :: "r"(tmem), \
             C(V), "l"(bd), "r"(desc), "r"(round), "r"(mask), \
-            "r"(mask << 1), "r"(mask << 2), "r"(mask << 3), "r"(tmem + 96) : "memory")
-        if constexpr (TmemA) { ISSUE_SPARSE("[%1]", "r", tmem + 64); }
-        else { ISSUE_SPARSE("%1", "l", ad); }
+            "r"(mask << 1), "r"(mask << 2), "r"(mask << 3), "r"(tmem + 96), "n"(Shift) : "memory")
+        if constexpr (TmemA) {
+          if constexpr (Kind == 2) { ISSUE_SPARSE("tf32", ",%10", "[%1]", "r", tmem + 64); }
+          else if constexpr (Kind >= 6) { ISSUE_SPARSE("f16", ",%10", "[%1]", "r", tmem + 64); }
+          else { ISSUE_SPARSE("f8f6f4", "", "[%1]", "r", tmem + 64); }
+        } else {
+          if constexpr (Kind == 2) { ISSUE_SPARSE("tf32", ",%10", "%1", "l", ad); }
+          else if constexpr (Kind >= 6) { ISSUE_SPARSE("f16", ",%10", "%1", "l", ad); }
+          else { ISSUE_SPARSE("f8f6f4", "", "%1", "l", ad); }
+        }
 #undef ISSUE_SPARSE
       } else if constexpr (BlockScaled) {
 #define ISSUE_SCALED(A, C, V)                                                \
@@ -255,7 +279,7 @@ __global__ __cluster_dims__(2, 1, 1) void paired_unscaled_mma(float *out) {
 template <unsigned M, unsigned N, bool TmemA, bool Masked = false,
           unsigned Shift = 0, unsigned Kind = 2, unsigned BKind = Kind,
           bool TransposeA = false, bool TransposeB = false,
-          bool BlockScaled = false, bool Sparse = false>
+          bool BlockScaled = false, bool Sparse = false, bool Selector = false>
 void check_unscaled_pair() {
   float *dst = nullptr;
   ASSERT_EQ(cudaMalloc(&dst, 2 * M * N * sizeof(float)), cudaSuccess);
@@ -270,7 +294,7 @@ void check_unscaled_pair() {
   ASSERT_EQ(cudaLaunchKernelEx(
                 &cfg,
                 paired_unscaled_mma<M, N, TmemA, Masked, Shift, Kind, BKind,
-                                    TransposeA, TransposeB, BlockScaled, Sparse>,
+                                    TransposeA, TransposeB, BlockScaled, Sparse, Selector>,
                 dst),
             cudaSuccess);
   ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
@@ -286,7 +310,7 @@ void check_unscaled_pair() {
       const unsigned mask_bit = rank ? 3 - lane / 32 : lane / 32;
       const bool masked = Masked && lane % 32 == mask_bit;
       float dot =
-          Kind >= 3
+          (Kind >= 3 && Kind <= 5)
               ? -48.0f * (rank + 1) * (row % 2 + 1) * (col / (N / 2) + 1) *
                     ((row / M + (TmemA && M == 128 ? col / (N / 2) : 0)) % 2
                          ? -1.0f
@@ -295,15 +319,15 @@ void check_unscaled_pair() {
                     (row / M + 1) * (col / (N / 2) + 1) *
                     (TmemA && M == 128 ? col / (N / 2) + 1 : 1);
       if constexpr (Sparse) {
-        const float av = Kind >= 3 ? float((rank + 1) * (row % 2 + 1)) *
+        const float av = (Kind >= 3 && Kind <= 5) ? float((rank + 1) * (row % 2 + 1)) *
             ((row / M + (TmemA && M == 128 ? col / (N / 2) : 0)) % 2 ? -1.0f : 1.0f)
             : float((rank + 1) * (row % 4 + 1) * (row / M + 1) *
                 (TmemA && M == 128 ? col / (N / 2) + 1 : 1));
         dot = 0;
-        for (unsigned k = 0; k < 32; ++k) {
-          const unsigned indices = pair_sparse_indices(lane, k / 2, rank);
-          const unsigned bk = k / 2 * 4 + ((indices >> (k % 2 * 2)) & 3);
-          const float bv = float((col / (N / 2) + 1) * (bk % (BKind >= 3 ? 2 : 4) + 1));
+        for (unsigned k = 0; k < (Kind == 2 ? 8 : Kind >= 6 ? 16 : 32); ++k) {
+          const unsigned indices = pair_sparse_indices(lane, Kind == 2 ? k : k / 2, rank, Kind == 2);
+          const unsigned bk = Kind == 2 ? k * 2 + unsigned(indices == 14) : k / 2 * 4 + ((indices >> (k % 2 * 2)) & 3);
+          const float bv = float((col / (N / 2) + 1) * (bk % ((BKind >= 3 && BKind <= 5) ? 2 : 4) + 1));
           dot -= av * bv;
         }
       }
@@ -394,4 +418,22 @@ TEST(Tcgen05SparseByteMma, PairedSmallFloatSharedAndTmem) {
   check_unscaled_pair<128, 64, true, false, 0, 4, 4, false, false, false, true>();
   check_unscaled_pair<128, 32, false, true, 0, 5, 1, false, false, false, true>();
   check_unscaled_pair<256, 32, true, true, 0, 5, 3, false, false, false, true>();
+}
+
+TEST(Tcgen05SparseHalfMma, PairedTf32SharedAndTranspose) {
+  check_unscaled_pair<128, 32, false, false, 1, 2, 2, false, false, false, true, true>();
+  check_unscaled_pair<256, 32, false, true, 0, 2, 2, true, true, false, true>();
+}
+TEST(Tcgen05SparseHalfMma, PairedTf32TmemAndSelectors) {
+  check_unscaled_pair<128, 64, true, true, 15, 2, 2, false, true, false, true>();
+  check_unscaled_pair<256, 32, true, false, 1, 2, 2, false, false, false, true, true>();
+}
+
+TEST(Tcgen05SparseHalfMma, PairedF16Bf16Shared) {
+  check_unscaled_pair<128, 32, false, true, 1, 6, 6, false, false, false, true, true>();
+  check_unscaled_pair<256, 32, false, true, 0, 7, 7, false, false, false, true>();
+}
+TEST(Tcgen05SparseHalfMma, PairedF16Bf16Tmem) {
+  check_unscaled_pair<256, 32, true, true, 15, 6, 6, false, false, false, true>();
+  check_unscaled_pair<128, 64, true, true, 1, 7, 7, false, false, false, true, true>();
 }

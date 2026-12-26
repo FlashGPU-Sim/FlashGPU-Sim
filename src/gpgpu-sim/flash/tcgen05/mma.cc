@@ -220,7 +220,7 @@ std::vector<uint32_t> tcgen05_mma_f16_compute_words(
         sum += a_value * b_value;
       }
       // PTX leaves accumulation order/precision unspecified for F16 D.
-      // Use FP32 internal accumulation and RN at each native K16 MMA.
+      // Use FP32 internal accumulation and RN at each MMA boundary.
       // F16 D occupies the low half of each 32-bit TMEM column.
       output[row * desc.n + col] = desc.d_type == TCGEN05_MMA_TYPE_FIELD_F16
                                        ? tcgen05_f32_to_f16(sum)
@@ -427,10 +427,11 @@ std::vector<uint32_t> tcgen05_mma_tf32_compute_words(
     unsigned m, unsigned n, const std::vector<uint32_t> &a,
     const std::vector<uint32_t> &b, const std::vector<uint32_t> &input_d,
     bool accumulate, bool negate_a, bool negate_b, unsigned scale_input_d,
-    bool transpose_a, bool transpose_b) {
+    bool transpose_a, bool transpose_b, unsigned reduction_k) {
   assert(scale_input_d <= 15);
   assert((m == 64 || m == 128 || m == 256) && n >= 8 && n <= 256 && n % 8 == 0);
-  assert(a.size() == m * 8 && b.size() == n * 8);
+  assert(reduction_k == 8 || reduction_k == 16);
+  assert(a.size() == m * reduction_k && b.size() == n * reduction_k);
   assert(!accumulate || input_d.size() == m * n);
   std::vector<uint32_t> output(m * n);
   for (unsigned row = 0; row < m; ++row)
@@ -439,11 +440,11 @@ std::vector<uint32_t> tcgen05_mma_tf32_compute_words(
           accumulate ? tcgen05_bits_to_f32(input_d[row * n + col]) : 0.0f;
       if (accumulate && scale_input_d)
         sum = std::ldexp(sum, -int(scale_input_d));
-      for (unsigned k = 0; k < 8; ++k) {
+      for (unsigned k = 0; k < reduction_k; ++k) {
         float av = tcgen05_bits_to_f32(
-            a[transpose_a ? k * m + row : row * 8 + k] & ~0x1fffu);
+            a[transpose_a ? k * m + row : row * reduction_k + k] & ~0x1fffu);
         float bv = tcgen05_bits_to_f32(
-            b[transpose_b ? k * n + col : col * 8 + k] & ~0x1fffu);
+            b[transpose_b ? k * n + col : col * reduction_k + k] & ~0x1fffu);
         if (negate_a)
           av = -av;
         if (negate_b)

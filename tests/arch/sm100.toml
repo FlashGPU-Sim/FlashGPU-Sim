@@ -166,6 +166,7 @@ sources = [
   "unit/tcgen05_tmem_test.cc",
   "unit/tcgen05_mma_test.cc",
   "unit/tcgen05_integer_test.cc",
+  "unit/tcgen05_sparse_test.cc",
   "unit/tcgen05_collector_test.cc",
   "unit/tcgen05_copy_test.cc",
   "unit/tcgen05_timing_test.cc",

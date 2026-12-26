@@ -7,7 +7,8 @@
 
 namespace flash_gpgpu_sim {
 // Frontends retain physical words until this common, endian-independent unpack.
-// TF32 uses one element per word; small floats and I8 use byte containers.
+// TF32 uses one element per word, F16/BF16 two; small floats and I8
+// use byte containers.
 // Integer u8/s8 have the same whole-byte layouts as format codes 0/1.
 template <typename T>
 std::vector<T> tcgen05_unpack_dense_a(const std::vector<uint32_t> &words,
@@ -33,7 +34,7 @@ bool tcgen05_gather_unscaled(const tcgen05_shared_descriptor_t &sd,
                              unsigned rows, unsigned k, unsigned group,
                              uint8_t format, bool transpose,
                              std::vector<T> &values, Read read) {
-  if constexpr (std::is_same_v<T, uint32_t>)
+  if constexpr (sizeof(T) >= 2)
     return tcgen05_gather_shared(sd, rows, k, group, transpose, values, read);
   else
     return tcgen05_gather_small_float(sd, rows, k, group, format, transpose,
@@ -49,7 +50,10 @@ tcgen05_dense_unscaled_compute(const tcgen05_mma_descriptor_t &desc,
   if constexpr (std::is_same_v<T, uint32_t>) {
     return tcgen05_mma_tf32_compute_words(
         desc.m, desc.n, a, b, input, accumulate, desc.negate_a, desc.negate_b,
-        scale_input_d, desc.transpose_a, desc.transpose_b);
+        scale_input_d, desc.transpose_a, desc.transpose_b, desc.k);
+  } else if constexpr (std::is_same_v<T, uint16_t>) {
+    return tcgen05_mma_f16_compute_words(desc, a, b, input, accumulate,
+                                         scale_input_d);
   } else {
     static_assert(std::is_same_v<T, uint8_t>);
     assert(scale_input_d == 0);

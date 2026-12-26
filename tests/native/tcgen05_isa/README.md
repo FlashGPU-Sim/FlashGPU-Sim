@@ -47,5 +47,11 @@ f8f6f4, including nonuniform 2:4 indices, shared/TMEM A, folded/full CTA2,
 transpose, packed FP6/FP4, output masks and integer saturation. Both frontends
 use the common expansion and MMA backends. Sparse work counts actual nonzero
 multiply-adds, with the logical K retained in metadata; no dense recurrence
-profile is substituted. Half/TF32, block-scaled and WS sparse forms are not
-covered by this suite. Native correctness and timing remain to be measured.
+profile is substituted. Block-scaled and WS sparse forms are not covered by this suite. Native correctness and timing remain to be measured.
+
+`Tcgen05SparseHalfMma.*` additionally exercises F16/BF16 K32 and TF32 K16,
+both selectors and datapath alignments, shared/TMEM A, single/paired CTA,
+transpose, F16 output and scale-input-d. These metadata layouts exchange a row
+bit with the upper K half; they do not use the byte-format row layout. The
+same generic expansion feeds the existing half/TF32 arithmetic backends.
+This is simulator qualification and compiler acceptance, not B200 measurement.

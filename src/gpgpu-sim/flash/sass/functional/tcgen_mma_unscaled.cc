@@ -10,6 +10,7 @@ dense_unscaled_mma(const instruction &inst, warp_state &state,
                    uint32_t a_address, uint32_t destination, const operand &ar,
                    const operand &br, const uint32_t *disable_lanes,
                    unsigned scale_input_d) {
+  constexpr bool half = std::is_same_v<T, uint16_t>;
   constexpr bool tf32 = std::is_same_v<T, uint32_t>;
   const bool integer =
       inst.opcode == "UTCIMMA" || inst.opcode == "UTCIMMA.2CTA";
@@ -19,14 +20,18 @@ dense_unscaled_mma(const instruction &inst, warp_state &state,
           ? 2
           : 1;
   const bool sparse = idesc & 4;
-  if (inst.opcode == "UTCHMMA.WS" || (tf32 && sparse) ||
-      !(sparse ? tcgen05_sparse_byte_descriptor_supported(idesc, group, integer)
+  if (inst.opcode == "UTCHMMA.WS" ||
+      !(sparse ? tcgen05_sparse_unscaled_descriptor_supported<T>(idesc, group,
+                                                                 integer)
+        : half ? tcgen05_f16_descriptor_supported(idesc, group)
         : integer ? tcgen05_i8_descriptor_supported(idesc, group)
         : tf32    ? tcgen05_tf32_descriptor_supported(idesc, group)
                   : tcgen05_fp8_descriptor_supported(idesc, group)))
     return unsupported(inst, "unqualified unscaled MMA descriptor");
   const auto desc =
-      sparse    ? tcgen05_decode_sparse_byte_descriptor(idesc, group, integer)
+      sparse
+          ? tcgen05_decode_sparse_unscaled_descriptor<T>(idesc, group, integer)
+      : half    ? tcgen05_decode_f16_mma_descriptor(idesc, group)
       : integer ? tcgen05_decode_i8_mma_descriptor(idesc, group)
       : tf32    ? tcgen05_decode_tf32_mma_descriptor(idesc, group)
                 : tcgen05_decode_fp8_mma_descriptor(idesc, group);
@@ -108,28 +113,28 @@ dense_unscaled_mma(const instruction &inst, warp_state &state,
     }
   std::vector<uint32_t> output;
   if (sparse) {
-    if constexpr (!tf32) {
+    {
       std::vector<std::vector<uint32_t>> metadata(group);
-      std::vector<std::vector<uint8_t>> physical, expanded;
+      std::vector<std::vector<T>> physical, expanded;
       if (tmem_a)
         physical.resize(group);
       for (unsigned rank = 0; rank < group; ++rank) {
         metadata[rank] = tmem[rank]->memory.read_matrix_words(
             {0, 0}, metadata_address & 0xffff, 128, 2);
         if (tmem_a)
-          physical[rank] = tcgen05_unpack_dense_a<uint8_t>(
-              tmem[rank]->memory.read_matrix_words({0, 0}, a_address & 0xffff,
-                                                   128, 8),
-              desc.a_type);
+          physical[rank] =
+              tcgen05_unpack_dense_a<T>(tmem[rank]->memory.read_matrix_words(
+                                            {0, 0}, a_address & 0xffff, 128, 8),
+                                        desc.a_type);
       }
-      if (!tcgen05_expand_sparse_byte_a(desc, a, physical, metadata, folded,
-                                        destination >> 16, expanded))
+      if (!tcgen05_expand_sparse_a(desc, a, physical, metadata, folded,
+                                   destination >> 16, expanded))
         return unsupported(inst, "invalid sparse MMA metadata indices");
       auto expanded_desc = desc;
       expanded_desc.transpose_a = false;
-      output = tcgen05_dense_unscaled_tmem_compute(expanded_desc, expanded, b,
-                                                   input, accumulate, folded,
-                                                   destination >> 16, 0);
+      output = tcgen05_dense_unscaled_tmem_compute(
+          expanded_desc, expanded, b, input, accumulate, folded,
+          destination >> 16, scale_input_d);
     }
   } else if (tmem_a) {
     std::vector<std::vector<T>> physical(group);
@@ -152,11 +157,12 @@ dense_unscaled_mma(const instruction &inst, warp_state &state,
                       std::vector<uint32_t>(begin, begin + local_m * n),
                       local_m, n, folded, disable_lanes + rank * 4);
   }
-  context.tcgen_mma_effect = {true, !tf32, m, n, desc.k, group};
+  context.tcgen_mma_effect = {true, !tf32 && !half, m, n, desc.k, group};
   context.tcgen_mma_effect.timing =
-      tcgen05_metadata(integer ? tcgen05_mma_kind::i8
-                       : tf32  ? tcgen05_mma_kind::tf32
-                               : tcgen05_mma_kind::fp8,
+      tcgen05_metadata(half      ? tcgen05_mma_kind::half
+                       : integer ? tcgen05_mma_kind::i8
+                       : tf32    ? tcgen05_mma_kind::tf32
+                                 : tcgen05_mma_kind::fp8,
                        desc, group, tmem_a);
   context.tcgen_mma_effect.tmem_a = tmem_a;
   context.tcgen_mma_effect.shared_reads = std::move(shared_reads.reads);
@@ -174,6 +180,10 @@ step_result unscaled_mma(const instruction &inst, warp_state &state,
     return dense_unscaled_mma<uint8_t>(inst, state, context, idesc, tmem_a,
                                        a_address, destination, ar, br,
                                        disable_lanes, scale_input_d);
+  if (((idesc >> 7) & 7) != 2 && ((idesc >> 10) & 7) != 2)
+    return dense_unscaled_mma<uint16_t>(inst, state, context, idesc, tmem_a,
+                                        a_address, destination, ar, br,
+                                        disable_lanes, scale_input_d);
   return dense_unscaled_mma<uint32_t>(inst, state, context, idesc, tmem_a,
                                       a_address, destination, ar, br,
                                       disable_lanes, scale_input_d);
