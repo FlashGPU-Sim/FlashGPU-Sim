@@ -70,6 +70,19 @@ class ptx_recognizer;
 %token  MAXNCTAPERSM_DIRECTIVE
 %token  MAXNNREG_DIRECTIVE
 %token  MAXNTID_DIRECTIVE
+%token  MAXCLUSTERRANK_DIRECTIVE
+%token  NORETURN_DIRECTIVE
+%token  COMMON_DIRECTIVE
+%token  ABI_PRESERVE_DIRECTIVE
+%token  ABI_PRESERVE_CONTROL_DIRECTIVE
+%token  BLOCKSARECLUSTERS_DIRECTIVE
+%token  MINPERCTAMEMORY_DIRECTIVE
+%token  LANGUAGE_DIRECTIVE
+%token  METADATA_SECTION_DIRECTIVE
+%token  METADATA_DOMAIN_DIRECTIVE
+%token  METADATA_INDEX_DIRECTIVE
+%token  METADATA_LABEL_DIRECTIVE
+%token  METADATA_DIRECTIVE
 %token  MINNCTAPERSM_DIRECTIVE
 %token  PARAM_DIRECTIVE
 %token  PRAGMA_DIRECTIVE
@@ -376,6 +389,43 @@ block_spec: MAXNTID_DIRECTIVE INT_OPERAND {
 	    recognizer->func_header_info_int(",", $6);
 	    recognizer->set_req_cluster_dim($2, $4, $6);
 	  }
+	| MAXCLUSTERRANK_DIRECTIVE INT_OPERAND {
+	    recognizer->func_header_info_int(".maxclusterrank", $2);
+	    recognizer->set_max_cluster_rank($2);
+	  }
+	| BLOCKSARECLUSTERS_DIRECTIVE {
+	    recognizer->func_header_info(".blocksareclusters");
+	    recognizer->set_blocks_are_clusters();
+	  }
+	| MINPERCTAMEMORY_DIRECTIVE INT_OPERAND {
+	    recognizer->func_header_info_int(".minperctamemory", $2);
+	    recognizer->set_min_per_cta_memory($2);
+	  }
+	| MAXNNREG_DIRECTIVE INT_OPERAND {
+	    recognizer->func_header_info_int(".maxnreg", $2);
+	    recognizer->set_maxnreg($2);
+	  }
+	| NORETURN_DIRECTIVE {
+	    recognizer->func_header_info(".noreturn");
+	    recognizer->set_noreturn();
+	  }
+	| ABI_PRESERVE_DIRECTIVE INT_OPERAND {
+	    recognizer->func_header_info_int(".abi_preserve", $2);
+	    recognizer->set_abi_preserve($2);
+	  }
+	| ABI_PRESERVE_CONTROL_DIRECTIVE INT_OPERAND {
+	    recognizer->func_header_info_int(".abi_preserve_control", $2);
+	    recognizer->set_abi_preserve_control($2);
+	  }
+	| LANGUAGE_DIRECTIVE language_list
+	;
+
+language_list: language_item
+	| language_list COMMA language_item
+	;
+
+language_item: STRING { recognizer->func_header_info(".language"); }
+	| INT_OPERAND { recognizer->func_header_info_int(".language", $1); }
 	;
 
 block_spec_list: block_spec
@@ -469,8 +519,29 @@ directive_statement: variable_declaration SEMI_COLON
 	| FILE_DIRECTIVE INT_OPERAND STRING { recognizer->add_file($2,$3); }
 	| FILE_DIRECTIVE INT_OPERAND STRING COMMA INT_OPERAND COMMA INT_OPERAND { recognizer->add_file($2,$3); }
 	| PRAGMA_DIRECTIVE STRING SEMI_COLON { recognizer->add_pragma($2); }
+	| METADATA_SECTION_DIRECTIVE LEFT_BRACE metadata_domain metadata_elements RIGHT_BRACE
 	| SECTION_DIRECTIVE DEBUG_DIRECTIVE { /* ignore debug sections */ }
 	| function_decl SEMI_COLON {/*Do nothing*/}
+	;
+
+metadata_domain: METADATA_DOMAIN_DIRECTIVE INT_OPERAND
+	;
+
+metadata_elements: /* empty */
+	| metadata_elements metadata_element
+	;
+
+metadata_element: METADATA_DIRECTIVE INT_OPERAND LEFT_BRACE metadata_values RIGHT_BRACE
+	;
+
+metadata_values: metadata_value
+	| metadata_values COMMA metadata_value
+	;
+
+metadata_value: STRING
+	| B32_TYPE INT_OPERAND
+	| METADATA_INDEX_DIRECTIVE INT_OPERAND
+	| METADATA_LABEL_DIRECTIVE STRING
 	;
 
 variable_declaration: variable_spec identifier_list { recognizer->add_variables(); }
@@ -507,6 +578,7 @@ var_spec_list: var_spec
 var_spec: space_spec 
 	| type_spec
 	| align_spec
+	| COMMON_DIRECTIVE
 	| VISIBLE_DIRECTIVE
 	| EXTERN_DIRECTIVE { recognizer->add_extern_spec(); }
     | WEAK_DIRECTIVE
