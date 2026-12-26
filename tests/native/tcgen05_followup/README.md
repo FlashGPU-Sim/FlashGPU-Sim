@@ -41,3 +41,11 @@ or all descriptor modes. Those are additional instruction families, not implied
 by successful CP/SHIFT tests. Mixed cta_group::1/::2 in one kernel is rejected by
 CUDA 13.3 ptxas, so it is deliberately absent from native paired-allocation tests.
 No Rubin instructions are included.
+
+The December27 follow-up corrects the timing fixture's asynchronous ownership:
+CP bursts use disjoint eight-column destinations, and a serial remote round
+joins **both** local completion and the peer's notification before reuse.
+The remote empty-commit control uses the same two-arrival protocol. These are
+completion-observation measurements, not an isolated one-way NoC latency.
+Earlier r4 clock samples must not be compared as if they used this protocol;
+the new native/simulator pair requires its own local replay qualification.

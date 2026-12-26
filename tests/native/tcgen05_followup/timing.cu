@@ -18,13 +18,14 @@ __device__ __forceinline__ void wait(unsigned bar, unsigned phase) {
 // SHIFT; 3: CP. Serial waits after every operation, burst waits only at end.
 template<unsigned Op, bool Serial, bool Remote, unsigned Copies = 1>
 __global__ void timing(Sample *out, unsigned iterations) {
+  static_assert(!Remote || Serial, "Remote probes join local and peer completion each round");
   __shared__ unsigned base;
   __shared__ __align__(8) unsigned long long barrier[4096];
   __shared__ __align__(1024) unsigned source[128 * 8];
   const unsigned t = threadIdx.x;
   const unsigned bar = (unsigned)__cvta_generic_to_shared(barrier);
   for (unsigned i = t; i < (Serial ? iterations : 1u); i += 128)
-    asm volatile("mbarrier.init.shared::cta.b64 [%0],1;" :: "r"(bar + i * 8) : "memory");
+    asm volatile("mbarrier.init.shared::cta.b64 [%0],%1;" :: "r"(bar + i * 8), "r"(Remote ? 2u : 1u) : "memory");
   if (t < 32) asm volatile("tcgen05.alloc.cta_group::1.sync.aligned.shared::cta.b32 [%0],128;"
     :: "r"((unsigned)__cvta_generic_to_shared(&base)) : "memory");
   for (unsigned i = t; i < 128 * 8; i += 128) source[i] = 0x12345678u;
@@ -58,9 +59,16 @@ __global__ void timing(Sample *out, unsigned iterations) {
       } else if constexpr (Op == 3) {
         #pragma unroll
         for (unsigned c = 0; c < Copies; ++c)
-          asm volatile("tcgen05.cp.cta_group::1.128x256b [%0],%1;" :: "r"(base), "l"(desc) : "memory");
+          // CP->CP is not an implicit dependency chain. Use disjoint columns
+          // inside the batch, then wait before the next batch reuses them.
+          asm volatile("tcgen05.cp.cta_group::1.128x256b [%0],%1;" :: "r"(base + c * 8), "l"(desc) : "memory");
       }
       if constexpr (Serial) {
+        // A peer arrival alone does not prove our own CP batch has finished.
+        // Join both notifications before reusing local destinations. The
+        // remote empty-commit control uses this same two-arrival protocol.
+        if constexpr (Remote)
+          asm volatile("tcgen05.commit.cta_group::1.mbarrier::arrive::one.shared::cluster.b64 [%0];" :: "r"(bar + i * 8) : "memory");
         asm volatile("tcgen05.commit.cta_group::1.mbarrier::arrive::one.shared::cluster.b64 [%0];" :: "r"(target + i * 8) : "memory");
         wait(bar + i * 8, 0);
       }
@@ -85,6 +93,14 @@ __global__ void timing(Sample *out, unsigned iterations) {
   // No atomics in the measured window. Every warp contributes its own failure.
   out[blockIdx.x].actual[t] = got;
   if (got != expected) atomicAdd(&out[blockIdx.x].check, 1);
+  if constexpr (Op == 3 && Copies > 1)
+    for (unsigned c = 1; c < Copies; ++c) {
+      unsigned other;
+      asm volatile("tcgen05.ld.sync.aligned.32x32b.x1.b32 {%0},[%1];"
+                   : "=r"(other) : "r"(base + c * 8));
+      asm volatile("tcgen05.wait::ld.sync.aligned;" ::: "memory");
+      if (other != expected) atomicAdd(&out[blockIdx.x].check, 1);
+    }
   __syncthreads();
   if (t < 32) asm volatile("tcgen05.dealloc.cta_group::1.sync.aligned.b32 %0,128; tcgen05.relinquish_alloc_permit.cta_group::1.sync.aligned;" :: "r"(base) : "memory");
 }
