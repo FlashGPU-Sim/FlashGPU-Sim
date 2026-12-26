@@ -180,6 +180,7 @@ prefetchu TC; yylval->int_value = PREFETCHU_OP; return OPCODE;
 prmt    TC; yylval->int_value = PRMT_OP; return OPCODE;
 rcp	TC; yylval->int_value = RCP_OP; return OPCODE;
 red     TC; yylval->int_value = RED_OP; return OPCODE;
+redux   TC; yylval->int_value = REDUX_OP; return OPCODE;
 rem	TC; yylval->int_value = REM_OP; return OPCODE;
 ret	TC; yylval->int_value = RET_OP; return OPCODE;
 retp     TC; yylval->int_value = RETP_OP; return OPCODE;
@@ -429,6 +430,7 @@ breakaddr  TC; yylval->int_value = BREAKADDR_OP; return OPCODE;
 \.gtu	TC; return GTU_OPTION;
 \.geu	TC; return GEU_OPTION;
 \.num	TC; return NUM_OPTION;
+\.NaN	TC; return REDUX_NAN_OPTION;
 \.nan	TC; return NAN_OPTION;
 
 \.satfinite	TC; return SATFINITE_OPTION;
