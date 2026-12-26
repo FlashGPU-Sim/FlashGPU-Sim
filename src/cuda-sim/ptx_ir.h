@@ -1314,6 +1314,15 @@ class ptx_instruction : public warp_inst_t {
   unsigned clamp_mode() const { return m_clamp_mode; }
   unsigned left_mode() const { return m_left_mode; }
   unsigned dimension() const { return m_geom_spec; }
+  // Surface boundary mode: 0 = trap (PTX default), 1 = clamp, 2 = zero.
+  unsigned boundary_mode() const { return m_boundary_mode; }
+  // Surface addressing: .b is a byte x coordinate, .p is a sample
+  // (formatted) x coordinate.  Neither writes a predicate.
+  bool byte_coord() const { return m_byte_coord; }
+  bool sample_coord() const { return m_sample_coord; }
+  int query_kind() const { return m_query_kind; }
+  int tex_mode() const { return m_tex_mode; }
+  int channel() const { return m_channel; }
   unsigned barrier_op() const { return m_barrier_op; }
   bool parity_op() const { return m_parity_op; }
   unsigned shfl_op() const { return m_shfl_op; }
@@ -1326,7 +1335,8 @@ class ptx_instruction : public warp_inst_t {
   bool has_memory_read() const {
     if (m_opcode == PREFETCH_OP || m_opcode == PREFETCHU_OP) return false;
     if (m_opcode == LD_OP || m_opcode == LDU_OP || m_opcode == TEX_OP ||
-        m_opcode == MMA_LD_OP)
+        m_opcode == TLD4_OP || m_opcode == SULD_OP || m_opcode == SUQ_OP ||
+        m_opcode == TXQ_OP || m_opcode == MMA_LD_OP)
       return true;
     if (m_is_ldgsts) return true;
     // Check PTXPlus operand type below
@@ -1340,7 +1350,9 @@ class ptx_instruction : public warp_inst_t {
   }
   bool has_memory_write() const {
     if (m_opcode == PREFETCH_OP || m_opcode == PREFETCHU_OP) return false;
-    if (m_opcode == ST_OP || m_opcode == MMA_ST_OP) return true;
+    if (m_opcode == ST_OP || m_opcode == MMA_ST_OP || m_opcode == SUST_OP ||
+        m_opcode == SURED_OP)
+      return true;
     // Check PTXPlus operand type below
     // Destination operand is a memory operand
     ptx_instruction::const_iterator op = op_iter_begin();
@@ -1419,6 +1431,12 @@ class ptx_instruction : public warp_inst_t {
   memory_space_t m_space_spec;
   memory_space_t m_space_spec2;  // Second address space for dual-space instructions (e.g., cp.async.shared.global)
   int m_geom_spec;
+  unsigned m_boundary_mode = 0;
+  bool m_byte_coord = false;
+  bool m_sample_coord = false;
+  int m_query_kind = 0;
+  int m_tex_mode = 0;
+  int m_channel = 0;
   int m_vector_spec;
   int m_atomic_spec;
   enum vote_mode_t m_vote_mode;

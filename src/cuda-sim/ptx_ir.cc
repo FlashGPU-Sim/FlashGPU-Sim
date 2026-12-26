@@ -1326,8 +1326,8 @@ static std::list<operand_info> check_operands(
     const std::list<operand_info> &operands, gpgpu_context *ctx) {
   static int g_warn_literal_operands_two_type_inst;
   if ((opcode == CVT_OP) || (opcode == SET_OP) || (opcode == SLCT_OP) ||
-      (opcode == TEX_OP) || (opcode == MMA_OP) || (opcode == TENSOR_MMA_OP) ||
-      (opcode == FMA_OP) ||
+      (opcode == TEX_OP) || (opcode == TLD4_OP) || (opcode == MMA_OP) ||
+      (opcode == TENSOR_MMA_OP) || (opcode == FMA_OP) ||
       (opcode == WGMMA_MMA_ASYNC_OP) ||
       (opcode == WGMMA_MMA_ASYNC_SP_OP) ||
       (opcode == DP4A_OP) || (opcode == VMIN_OP) || (opcode == VMAX_OP)) {
@@ -1596,6 +1596,7 @@ ptx_instruction::ptx_instruction(
         break;
       case CLAMP_OPTION:
         m_clamp_mode = 1;
+        m_boundary_mode = 1;
         break;
       case LEFT_OPTION:
         m_left_mode = 1;
@@ -1637,7 +1638,66 @@ ptx_instruction::ptx_instruction(
       case GEOM_MODIFIER_1D:
       case GEOM_MODIFIER_2D:
       case GEOM_MODIFIER_3D:
+      case GEOM_MODIFIER_A1D:
+      case GEOM_MODIFIER_A2D:
+      case GEOM_MODIFIER_CUBE:
+      case GEOM_MODIFIER_ACUBE:
         m_geom_spec = last_ptx_inst_option;
+        break;
+      case TRAP_BOUNDARY_OPTION:
+        m_boundary_mode = 0;
+        break;
+      case ZERO_BOUNDARY_OPTION:
+        m_boundary_mode = 2;
+        break;
+      case BYTE_COORD_OPTION:
+        m_byte_coord = true;
+        m_sample_coord = false;
+        // tld4.b selects the blue channel; suld.b/sust.b/sured.b mark
+        // byte coordinates.  Both readings are recorded; each
+        // instruction uses the one that applies to it.
+        m_channel = 2;
+        break;
+      case CHANNEL_R_OPTION:
+        m_channel = 0;
+        break;
+      case CHANNEL_G_OPTION:
+        m_channel = 1;
+        break;
+      case CHANNEL_A_OPTION:
+        m_channel = 3;
+        break;
+      case SAMPLE_COORD_OPTION:
+        // sust.p/sured.p (and legacy suld.p): .p is sample/formatted
+        // addressing, the counterpart of .b byte addressing.  It is
+        // not a predicate destination; no PTX surface instruction
+        // writes a predicate.
+        m_sample_coord = true;
+        m_byte_coord = false;
+        break;
+      case TEX_LEVEL_OPTION:
+      case TEX_LEVEL_CLAMP_OPTION:
+      case TEX_GRAD_OPTION:
+      case TEX_BIAS_OPTION:
+        m_tex_mode = last_ptx_inst_option;
+        break;
+      case QUERY_WIDTH_OPTION:
+      case QUERY_HEIGHT_OPTION:
+      case QUERY_DEPTH_OPTION:
+      case QUERY_CHANNEL_DATA_TYPE_OPTION:
+      case QUERY_CHANNEL_ORDER_OPTION:
+      case QUERY_NORMALIZED_COORDS_OPTION:
+      case QUERY_FILTER_MODE_OPTION:
+      case QUERY_ADDRESS_MODE_0_OPTION:
+      case QUERY_ADDRESS_MODE_1_OPTION:
+      case QUERY_ADDRESS_MODE_2_OPTION:
+      case QUERY_MIPMAP_FILTER_MODE_OPTION:
+      case QUERY_MAX_ANISOTROPY_OPTION:
+      case QUERY_MIPMAP_LEVEL_CLAMP_OPTION:
+      case QUERY_MIN_MIPMAP_LEVEL_CLAMP_OPTION:
+      case QUERY_MAX_MIPMAP_LEVEL_CLAMP_OPTION:
+      case QUERY_FORCE_UNNORMALIZED_OPTION:
+        m_query_kind = last_ptx_inst_option;
         break;
       case V2_TYPE:
       case V3_TYPE:
@@ -1728,10 +1788,18 @@ ptx_instruction::ptx_instruction(
       case PRMT_RC16_MODE:
         m_prmt_op = last_ptx_inst_option;
         break;
+      case DIM_1D_OPTION:
+      case DIM_2D_OPTION:
+      case DIM_3D_OPTION:
+        if (opcode == TEX_OP || opcode == TLD4_OP || opcode == SULD_OP ||
+            opcode == SUST_OP || opcode == SURED_OP)
+          m_geom_spec = last_ptx_inst_option == DIM_1D_OPTION
+                            ? GEOM_MODIFIER_1D
+                            : last_ptx_inst_option == DIM_2D_OPTION
+                                  ? GEOM_MODIFIER_2D
+                                  : GEOM_MODIFIER_3D;
+        break;
       case TENSOR_OPTION:
-      case DIM_1D_OPTION: 
-      case DIM_2D_OPTION: 
-      case DIM_3D_OPTION: 
       case DIM_4D_OPTION: 
       case DIM_5D_OPTION: 
       case REPLACE_OPTION:
@@ -1839,7 +1907,11 @@ ptx_instruction::ptx_instruction(
           op.get_addr_space();  // TODO: can have more than one memory space for
                                 // ptxplus (g8x) inst
   }
-  if (opcode == TEX_OP) m_space_spec = tex_space;
+  if (opcode == TEX_OP || opcode == TLD4_OP || opcode == TXQ_OP)
+    m_space_spec = tex_space;
+  if (opcode == SULD_OP || opcode == SUST_OP || opcode == SURED_OP ||
+      opcode == SUQ_OP)
+    m_space_spec = surf_space;
 
   m_source_file = file ? file : "<unknown>";
   m_source_line = line;

@@ -3012,6 +3012,7 @@ void shader_core_ctx::mem_instruction_stats(const warp_inst_t &inst) {
       m_stats->gpgpu_n_param_insn += active_count;
       break;
     case tex_space:
+    case surf_space:
       m_stats->gpgpu_n_tex_insn += active_count;
       break;
     case global_space:

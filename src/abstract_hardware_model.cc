@@ -317,6 +317,7 @@ void warp_inst_t::generate_mem_accesses() {
       access_type = CONST_ACC_R;
       break;
     case tex_space:
+    case surf_space:
       access_type = TEXTURE_ACC_R;
       break;
     case global_space:
@@ -533,6 +534,7 @@ void warp_inst_t::generate_mem_accesses() {
     }
 
     case tex_space:
+    case surf_space:
       cache_block_size = m_config->gpgpu_cache_texl1_linesize;
       break;
     case const_space:
