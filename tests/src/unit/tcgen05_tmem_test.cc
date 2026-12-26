@@ -1,6 +1,7 @@
 #include <gtest/gtest.h>
 
 #include "gpgpu-sim/flash/tcgen05.h"
+#include "gpgpu-sim/flash/sass/decode/tmem_instruction.h"
 
 #include <cstring>
 
@@ -505,4 +506,26 @@ TEST(Tcgen05TmemTest, AdmissionReservationCannotBeStolenBeforeInstructionIssue) 
   manager.dealloc(kScope0, 0, 512);
   ASSERT_TRUE(manager.prepare_alloc(kScope1, 32, nullptr));
   EXPECT_EQ(manager.alloc(kScope1, 32), 0u);
+}
+
+TEST(Tcgen05TmemTest, NativeTransferDecodeCoversShapesAndRejectsOversizedVectors) {
+  using flash_gpgpu_sim::sass::decode_tmem_transfer;
+  for (const char *prefix : {"LDTM", "STTM"})
+    for (unsigned bits : {64u, 128u, 256u})
+      for (unsigned count = 1; count <= 128; count *= 2)
+        for (bool packed : {false, true}) {
+          const std::string op = std::string(prefix) + ".16dp" +
+              std::to_string(bits) + "bit" + (count == 1 ? "" : ".x" + std::to_string(count)) +
+              (packed ? (prefix[0] == 'S' ? ".EXPAND16BIT" : ".PACK16BIT") : "");
+          const auto layout = decode_tmem_transfer(op);
+          EXPECT_EQ(layout.words, count * bits / 64 <= 128 ? count * bits / 64 : 0) << op;
+          EXPECT_EQ(layout.bits, bits);
+          EXPECT_EQ(layout.lanes, 16u);
+          EXPECT_EQ(layout.packed, packed);
+        }
+  EXPECT_EQ(decode_tmem_transfer("LDTM.x128.PACK16BIT").words, 128u);
+  EXPECT_EQ(decode_tmem_transfer("STTM.16dp32bit_t16_t31.x128.EXPAND16BIT").half, 1);
+  for (const char *invalid : {"LDTM.x0", "LDTM.x3", "LDTM.x256", "STTM.PACK16BIT",
+                              "LDTM.EXPAND16BIT", "LDTM.16dp32bit", "LDTM.x2.junk"})
+    EXPECT_EQ(decode_tmem_transfer(invalid).words, 0u) << invalid;
 }

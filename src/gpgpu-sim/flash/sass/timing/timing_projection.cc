@@ -566,6 +566,8 @@ void classify(const instruction &source, const timing_profile &profile,
       target.tcgen05_info.transfer_shape = tcinfo::ROWS16_128B;
     else if (source.opcode.find(".16dp256bit") != std::string::npos)
       target.tcgen05_info.transfer_shape = tcinfo::ROWS16_256B;
+    if (decode_tmem_transfer(source.opcode).packed)
+      target.tcgen05_info.transfer_shape = tcinfo::UNQUALIFIED;
     target.tcgen05_info.operation =
         base == "LDTM" ? tcinfo::LOAD : tcinfo::STORE;
     for (; words > 1; words >>= 1)

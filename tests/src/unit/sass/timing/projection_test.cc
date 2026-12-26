@@ -1626,3 +1626,17 @@ TEST(SassTimingProjectionTest, ACollectorAndShiftMmaRetainAddressDependencies) {
       EXPECT_EQ(projected.tcgen05_info.cta_group,std::string(op).find("2CTA") == std::string::npos ? 1u : 2u);
     }
 }
+
+TEST(SassTimingProjectionTest, WidePackedTmemHasFullDependenciesWithoutUnpackTiming) {
+  for (const auto *op : {"LDTM.x128.PACK16BIT", "LDTM.16dp128bit.x64.PACK16BIT",
+                         "LDTM.16dp256bit.x32.PACK16BIT", "LDTM.16dp64bit.x128.PACK16BIT"}) {
+    const timing_instruction inst(official_instruction(0, op, "R8,tmem[UR0]"));
+    EXPECT_EQ(inst.tcgen05_info.timing_index, 7u);
+    EXPECT_EQ(inst.tcgen05_info.transfer_shape, inst_t::tcgen05_static_info_t::UNQUALIFIED);
+    EXPECT_FALSE(inst.tcgen05_info.ordinary_tmem_load);
+    ASSERT_EQ(inst.get_register_file_destination_count(), 128u);
+    EXPECT_EQ(inst.outcount + inst.extra_out.size(), 128u);
+    for (unsigned reg = 0; reg < 128; ++reg)
+      EXPECT_EQ(inst.get_register_file_destination(reg).reg, reg + 8) << op;
+  }
+}

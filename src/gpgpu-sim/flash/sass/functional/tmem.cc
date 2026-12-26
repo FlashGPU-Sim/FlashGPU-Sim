@@ -263,17 +263,10 @@ step_result transfer(const instruction &inst, warp_state &state,
     return unsupported(inst,
                        "TMEM transfer requires CTA state and a full warp");
   const bool store = inst.opcode.rfind("STTM", 0) == 0;
-  const bool packed = tmem_packed_transfer_words(inst.opcode) != 0;
-  const int half = tmem_transfer_half(inst.opcode);
-  const bool shape16 = !packed && half < 0 &&
-                       (inst.opcode.rfind("LDTM.16dp", 0) == 0 ||
-                        inst.opcode.rfind("STTM.16dp", 0) == 0);
-  const unsigned shape_bits =
-      inst.opcode.find(".16dp64bit.") != std::string::npos    ? 64
-      : inst.opcode.find(".16dp128bit.") != std::string::npos ? 128
-      : shape16                                               ? 256
-                                                              : 32;
-  const unsigned words = tmem_transfer_words(inst.opcode);
+  const auto layout = decode_tmem_transfer(inst.opcode);
+  const bool packed = layout.packed;
+  const int half = layout.half;
+  const unsigned words = layout.words;
   if (words == 0)
     return unsupported(inst, "unqualified TMEM transfer width");
   const auto &reg = inst.operands[store ? 1 : 0];
@@ -290,23 +283,21 @@ step_result transfer(const instruction &inst, warp_state &state,
   // Register transfers are restricted to the issuing warp's 32-datapath
   // partition. Address row bits 5:6 do not select another warp's partition.
   base = tcgen05_tmem_warp_base(base, context.warp_id);
-  const bool rows16 = shape16 || half >= 0;
+  const bool rows16 = layout.lanes == 16;
+  const unsigned columns =
+      words * (rows16 && half < 0 ? 2 : 1) * (packed ? 2 : 1);
   if ((base >> 16) > (rows16 ? 112u : 96u) ||
-      ((base >> 16) & 31) > (rows16 ? 16u : 0u) ||
-      (base & 0xffff) > 512u - ((shape16 || packed) ? words * 2 : words))
+      ((base >> 16) & 31) > (rows16 ? 16u : 0u) || columns > 512 ||
+      (base & 0xffff) > 512u - columns)
     return unsupported(inst, "TMEM transfer row span exceeds 128 lanes");
   auto &tmem = storage(context);
   auto participates = [&](unsigned lane) {
     return half < 0 || lane / 16 == unsigned(half);
   };
   auto address = [&](unsigned lane, unsigned word) {
-    if (packed)
-      return tcgen05_tmem_register_address(base, half < 0 ? lane : lane % 16,
-                                           half < 0 ? 32 : 16, 32, word, true);
-    if (half >= 0)
-      return base + ((lane % 16) << 16) + word;
-    return tcgen05_tmem_register_address(base, lane, shape16 ? 16 : 32,
-                                         shape_bits, word);
+    return tcgen05_tmem_register_address(base, half < 0 ? lane : lane % 16,
+                                         layout.lanes, layout.bits, word,
+                                         packed);
   };
   // Validate all lanes first, so a malformed span cannot partially write.
   for (unsigned lane = 0; lane < 32; ++lane) {
@@ -380,55 +371,24 @@ void register_tmem_semantics(frontend &target) {
        {"UTCCP.T.S", "UTCCP.T.S.128dp128bit", "UTCCP.T.S.4x32dp128bit",
         "UTCCP.T.S.2x64dp128bit_lw02_lw13", "UTCCP.T.S.2x64dp128bit_lw01_lw23"})
     target.register_semantics(op, copy_shared);
-  target.register_semantics("LDTM.16dp128bit.x2", transfer);
-  target.register_semantics("STTM.16dp64bit.x4", transfer);
-  target.register_semantics("STTM.16dp128bit.x2", transfer);
-  target.register_semantics("STTM.16dp128bit.x4", transfer);
-  for (const char *shape : {"", ".16dp32bit_t0_t15", ".16dp32bit_t16_t31"})
-    for (unsigned words = 1; words <= 64; words *= 2) {
-      const std::string width = words == 1 ? "" : ".x" + std::to_string(words);
-      target.register_semantics(
-          std::string("STTM") + shape + width + ".EXPAND16BIT", transfer);
-      target.register_semantics(
-          std::string("LDTM") + shape + width + ".PACK16BIT", transfer);
-      if (shape[0] != '\0') {
-        target.register_semantics(std::string("STTM") + shape + width,
-                                  transfer);
-        target.register_semantics(std::string("LDTM") + shape + width,
-                                  transfer);
-      }
-    }
+  // Register the same finite shape/width surface used by projection and
+  // execution. The full matrix is compiled from PTX and exercised natively.
+  for (const char *prefix : {"LDTM", "STTM"})
+    for (const char *shape : {"", ".16dp32bit_t0_t15", ".16dp32bit_t16_t31",
+                              ".16dp64bit", ".16dp128bit", ".16dp256bit"})
+      for (unsigned repeat = 1; repeat <= 128; repeat *= 2)
+        for (bool packed : {false, true}) {
+          const std::string opcode =
+              std::string(prefix) + shape +
+              (repeat == 1 ? "" : ".x" + std::to_string(repeat)) +
+              (packed ? (prefix[0] == 'S' ? ".EXPAND16BIT" : ".PACK16BIT")
+                      : "");
+          if (tmem_transfer_words(opcode))
+            target.register_semantics(opcode, transfer);
+        }
   target.register_semantics("UTCATOMSWS.FIND_AND_SET.ALIGN", allocate);
   target.register_semantics("UTCATOMSWS.FIND_AND_SET", allocate);
   target.register_semantics("UTCATOMSWS.AND", free_blocks);
-  target.register_semantics("LDTM", transfer);
-  target.register_semantics("LDTM.x2", transfer);
-  target.register_semantics("LDTM.x128", transfer);
-  target.register_semantics("STTM.x8", transfer);
-  target.register_semantics("STTM.x16", transfer);
-  target.register_semantics("STTM.x128", transfer);
-  target.register_semantics("STTM", transfer);
-  target.register_semantics("STTM.x2", transfer);
-  target.register_semantics("STTM.x4", transfer);
-  target.register_semantics("STTM.16dp256bit", transfer);
-  target.register_semantics("STTM.16dp256bit.x2", transfer);
-  target.register_semantics("STTM.16dp256bit.x4", transfer);
-  target.register_semantics("STTM.16dp256bit.x8", transfer);
-  target.register_semantics("STTM.16dp256bit.x16", transfer);
-  target.register_semantics("STTM.x32", transfer);
-  target.register_semantics("STTM.x64", transfer);
-  target.register_semantics("LDTM.x4", transfer);
-  target.register_semantics("LDTM.16dp64bit.x4", transfer);
-  target.register_semantics("LDTM.16dp128bit.x4", transfer);
-  target.register_semantics("LDTM.x8", transfer);
-  target.register_semantics("LDTM.x32", transfer);
-  target.register_semantics("LDTM.x64", transfer);
-  target.register_semantics("LDTM.x16", transfer);
-  target.register_semantics("LDTM.16dp256bit", transfer);
-  target.register_semantics("LDTM.16dp256bit.x2", transfer);
-  target.register_semantics("LDTM.16dp256bit.x4", transfer);
-  target.register_semantics("LDTM.16dp256bit.x8", transfer);
-  target.register_semantics("LDTM.16dp256bit.x16", transfer);
   target.register_semantics("UVIRTCOUNT.DEALLOC.SMPOOL", relinquish_pool);
 }
 

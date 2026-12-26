@@ -11,6 +11,8 @@ gtest_include=${GTEST_INCLUDE:-/opt/googletest/include}
 gtest_main=${GTEST_MAIN:-$root/tests/build/obj/gtest_main.a}
 flags=(-std=c++17 -O2 -lineinfo -gencode arch=compute_100a,code=sm_100a -gencode arch=compute_100a,code=compute_100a)
 mkdir "$out/source" "$out/objects" "$out/cubins" "$out/ptx"
+python3 "$root/tests/scripts/generate_tmem_vectors.py" --check
+cp "$root/tests/scripts/generate_tmem_vectors.py" "$out/source/"
 cp "$root/tests/src/tcgen05/"*.h "$out/source/"
 cp "$root/tests/arch/sm100.toml" "$out/source/"
 cp "$root/tests/native/tcgen05_isa/"{build_correctness.sh,collect_correctness.py,README.md} "$out/source/"

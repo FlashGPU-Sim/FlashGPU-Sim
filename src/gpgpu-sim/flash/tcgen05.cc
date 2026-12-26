@@ -762,6 +762,9 @@ tcgen05_op_t tcgen05_timing_op(const warp_inst_t *inst,
           shape = info::ROWS16_128B;
         else if (tcgen05_has_option(ptx, TCGEN05_16X256B_OPTION))
           shape = info::ROWS16_256B;
+        if (tcgen05_has_option(ptx, TCGEN05_PACK_16B_OPTION) ||
+            tcgen05_has_option(ptx, TCGEN05_UNPACK_16B_OPTION))
+          shape = info::UNQUALIFIED;
       }
       const unsigned words = 1u << index;
       if (shape == info::ROWS32 && opcode == TCGEN05_ST_OP) {
