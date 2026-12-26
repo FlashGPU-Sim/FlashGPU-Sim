@@ -168,7 +168,6 @@ typedef enum CUoutput_mode_enum {
 #include "cuda_api_object.h"
 #include "gpgpu_context.h"
 
-typedef cudaKernel_t CUkernel;
 
 #include <pthread.h>
 #include <cstdlib>
@@ -5980,6 +5979,317 @@ CUresult CUDAAPI cuModuleGetSurfRef(CUsurfref *pSurfRef, CUmodule hmod,
   return CUDA_SUCCESS;
 }
 
+// ---------------------------------------------------------------------------
+// Driver library/kernel APIs (cuLibrary*, cuKernel*).
+//
+// A CUlibrary wraps the CUmodule produced by the existing module loaders
+// (cuModuleLoad for files, the PTX-sidecar loader for in-memory images, the
+// same path cudaLibraryLoadData uses). A CUkernel wraps the CUfunction from
+// cuModuleGetFunction plus its owning library, so cuKernelGetFunction /
+// cuKernelGetLibrary and attribute setters resolve without guessing.
+// Handles are registry-owned and intentionally leaked on unload (other
+// simulator structures may hold the underlying function); unload only
+// invalidates the library and its kernels, mirroring the driver contract
+// that kernels from an unloaded library are no longer usable.
+// ---------------------------------------------------------------------------
+namespace {
+struct CuLibraryState {
+  CUmodule module = nullptr;
+  bool unloaded = false;
+  std::map<std::string, CUkernel> kernels_by_name;
+  // Entry-point names belonging to this library. The simulator symbol
+  // table is global across modules, so enumeration cannot read it back
+  // per module; names are captured at load time instead.
+  std::vector<std::string> entry_names;
+};
+struct CuKernelState {
+  CUfunction function = nullptr;
+  CUlibrary library = nullptr;
+  std::string name;
+};
+std::map<CUlibrary, CuLibraryState *> &cu_library_registry() {
+  static std::map<CUlibrary, CuLibraryState *> registry;
+  return registry;
+}
+std::map<CUkernel, CuKernelState *> &cu_kernel_registry() {
+  static std::map<CUkernel, CuKernelState *> registry;
+  return registry;
+}
+CuLibraryState *cu_library_state(CUlibrary library) {
+  auto it = cu_library_registry().find(library);
+  return it == cu_library_registry().end() ? nullptr : it->second;
+}
+CuKernelState *cu_kernel_state(CUkernel kernel) {
+  auto it = cu_kernel_registry().find(kernel);
+  return it == cu_kernel_registry().end() ? nullptr : it->second;
+}
+bool cu_kernel_usable(CUkernel kernel, CuKernelState **out) {
+  CuKernelState *state = cu_kernel_state(kernel);
+  if (!state) return false;
+  CuLibraryState *lib = cu_library_state(state->library);
+  if (!lib || lib->unloaded) return false;
+  if (out) *out = state;
+  return true;
+}
+CUresult cu_library_validate_options(CUjit_option *jitOptions,
+                                     void **jitOptionsValues,
+                                     unsigned int numJitOptions,
+                                     CUlibraryOption *libraryOptions,
+                                     void **libraryOptionValues,
+                                     unsigned int numLibraryOptions,
+                                     bool from_file) {
+  if (numJitOptions > 0 && (!jitOptions || !jitOptionsValues))
+    return CUDA_ERROR_INVALID_VALUE;
+  if (numLibraryOptions > 0 && (!libraryOptions || !libraryOptionValues))
+    return CUDA_ERROR_INVALID_VALUE;
+  for (unsigned int i = 0; i < numLibraryOptions; i++) {
+    switch (libraryOptions[i]) {
+      case CU_LIBRARY_HOST_UNIVERSAL_FUNCTION_AND_DATA_TABLE:
+        // Accepted; the simulator does not populate host tables.
+        break;
+      case CU_LIBRARY_BINARY_IS_PRESERVED:
+        if (from_file) return CUDA_ERROR_INVALID_VALUE;
+        break;
+      default:
+        return CUDA_ERROR_INVALID_VALUE;
+    }
+  }
+  return CUDA_SUCCESS;
+}
+std::vector<std::string> cu_library_entry_names_from_ptx_text(
+    const std::string &text) {
+  std::vector<std::string> names;
+  size_t pos = 0;
+  while ((pos = text.find(".entry", pos)) != std::string::npos) {
+    size_t i = pos + 6;
+    if (i < text.size() &&
+        (std::isalnum((unsigned char)text[i]) || text[i] == '_')) {
+      pos = i;
+      continue;
+    }
+    while (i < text.size() && std::isspace((unsigned char)text[i])) i++;
+    size_t start = i;
+    while (i < text.size() &&
+           (std::isalnum((unsigned char)text[i]) || text[i] == '_' ||
+            text[i] == '$'))
+      i++;
+    if (i > start) names.push_back(text.substr(start, i - start));
+    pos = i;
+  }
+  std::sort(names.begin(), names.end());
+  names.erase(std::unique(names.begin(), names.end()), names.end());
+  return names;
+}
+std::vector<std::string> cu_library_entry_names_from_ptx_file(
+    const std::string &path) {
+  std::ifstream in(path.c_str());
+  if (!in) return {};
+  std::string text((std::istreambuf_iterator<char>(in)),
+                   std::istreambuf_iterator<char>());
+  return cu_library_entry_names_from_ptx_text(text);
+}
+std::set<std::string> cu_library_global_entry_names() {
+  std::set<std::string> names;
+  gpgpu_context *ctx = GPGPU_Context();
+  if (ctx && ctx->g_global_allfiles_symbol_table) {
+    for (const std::string &name :
+         ctx->g_global_allfiles_symbol_table->entry_function_names())
+      names.insert(name);
+  }
+  return names;
+}
+CUresult cu_library_register(CUlibrary *library, CUmodule module,
+                             std::vector<std::string> entry_names,
+                             const std::set<std::string> &before) {
+  if (entry_names.empty()) {
+    // Binary image with no readable PTX: entries added by this load.
+    for (const std::string &name : cu_library_global_entry_names()) {
+      if (!before.count(name)) entry_names.push_back(name);
+    }
+  }
+  CuLibraryState *state = new CuLibraryState();
+  state->module = module;
+  state->entry_names = entry_names;
+  CUlibrary handle = reinterpret_cast<CUlibrary>(state);
+  cu_library_registry()[handle] = state;
+  *library = handle;
+  return CUDA_SUCCESS;
+}
+}  // namespace
+
+CUresult CUDAAPI cuLibraryLoadData(CUlibrary *library, const void *code,
+                                   CUjit_option *jitOptions,
+                                   void **jitOptionsValues,
+                                   unsigned int numJitOptions,
+                                   CUlibraryOption *libraryOptions,
+                                   void **libraryOptionValues,
+                                   unsigned int numLibraryOptions) {
+  if (g_debug_execution >= 3) announce_call(__my_func__);
+  if (!library || !code) return CUDA_ERROR_INVALID_VALUE;
+  CUresult opt = cu_library_validate_options(
+      jitOptions, jitOptionsValues, numJitOptions, libraryOptions,
+      libraryOptionValues, numLibraryOptions, /*from_file=*/false);
+  if (opt != CUDA_SUCCESS) return opt;
+  std::set<std::string> before = cu_library_global_entry_names();
+  CUmodule module = nullptr;
+  CUresult result = cuModuleLoadData(&module, code);
+  if (result != CUDA_SUCCESS) return result;
+  std::vector<std::string> names;
+  const char *text = static_cast<const char *>(code);
+  if (text[0] == '.' || text[0] == '/' || text[0] == '\n')
+    names = cu_library_entry_names_from_ptx_text(text);
+  return cu_library_register(library, module, names, before);
+}
+
+CUresult CUDAAPI cuLibraryLoadFromFile(CUlibrary *library,
+                                       const char *fileName,
+                                       CUjit_option *jitOptions,
+                                       void **jitOptionsValues,
+                                       unsigned int numJitOptions,
+                                       CUlibraryOption *libraryOptions,
+                                       void **libraryOptionValues,
+                                       unsigned int numLibraryOptions) {
+  if (g_debug_execution >= 3) announce_call(__my_func__);
+  if (!library || !fileName) return CUDA_ERROR_INVALID_VALUE;
+  CUresult opt = cu_library_validate_options(
+      jitOptions, jitOptionsValues, numJitOptions, libraryOptions,
+      libraryOptionValues, numLibraryOptions, /*from_file=*/true);
+  if (opt != CUDA_SUCCESS) return opt;
+  std::set<std::string> before = cu_library_global_entry_names();
+  CUmodule module = nullptr;
+  CUresult result = cuModuleLoad(&module, fileName);
+  if (result != CUDA_SUCCESS) return result;
+  std::vector<std::string> names =
+      cu_library_entry_names_from_ptx_file(fileName);
+  if (names.empty()) {
+    std::string sidecar = sidecar_ptx_for_module(fileName);
+    if (!sidecar.empty())
+      names = cu_library_entry_names_from_ptx_file(sidecar);
+  }
+  return cu_library_register(library, module, names, before);
+}
+
+CUresult CUDAAPI cuLibraryUnload(CUlibrary library) {
+  if (g_debug_execution >= 3) announce_call(__my_func__);
+  CuLibraryState *state = cu_library_state(library);
+  if (!state || state->unloaded) return CUDA_ERROR_INVALID_HANDLE;
+  state->unloaded = true;
+  return cuModuleUnload(state->module);
+}
+
+CUresult CUDAAPI cuLibraryGetKernel(CUkernel *pKernel, CUlibrary library,
+                                    const char *name) {
+  if (g_debug_execution >= 3) announce_call(__my_func__);
+  if (!pKernel || !name) return CUDA_ERROR_INVALID_VALUE;
+  CuLibraryState *state = cu_library_state(library);
+  if (!state || state->unloaded) return CUDA_ERROR_INVALID_HANDLE;
+  auto cached = state->kernels_by_name.find(name);
+  if (cached != state->kernels_by_name.end()) {
+    *pKernel = cached->second;
+    return CUDA_SUCCESS;
+  }
+  CUfunction function = nullptr;
+  CUresult result = cuModuleGetFunction(&function, state->module, name);
+  if (result != CUDA_SUCCESS) return result;
+  CuKernelState *kernel = new CuKernelState();
+  kernel->function = function;
+  kernel->library = library;
+  kernel->name = name;
+  CUkernel handle = reinterpret_cast<CUkernel>(kernel);
+  cu_kernel_registry()[handle] = kernel;
+  state->kernels_by_name[name] = handle;
+  *pKernel = handle;
+  return CUDA_SUCCESS;
+}
+
+CUresult CUDAAPI cuLibraryGetKernelCount(unsigned int *count, CUlibrary lib) {
+  if (g_debug_execution >= 3) announce_call(__my_func__);
+  if (!count) return CUDA_ERROR_INVALID_VALUE;
+  CuLibraryState *state = cu_library_state(lib);
+  if (!state || state->unloaded) return CUDA_ERROR_INVALID_HANDLE;
+  *count = (unsigned int)state->entry_names.size();
+  return CUDA_SUCCESS;
+}
+
+CUresult CUDAAPI cuLibraryEnumerateKernels(CUkernel *kernels,
+                                           unsigned int numKernels,
+                                           CUlibrary lib) {
+  if (g_debug_execution >= 3) announce_call(__my_func__);
+  if (numKernels > 0 && !kernels) return CUDA_ERROR_INVALID_VALUE;
+  CuLibraryState *state = cu_library_state(lib);
+  if (!state || state->unloaded) return CUDA_ERROR_INVALID_HANDLE;
+  const std::vector<std::string> &names = state->entry_names;
+  unsigned int n = std::min<unsigned int>(numKernels, names.size());
+  for (unsigned int i = 0; i < n; i++) {
+    CUresult result = cuLibraryGetKernel(&kernels[i], lib, names[i].c_str());
+    if (result != CUDA_SUCCESS) return result;
+  }
+  return CUDA_SUCCESS;
+}
+
+CUresult CUDAAPI cuLibraryGetModule(CUmodule *pMod, CUlibrary library) {
+  if (g_debug_execution >= 3) announce_call(__my_func__);
+  if (!pMod) return CUDA_ERROR_INVALID_VALUE;
+  CuLibraryState *state = cu_library_state(library);
+  if (!state || state->unloaded) return CUDA_ERROR_INVALID_HANDLE;
+  *pMod = state->module;
+  return CUDA_SUCCESS;
+}
+
+CUresult CUDAAPI cuLibraryGetGlobal(CUdeviceptr *dptr, size_t *bytes,
+                                    CUlibrary library, const char *name) {
+  if (g_debug_execution >= 3) announce_call(__my_func__);
+  if (!name) return CUDA_ERROR_INVALID_VALUE;
+  CuLibraryState *state = cu_library_state(library);
+  if (!state || state->unloaded) return CUDA_ERROR_INVALID_HANDLE;
+  return cuModuleGetGlobal(dptr, bytes, state->module, name);
+}
+
+CUresult CUDAAPI cuKernelGetFunction(CUfunction *pFunc, CUkernel kernel) {
+  if (g_debug_execution >= 3) announce_call(__my_func__);
+  if (!pFunc) return CUDA_ERROR_INVALID_VALUE;
+  CuKernelState *state = nullptr;
+  if (!cu_kernel_usable(kernel, &state)) return CUDA_ERROR_INVALID_HANDLE;
+  *pFunc = state->function;
+  return CUDA_SUCCESS;
+}
+
+CUresult CUDAAPI cuKernelGetLibrary(CUlibrary *pLib, CUkernel kernel) {
+  if (g_debug_execution >= 3) announce_call(__my_func__);
+  if (!pLib) return CUDA_ERROR_INVALID_VALUE;
+  CuKernelState *state = nullptr;
+  if (!cu_kernel_usable(kernel, &state)) return CUDA_ERROR_INVALID_HANDLE;
+  *pLib = state->library;
+  return CUDA_SUCCESS;
+}
+
+CUresult CUDAAPI cuKernelSetAttribute(CUfunction_attribute attrib, int val,
+                                      CUkernel kernel, CUdevice dev) {
+  if (g_debug_execution >= 3) announce_call(__my_func__);
+  (void)dev;
+  CuKernelState *state = nullptr;
+  if (!cu_kernel_usable(kernel, &state)) return CUDA_ERROR_INVALID_HANDLE;
+  return cuFuncSetAttribute(state->function, attrib, val);
+}
+
+CUresult CUDAAPI cuKernelSetCacheConfig(CUkernel kernel, CUfunc_cache config,
+                                        CUdevice dev) {
+  if (g_debug_execution >= 3) announce_call(__my_func__);
+  (void)dev;
+  CuKernelState *state = nullptr;
+  if (!cu_kernel_usable(kernel, &state)) return CUDA_ERROR_INVALID_HANDLE;
+  return cuFuncSetCacheConfig(state->function, config);
+}
+
+CUresult CUDAAPI cuKernelGetName(const char **name, CUkernel hfunc) {
+  if (g_debug_execution >= 3) announce_call(__my_func__);
+  if (!name) return CUDA_ERROR_INVALID_VALUE;
+  CuKernelState *state = nullptr;
+  if (!cu_kernel_usable(hfunc, &state)) return CUDA_ERROR_INVALID_HANDLE;
+  *name = state->name.c_str();
+  return CUDA_SUCCESS;
+}
+
 #if CUDART_VERSION >= 6050
 
 CUresult CUDAAPI cuLinkCreate(unsigned int numOptions, CUjit_option *options,
@@ -6936,7 +7246,9 @@ CUresult CUDAAPI cuFuncGetAttribute(int *pi, CUfunction_attribute attrib,
 CUresult CUDAAPI cuKernelGetAttribute(int *pi, CUfunction_attribute attrib,
                                       CUkernel kernel, CUdevice dev) {
   (void)dev;
-  return cuFuncGetAttribute(pi, attrib, (CUfunction)kernel);
+  CuKernelState *state = nullptr;
+  if (!cu_kernel_usable(kernel, &state)) return CUDA_ERROR_INVALID_HANDLE;
+  return cuFuncGetAttribute(pi, attrib, state->function);
 }
 
 extern "C" CUresult CUDAAPI _cuKernelGetAttribute(

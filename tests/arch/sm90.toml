@@ -32,6 +32,7 @@ sources = [
   "integration/cta_reduction_negation_test.cu",
   "integration/float_minmax_three_input_test.cu",
   "integration/vector_add_test.cu",
+  "integration/cu_library_kernel_test.cu",
   "integration/shared_memory_optin_test.cu",
   "integration/dynamic_shared_alignment_test.cu",
   "integration/ldst_matrix_test.cu",
