@@ -1,6 +1,6 @@
 # Thread Block Cluster and intra-GPC DSM
 
-This branch adds cluster launch, DSM (`mapa` plus remote shared `ld` / `st` / `atom.add`), remote `mbarrier`, and `barrier.cluster`. They stay off unless `-gpgpu_dsm_enable 1`. The only shipped preset that turns them on is `configs/SM90_H200`. `SM90_H100`, `SM100_B200`, and `SM120_RTX5090` match `flash`.
+This branch adds cluster launch, DSM (`mapa` plus remote shared `ld` / `st` / `atom.add`), remote `mbarrier`, and `barrier.cluster`. They stay off unless `-gpgpu_dsm_enable 1`. The shipped presets that turn them on are `configs/SM90_H200` and `configs/SM100_B200` (the latter with the measured B200 SXM cluster-visible GPC skyline and default DSM transport parameters; see its README). `SM90_H100` and `SM120_RTX5090` match `flash`.
 
 ## What is modeled
 

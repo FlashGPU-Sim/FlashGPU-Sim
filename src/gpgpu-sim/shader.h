@@ -3333,6 +3333,7 @@ class shader_core_ctx : public core_t {
   unsigned get_cta_cluster_rank(unsigned hw_cta_id) const;
   void set_cta_cluster_rank(unsigned hw_cta_id, unsigned rank);
   unsigned count_free_cta_slots(kernel_info_t &kernel) const;
+  bool has_cta_cluster_group(unsigned group) const;
   void dump_live_cta_waits(FILE *fp);
   void wait_at_cluster_barrier(unsigned warp_id) {
     m_barriers.wait_cluster_barrier(warp_id);
@@ -4152,6 +4153,11 @@ class simt_core_cluster {
   // This is the number of additional CTAs that fit, not the number of SMs
   // that can take at least one CTA.
   unsigned count_free_cta_slots(kernel_info_t &kernel) const;
+  // Count SMs in this physical cluster with at least one free CTA slot for
+  // kernel. Thread-block cluster CTAs occupy distinct SMs, so co-residency
+  // of a cluster of size N requires N such SMs (and num_cores() >= N),
+  // not merely N free CTA slots summed over fewer SMs.
+  unsigned count_free_sms(kernel_info_t &kernel) const;
   void dump_live_cta_waits(FILE *fp);
 
   // Issue up to one CTA of kernel onto this physical cluster. When

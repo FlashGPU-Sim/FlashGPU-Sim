@@ -3416,7 +3416,12 @@ void gpgpu_sim::issue_block2core() {
       for (unsigned i = 0; i < m_shader_config->n_simt_clusters; i++) {
         unsigned idx =
             (i + last_issued + 1) % m_shader_config->n_simt_clusters;
-        if (m_cluster[idx]->count_free_cta_slots(*ckernel) < ctas_per) {
+        // Cluster CTAs occupy distinct SMs within one GPC: the group must
+        // have at least ctas_per SMs, with a free slot on each of ctas_per
+        // distinct SMs (a small group cannot host a larger cluster by
+        // stacking CTAs on its SMs).
+        if (m_cluster[idx]->num_cores() < ctas_per ||
+            m_cluster[idx]->count_free_sms(*ckernel) < ctas_per) {
           continue;
         }
         // Reserve one unique group id for the whole TB cluster.
