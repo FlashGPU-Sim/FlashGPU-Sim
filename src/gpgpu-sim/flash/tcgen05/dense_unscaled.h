@@ -1,18 +1,41 @@
 #pragma once
 #include "mma.h"
 #include "mma_tmem.h"
+#include "operands.h"
 #include <type_traits>
 
 namespace flash_gpgpu_sim {
 // Frontends retain physical words until this common, endian-independent unpack.
 // TF32 uses one element per word; dense FP8 uses four byte containers.
 template <typename T>
-std::vector<T> tcgen05_unpack_dense_a(const std::vector<uint32_t> &words) {
+std::vector<T> tcgen05_unpack_dense_a(const std::vector<uint32_t> &words,
+                                      uint8_t format) {
   std::vector<T> values(words.size() * (4 / sizeof(T)));
-  for (unsigned i = 0; i < values.size(); ++i)
-    values[i] = T(words[i / (4 / sizeof(T))] >>
-                  ((i % (4 / sizeof(T))) * sizeof(T) * 8));
+  for (unsigned i = 0; i < values.size(); ++i) {
+    auto raw =
+        words[i / (4 / sizeof(T))] >> ((i % (4 / sizeof(T))) * sizeof(T) * 8);
+    if constexpr (std::is_same_v<T, uint8_t>) {
+      // PTX Figure202: E2M1 is bits5:2 in an 8-bit TMEM container.
+      // E2M3/E3M2 use bits5:0; E4M3/E5M2 use the whole byte.
+      if (format == TCGEN05_MXF8F6F4_FORMAT_E2M1)
+        raw >>= 2;
+      raw &= (1u << tcgen05_mxf8f6f4_format_bits(format)) - 1;
+    }
+    values[i] = T(raw);
+  }
   return values;
+}
+
+template <typename T, typename Read>
+bool tcgen05_gather_unscaled(const tcgen05_shared_descriptor_t &sd,
+                             unsigned rows, unsigned k, unsigned group,
+                             uint8_t format, bool transpose,
+                             std::vector<T> &values, Read read) {
+  if constexpr (std::is_same_v<T, uint32_t>)
+    return tcgen05_gather_shared(sd, rows, k, group, transpose, values, read);
+  else
+    return tcgen05_gather_small_float(sd, rows, k, group, format, transpose,
+                                      values, read);
 }
 
 template <typename T>
@@ -22,16 +45,24 @@ tcgen05_dense_unscaled_compute(const tcgen05_mma_descriptor_t &desc,
                                const std::vector<uint32_t> &input,
                                bool accumulate, unsigned scale_input_d) {
   if constexpr (std::is_same_v<T, uint32_t>) {
-    return tcgen05_mma_tf32_compute_words(desc.m, desc.n, a, b, input,
-                                          accumulate, desc.negate_a,
-                                          desc.negate_b, scale_input_d);
+    return tcgen05_mma_tf32_compute_words(
+        desc.m, desc.n, a, b, input, accumulate, desc.negate_a, desc.negate_b,
+        scale_input_d, desc.transpose_a, desc.transpose_b);
   } else {
     static_assert(std::is_same_v<T, uint8_t>);
     assert(scale_input_d == 0);
     // Arithmetic only: identity factors do not introduce scale-memory traffic.
-    return tcgen05_mma_mxf8f6f4_compute_words(
+    auto input_f32 = input;
+    if (accumulate && desc.d_type == TCGEN05_MMA_TYPE_FIELD_F16)
+      for (auto &word : input_f32)
+        word = tcgen05_f32_to_bits(tcgen05_f16_to_f32(uint16_t(word)));
+    auto output = tcgen05_mma_mxf8f6f4_compute_words(
         desc, a, b, std::vector<uint8_t>(desc.m, 127),
-        std::vector<uint8_t>(desc.n, 127), input, accumulate);
+        std::vector<uint8_t>(desc.n, 127), input_f32, accumulate);
+    if (desc.d_type == TCGEN05_MMA_TYPE_FIELD_F16)
+      for (auto &word : output)
+        word = tcgen05_f32_to_f16(tcgen05_bits_to_f32(word));
+    return output;
   }
 }
 

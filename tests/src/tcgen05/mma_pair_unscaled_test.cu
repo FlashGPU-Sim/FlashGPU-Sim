@@ -1,50 +1,81 @@
 #include <cuda_runtime.h>
 #include <gtest/gtest.h>
 #include <vector>
+#include "mma_test_layout.h"
 
 template <unsigned Kind>
 __device__ unsigned pair_element(float value) {
   if constexpr (Kind == 2) return __float_as_uint(value);
-  // All probe values are positive, normal and exactly representable. Build
+  // All probe magnitudes are normal and exactly representable. Build
   // their bytes without introducing an unrelated packed CVT into this fixture.
   const unsigned bits = __float_as_uint(value);
-  constexpr unsigned mantissa = Kind == 0 ? 3 : 2;
-  constexpr unsigned bias = Kind == 0 ? 7 : 15;
-  return (((bits >> 23) - 127 + bias) << mantissa) |
+  constexpr unsigned mantissa = Kind == 0 || Kind == 3 ? 3 : Kind == 5 ? 1 : 2;
+  constexpr unsigned bias = Kind == 0 ? 7 : Kind == 1 ? 15 : Kind == 4 ? 3 : 1;
+  constexpr unsigned width = Kind < 2 ? 8 : Kind == 5 ? 4 : 6;
+  return ((bits >> 31) << (width - 1)) |
+         ((((bits >> 23) & 255) - 127 + bias) << mantissa) |
          ((bits & 0x7fffffu) >> (23 - mantissa));
 }
 template <unsigned Kind>
 __device__ unsigned pair_a_word(float value) {
-  const unsigned bits = pair_element<Kind>(value);
+  unsigned bits = pair_element<Kind>(value);
+  if constexpr (Kind == 5) bits <<= 2; // FP4 TMEM uses bits 5:2.
   return Kind == 2 ? bits : bits * 0x01010101u;
+}
+
+// Pack a 16-element atom independently of simulator address helpers. FP6/4
+// shared operands have tail padding; TMEM above instead uses byte containers.
+template <unsigned Kind>
+__device__ unsigned pair_packed_word(float a, unsigned rank, unsigned word,
+                                    bool operand_b) {
+  constexpr unsigned width = Kind == 5 ? 4 : 6;
+  unsigned result = 0;
+  for (unsigned bit = 0; bit < 32; ++bit) {
+    const unsigned position = (word % 4) * 32 + bit;
+    if (position < 16 * width) {
+      const unsigned element = position / width;
+      const float value = operand_b ? float((rank + 1) * (element % 2 + 1)) : a;
+      result |= ((pair_element<Kind>(value) >> (position % width)) & 1u) << bit;
+    }
+  }
+  return result;
 }
 
 // Distinct CTA/cluster values and physical TMEM halves expose Layout B
 // aliasing.
 template <unsigned M, unsigned N, bool TmemA, bool Masked, unsigned Shift = 0,
-          unsigned Kind = 2>
+          unsigned Kind = 2, unsigned BKind = Kind, bool TransposeA = false,
+          bool TransposeB = false>
 __global__ __cluster_dims__(2, 1, 1) void paired_unscaled_mma(float *out) {
-  __shared__ __align__(16) unsigned a[M / 2 * 8], b[N / 2 * 8];
+  static_assert((!TransposeA && !TransposeB) || Kind == 2);
+  static_assert(!TmemA || !TransposeA);
+  using A = MmaTestLayout<0, TransposeA, M / 2, 8, 4>;
+  using B = MmaTestLayout<0, TransposeB, N / 2, 8, 4>;
+  __shared__ __align__(16) unsigned a[A::Storage / 4], b[B::Storage / 4];
   __shared__ __align__(8) unsigned long long barrier;
   __shared__ unsigned tmem;
   const unsigned t = threadIdx.x, rank = blockIdx.x % 2;
   for (unsigned i = t; i < M / 2 * 8; i += 128) {
     const unsigned row = i / 8, k = i % 8;
     const float value =
-        float((rank + 1) * (row % 4 + 1) * (blockIdx.x / 2 + 1));
-    a[(row / 8) * 64 + (k / 4) * 32 + (row % 8) * 4 + k % 4] =
-        pair_a_word<Kind>(value);
+        Kind >= 3 ? float((rank + 1) * (row % 2 + 1)) *
+                        (blockIdx.x / 2 ? -1.0f : 1.0f)
+                  : float((rank + 1) * (row % 4 + 1) * (blockIdx.x / 2 + 1));
+    a[A::offset(row, k) / 4] =
+        Kind >= 3 ? pair_packed_word<Kind>(value, rank, k, false) : pair_a_word<Kind>(value);
   }
   for (unsigned i = t; i < N / 2 * 8; i += 128) {
     const unsigned row = i / 8, k = i % 8;
     unsigned bits = 0;
-    if constexpr (Kind == 2)
-      bits = pair_element<Kind>(float((rank + 1) * (k % 4 + 1)));
+    if constexpr (BKind >= 3)
+      bits = pair_packed_word<BKind>(0, rank, k, true);
+    else if constexpr (BKind == 2)
+      bits = pair_element<BKind>(float((rank + 1) * (k % 4 + 1)));
     else
       for (unsigned elem = 0; elem < 4; ++elem)
-        bits |= pair_element<Kind>(float((rank + 1) * (elem + 1)))
+        bits |= pair_element<BKind>(float((rank + 1) * (elem + 1)))
                 << (8 * elem);
-    b[(row / 8) * 64 + (k / 4) * 32 + (row % 8) * 4 + k % 4] = bits;
+    b[B::offset(row, k) / 4] = bits;
   }
   const unsigned bar = (unsigned)__cvta_generic_to_shared(&barrier);
   if (!t)
@@ -57,8 +88,10 @@ __global__ __cluster_dims__(2, 1, 1) void paired_unscaled_mma(float *out) {
   __syncthreads();
   if constexpr (TmemA) {
     const unsigned bits = pair_a_word<Kind>(
-        float((rank + 1) * (t % 4 + 1) * (blockIdx.x / 2 + 1) *
-              (M == 128 ? t / 64 + 1 : 1)));
+        Kind >= 3 ? float((rank + 1) * (t % 2 + 1)) *
+                        ((blockIdx.x / 2 + (M == 128 ? t / 64 : 0)) % 2 ? -1.0f : 1.0f)
+                  : float((rank + 1) * (t % 4 + 1) * (blockIdx.x / 2 + 1) *
+                          (M == 128 ? t / 64 + 1 : 1)));
     asm volatile(
         "tcgen05.st.sync.aligned.32x32b.x8.b32 "
         "[%0],{%1,%1,%1,%1,%1,%1,%1,%1};" ::"r"(tmem + 64),
@@ -75,14 +108,15 @@ __global__ __cluster_dims__(2, 1, 1) void paired_unscaled_mma(float *out) {
     // A nonzero issuing lane exercises uniform operand publication as well.
     if (t == 3 && !rank) {
       const unsigned long long ad =
-          ((unsigned)__cvta_generic_to_shared(a) >> 4) | (8ull << 16) |
-          (16ull << 32) | (1ull << 46);
+          ((unsigned)__cvta_generic_to_shared(a) >> 4) | (uint64_t(A::Lbo / 16) << 16) |
+          (uint64_t(A::Sbo / 16) << 32) | (1ull << 46);
       const unsigned long long bd =
-          ((unsigned)__cvta_generic_to_shared(b) >> 4) | (8ull << 16) |
-          (16ull << 32) | (1ull << 46);
+          ((unsigned)__cvta_generic_to_shared(b) >> 4) | (uint64_t(B::Lbo / 16) << 16) |
+          (uint64_t(B::Sbo / 16) << 32) | (1ull << 46);
       const unsigned desc = ((M / 16) << 24) | ((N / 8) << 17) | 0x10 |
-                            (Kind << 7) | (Kind << 10) |
-                            (1u << 13);  // negate A
+                            (Kind << 7) | (BKind << 10) |
+                            (1u << 13) | (unsigned(TransposeA) << 15) |
+                            (unsigned(TransposeB) << 16);  // negate A
       const unsigned mask = Masked && round ? 1 : 0;
 #define ISSUE_DENSE(KIND, SCALE, A, CONSTRAINT, VALUE)              \
   asm volatile(                                                     \
@@ -151,7 +185,8 @@ __global__ __cluster_dims__(2, 1, 1) void paired_unscaled_mma(float *out) {
 }
 
 template <unsigned M, unsigned N, bool TmemA, bool Masked = false,
-          unsigned Shift = 0, unsigned Kind = 2>
+          unsigned Shift = 0, unsigned Kind = 2, unsigned BKind = Kind, bool TransposeA = false,
+          bool TransposeB = false>
 void check_unscaled_pair() {
   float *dst = nullptr;
   ASSERT_EQ(cudaMalloc(&dst, 2 * M * N * sizeof(float)), cudaSuccess);
@@ -165,7 +200,7 @@ void check_unscaled_pair() {
   cfg.numAttrs = 1;
   ASSERT_EQ(
       cudaLaunchKernelEx(
-          &cfg, paired_unscaled_mma<M, N, TmemA, Masked, Shift, Kind>, dst),
+          &cfg, paired_unscaled_mma<M, N, TmemA, Masked, Shift, Kind, BKind, TransposeA, TransposeB>, dst),
       cudaSuccess);
   ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
   std::vector<float> values(2 * M * N);
@@ -179,7 +214,10 @@ void check_unscaled_pair() {
           M == 128 ? row % 64 + (col / (N / 2)) * 64 : row % 128;
       const unsigned mask_bit = rank ? 3 - lane / 32 : lane / 32;
       const bool masked = Masked && lane % 32 == mask_bit;
-      const float dot = (Kind == 2 ? -20.0f : -80.0f) * (rank + 1) *
+      const float dot = Kind >= 3 ?
+          -48.0f * (rank + 1) * (row % 2 + 1) * (col / (N / 2) + 1) *
+          ((row / M + (TmemA && M == 128 ? col / (N / 2) : 0)) % 2 ? -1.0f : 1.0f)
+          : (Kind == 2 ? -20.0f : -80.0f) * (rank + 1) *
                         (row % 4 + 1) * (row / M + 1) * (col / (N / 2) + 1) *
                         (TmemA && M == 128 ? col / (N / 2) + 1 : 1);
       EXPECT_EQ(values[row * N + col],
@@ -213,4 +251,35 @@ TEST(Tcgen05Pair, Fp8TmemPhysicalImagesAndMasks) {
   check_unscaled_pair<256, 64, true, true, 0, 0>();
   check_unscaled_pair<128, 32, true, true, 0, 1>();
   check_unscaled_pair<256, 64, true, true, 0, 1>();
+}
+
+TEST(Tcgen05Pair, E2M3SharedAndTmemLayouts) {
+  check_unscaled_pair<128, 16, false, false, 0, 3>();
+  check_unscaled_pair<256, 32, false, false, 0, 3>();
+  check_unscaled_pair<128, 32, true, true, 0, 3>();
+  check_unscaled_pair<256, 64, true, true, 0, 3>();
+}
+TEST(Tcgen05Pair, E3M2SharedAndTmemLayouts) {
+  check_unscaled_pair<128, 16, false, false, 0, 4>();
+  check_unscaled_pair<256, 32, false, false, 0, 4>();
+  check_unscaled_pair<128, 32, true, true, 0, 4>();
+  check_unscaled_pair<256, 64, true, true, 0, 4>();
+}
+TEST(Tcgen05Pair, E2M1SharedAndTmemLayouts) {
+  check_unscaled_pair<128, 16, false, false, 0, 5>();
+  check_unscaled_pair<256, 32, false, false, 0, 5>();
+  check_unscaled_pair<128, 32, true, true, 0, 5>();
+  check_unscaled_pair<256, 64, true, true, 0, 5>();
+}
+TEST(Tcgen05Pair, DifferentSmallFloatOperandFormats) {
+  check_unscaled_pair<128, 16, false, false, 0, 3, 5>();
+  check_unscaled_pair<256, 32, false, false, 0, 5, 4>();
+  check_unscaled_pair<128, 32, true, true, 0, 4, 5>();
+  check_unscaled_pair<256, 64, true, true, 0, 5, 3>();
+}
+
+TEST(Tcgen05Pair, Tf32TransposeSharedAndTmemB) {
+  check_unscaled_pair<128, 16, false, false, 0, 2, 2, true, false>();
+  check_unscaled_pair<256, 32, false, true, 0, 2, 2, true, true>();
+  check_unscaled_pair<128, 32, true, true, 0, 2, 2, false, true>();
 }

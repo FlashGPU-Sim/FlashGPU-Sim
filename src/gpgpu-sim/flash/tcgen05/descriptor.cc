@@ -254,10 +254,12 @@ bool tcgen05_mxf8f6f4_dense_shape_supported(uint32_t m, uint32_t n, uint32_t k,
 bool tcgen05_fp8_descriptor_supported(uint32_t idesc, unsigned group) {
   const unsigned m = ((idesc >> 24) & 31) * 16;
   const unsigned n = ((idesc >> 17) & 63) * 8;
-  return !(idesc & 0xe081804fu) && ((idesc >> 4) & 3) == 1 &&
-         ((idesc >> 7) & 7) <= 1 && ((idesc >> 10) & 7) <= 1 &&
-         (group == 1 ? m == 128 : group == 2 && (m == 128 || m == 256)) &&
-         n >= 16 && n <= 256 && n % 16 == 0;
+  return !(idesc & 0xe080004fu) && ((idesc >> 4) & 3) <= 1 &&
+         tcgen05_mxf8f6f4_format_supported((idesc >> 7) & 7) &&
+         tcgen05_mxf8f6f4_format_supported((idesc >> 10) & 7) &&
+         (group == 1 ? (m == 64 || m == 128)
+                     : group == 2 && (m == 128 || m == 256)) &&
+         n >= 8 * group && n <= 256 && n % (8 * group) == 0;
 }
 
 tcgen05_mma_descriptor_t tcgen05_decode_fp8_mma_descriptor(uint32_t idesc,
@@ -272,6 +274,8 @@ tcgen05_mma_descriptor_t tcgen05_decode_fp8_mma_descriptor(uint32_t idesc,
   assert(tcgen05_fp8_descriptor_supported(idesc, group));
   d.negate_a = idesc & (1u << 13);
   d.negate_b = idesc & (1u << 14);
+  d.transpose_a = idesc & (1u << 15);
+  d.transpose_b = idesc & (1u << 16);
   d.scale_format = TCGEN05_SCALE_FORMAT_UE8M0;
   return d;
 }
@@ -291,7 +295,7 @@ bool tcgen05_tf32_descriptor_supported(uint32_t idesc, unsigned group) {
   const unsigned m = ((idesc >> 24) & 31) * 16;
   const unsigned n = ((idesc >> 17) & 63) * 8;
   // Blackwell dense K8 TF32 -> F32, shared or TMEM A.
-  return !(idesc & 0xe081804fu) && ((idesc >> 4) & 3) == 1 &&
+  return !(idesc & 0xe080004fu) && ((idesc >> 4) & 3) == 1 &&
          ((idesc >> 7) & 7) == 2 && ((idesc >> 10) & 7) == 2 &&
          (group == 1 ? (m == 64 || m == 128) : (m == 128 || m == 256)) &&
          n >= 8 * group && n <= 256 && n % (8 * group) == 0;
@@ -308,6 +312,8 @@ tcgen05_mma_descriptor_t tcgen05_decode_tf32_mma_descriptor(uint32_t idesc,
   desc.a_type = desc.b_type = 2;
   desc.negate_a = idesc & (1u << 13);
   desc.negate_b = idesc & (1u << 14);
+  desc.transpose_a = idesc & (1u << 15);
+  desc.transpose_b = idesc & (1u << 16);
   return desc;
 }
 

@@ -3,6 +3,8 @@
 #include <cuda_runtime.h>
 #include <gtest/gtest.h>
 #include <cstring>
+#include <cmath>
+#include <cstdlib>
 #include <vector>
 #include "mma_test_layout.h"
 namespace {
@@ -24,6 +26,26 @@ float pattern_a(unsigned row, unsigned k, bool half_output) {
   if (half_output)
     value = __half2float(__float2half(value + float(k % 3) / 64));
   return value;
+}
+// Independent host-side small-float probe encoder/oracle. All chosen values
+// are exactly representable, including the E2M1/E2M3 subnormal 0.5.
+float packed_pattern(unsigned row, unsigned k, bool is_b) {
+  constexpr float values[] = {0.5f, 1.0f, 1.5f, 2.0f, 3.0f, 4.0f, 6.0f};
+  const float value = values[(row * (is_b ? 3 : 1) + k) % 7];
+  return (row + k) % 3 == 0 ? -value : value;
+}
+template <unsigned Kind>
+unsigned packed_bits(float value) {
+  constexpr unsigned eb = Kind == 5 ? 3 : 2, mb = Kind == 4 ? 3 : Kind == 5 ? 2 : 1;
+  constexpr unsigned bias = (1u << (eb - 1)) - 1;
+  for (unsigned raw = 0; raw < (1u << (1 + eb + mb)); ++raw) {
+    const unsigned exponent = (raw >> mb) & ((1u << eb) - 1), mantissa = raw & ((1u << mb) - 1);
+    float decoded = std::ldexp(float(exponent ? (1u << mb) + mantissa : mantissa),
+        int(exponent ? exponent : 1) - int(bias) - int(mb));
+    if (raw & (1u << (eb + mb))) decoded = -decoded;
+    if (decoded == value) return raw;
+  }
+  std::abort();
 }
 template <unsigned Kind, unsigned M, unsigned N, bool TmemA, unsigned Flags>
 struct PatternLayouts {
@@ -94,7 +116,7 @@ __global__ void dense_patterns(const unsigned char *input, float *output) {
         (((unsigned)__cvta_generic_to_shared(b) + Layouts::Prefix) >> 4) |
         (uint64_t(B::Lbo / 16) << 16) | (uint64_t(B::Sbo / 16) << 32) |
         (1ull << 46) | (uint64_t(Layouts::Mode) << 61);
-    constexpr unsigned format = Kind % 2;
+    constexpr unsigned format = Kind < 4 ? Kind % 2 : Kind - 1;
     const unsigned desc = ((M / 16) << 24) | ((N / 8) << 17) |
                           (Flags & kHalfOutput ? 0 : 0x10) | (format << 7) |
                           (format << 10) | (1u << 13) |
@@ -199,8 +221,8 @@ void check_dense() {
   auto fill = [&](unsigned rows, unsigned start, bool is_b) {
     for (unsigned r = 0; r < rows; ++r)
       for (unsigned k = 0; k < K; ++k) {
-        float value = is_b ? float(int((r + k) % 5) - 2)
-                           : pattern_a(r, k, Flags & kHalfOutput);
+        float value = Kind >= 4 ? packed_pattern(r, k, is_b)
+            : is_b ? float(int((r + k) % 5) - 2) : pattern_a(r, k, Kind < 2 && (Flags & kHalfOutput));
         unsigned bits = 0;
         if constexpr (Kind == 0) {
           __half h = __float2half(value);
@@ -210,12 +232,28 @@ void check_dense() {
           std::memcpy(&bits, &value, 4);
           bits >>= 16;
         }
-        if constexpr (Kind >= 2)
+        if constexpr (Kind == 2 || Kind == 3)
           bits = __nv_cvt_float_to_fp8(value, __NV_SATFINITE,
                                        Kind == 2 ? __NV_E4M3 : __NV_E5M2);
-        const unsigned offset =
-            start + (is_b ? B::offset(r, k) : A::offset(r, k));
-        std::memcpy(input.data() + offset, &bits, bytes);
+        if constexpr (Kind >= 4) {
+          bits = packed_bits<Kind>(value);
+          if (TmemA && !is_b) {
+            input[start + A::offset(r, k)] = Kind == 6 ? bits << 2 : bits;
+          } else {
+            constexpr unsigned width = Kind == 6 ? 4 : 6;
+            const bool transpose = is_b ? bool(Flags & kTransposeB) : bool(Flags & kTransposeA);
+            const unsigned x = transpose ? r : k;
+            const unsigned bit = (x % 16) * width;
+            const unsigned packed_x = (x / 16) * 16 + bit / 8;
+            const unsigned rr = transpose ? packed_x : r, kk = transpose ? k : packed_x;
+            const unsigned offset = start + (is_b ? B::offset(rr, kk) : A::offset(rr, kk));
+            input[offset] |= bits << (bit % 8);
+            if (bit % 8 + width > 8) input[offset + 1] |= bits >> (8 - bit % 8);
+          }
+        } else {
+          const unsigned offset = start + (is_b ? B::offset(r, k) : A::offset(r, k));
+          std::memcpy(input.data() + offset, &bits, bytes);
+        }
       }
   };
   fill(ARows, 0, false);
@@ -245,8 +283,8 @@ void check_dense() {
         float dot = 0;
         for (unsigned k = 0; k < K; ++k)
           dot += (Flags & kNegateB ? 1 : -1) *
-                 pattern_a(ar, k, Flags & kHalfOutput) *
-                 float(int((n + k) % 5) - 2);
+                 (Kind >= 4 ? packed_pattern(ar, k, false) : pattern_a(ar, k, Kind < 2 && (Flags & kHalfOutput))) *
+                 (Kind >= 4 ? packed_pattern(n, k, true) : float(int((n + k) % 5) - 2));
         expected = Flags & kHalfOutput
                        ? __half2float(__float2half(
                              __half2float(__float2half(dot)) + dot))
@@ -349,3 +387,23 @@ TEST(Tcgen05Mma, SwizzledTmemAAndWs) {
   check_dense<0, 64, 64, true, true, kSwizzle128Atom32 | kTransposeB>();
 }
 }  // namespace
+
+TEST(Tcgen05Mma, Fp8SmallShapesAndHalfAccumulator) {
+  check_dense<2, 64, 8>();
+  check_dense<3, 64, 24, false, true, kUpperDatapaths>();
+  check_dense<2, 128, 16, false, true, kHalfOutput>();
+}
+TEST(Tcgen05Mma, Fp8TransposeLayouts) {
+  check_dense<2, 128, 16, false, false, kTransposeA>();
+  check_dense<3, 64, 24, false, false, kTransposeB>();
+  check_dense<2, 128, 16, false, true, kTransposeB | kSwizzle64>();
+}
+template <unsigned Kind> void check_packed_forms() {
+  check_dense<Kind, 64, 8>();
+  check_dense<Kind, 128, 16, false, true>();
+  check_dense<Kind, 64, 24, false, false, kTransposeA | kTransposeB>();
+  check_dense<Kind, 128, 16, false, true, kTransposeB | kSwizzle64 | kHalfOutput>();
+}
+TEST(Tcgen05Mma, E2M3PackedSharedAndTmemForms) { check_packed_forms<4>(); }
+TEST(Tcgen05Mma, E3M2PackedSharedAndTmemForms) { check_packed_forms<5>(); }
+TEST(Tcgen05Mma, E2M1PackedSharedAndTmemForms) { check_packed_forms<6>(); }

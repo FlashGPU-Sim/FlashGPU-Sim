@@ -42,13 +42,16 @@ static void dense_unscaled_mma_ptx(const ptx_instruction *inst,
       tmem_a ? tcgen05_eval_address(inst->operand_lookup(1), thread) : 0;
   assert(
       tcgen05_mma_tmem_alignment_supported(local_m, folded, dst, tmem_a, aptr));
+  assert(!tmem_a || !desc.transpose_a);
   auto gather = [&](unsigned operand, unsigned rows) {
+    const bool transpose = operand == 1 ? desc.transpose_a : desc.transpose_b;
+    const auto format = operand == 1 ? desc.a_type : desc.b_type;
     const auto sd = tcgen05_decode_mma_shared_descriptor(
-        tcgen05_read_u64_operand(inst, thread, operand).u64);
+        tcgen05_read_u64_operand(inst, thread, operand).u64, transpose);
     shared_reads.begin_operand();
     std::vector<T> values;
-    const bool ok = tcgen05_gather_shared(
-        sd, rows, desc.k, group, false, values,
+    const bool ok = tcgen05_gather_unscaled(
+        sd, rows, desc.k, group, format, transpose, values,
         [&](unsigned rank, uint32_t address, void *value, unsigned bytes) {
           shared_reads.add(address, bytes, rank);
           targets[rank].smem->read(address, bytes, value);
@@ -69,8 +72,10 @@ static void dense_unscaled_mma_ptx(const ptx_instruction *inst,
   if (tmem_a) {
     std::vector<std::vector<T>> physical(group);
     for (unsigned rank = 0; rank < group; ++rank)
-      physical[rank] = tcgen05_unpack_dense_a<T>(tm.read_matrix_words(
-          scope(rank), aptr & 0xffff, 128, desc.k * sizeof(T) / 4));
+      physical[rank] = tcgen05_unpack_dense_a<T>(
+          tm.read_matrix_words(scope(rank), aptr & 0xffff, 128,
+                               desc.k * sizeof(T) / 4),
+          desc.a_type);
     output = tcgen05_dense_unscaled_tmem_compute(desc, physical, b, input,
                                                  accumulate, folded, aptr >> 16,
                                                  scale_input_d);

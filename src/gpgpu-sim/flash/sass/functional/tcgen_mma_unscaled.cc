@@ -22,14 +22,15 @@ dense_unscaled_mma(const instruction &inst, warp_state &state,
   const auto m = desc.m, n = desc.n, local_m = m / group;
   const bool folded = group == 2 && m == 128;
   if (!tcgen05_mma_tmem_alignment_supported(local_m, folded, destination,
-                                            tmem_a, a_address))
+                                            tmem_a, a_address) ||
+      (tmem_a && desc.transpose_a))
     return unsupported(inst, "unqualified unscaled TMEM alignment");
   tcgen05_shared_descriptor_t ad, bd;
   if ((!tmem_a &&
        !shared_descriptor(read_uniform_register_pair(state, ar.index), ad,
-                          context)) ||
+                          context, desc.transpose_a)) ||
       !shared_descriptor(read_uniform_register_pair(state, br.index), bd,
-                         context))
+                         context, desc.transpose_b))
     return unsupported(inst, "unqualified unscaled shared descriptor");
   functional_tcgen_state *tmem[2] = {};
   functional_memory *memories[2] = {};
@@ -59,10 +60,10 @@ dense_unscaled_mma(const instruction &inst, warp_state &state,
   }
   mma_shared_reads shared_reads;
   auto gather = [&](const tcgen05_shared_descriptor_t &sd, unsigned rows,
-                    std::vector<T> &values) {
+                    uint8_t format, bool transpose, std::vector<T> &values) {
     shared_reads.begin_operand();
-    return tcgen05_gather_shared(
-        sd, rows, desc.k, group, false, values,
+    return tcgen05_gather_unscaled(
+        sd, rows, desc.k, group, format, transpose, values,
         [&](unsigned rank, uint32_t address, void *dst, unsigned bytes) {
           shared_reads.add(address, bytes, rank);
           return memories[rank]->read(memory_space::kShared, address, dst,
@@ -70,7 +71,8 @@ dense_unscaled_mma(const instruction &inst, warp_state &state,
         });
   };
   std::vector<T> a, b;
-  if ((!tmem_a && !gather(ad, m, a)) || !gather(bd, n, b))
+  if ((!tmem_a && !gather(ad, m, desc.a_type, desc.transpose_a, a)) ||
+      !gather(bd, n, desc.b_type, desc.transpose_b, b))
     return unsupported(inst, "unscaled input outside mapped shared memory");
   const auto &predicate = inst.operands.back();
   const bool accumulate =
@@ -86,9 +88,10 @@ dense_unscaled_mma(const instruction &inst, warp_state &state,
   if (tmem_a) {
     std::vector<std::vector<T>> physical(group);
     for (unsigned rank = 0; rank < group; ++rank)
-      physical[rank] =
-          tcgen05_unpack_dense_a<T>(tmem[rank]->memory.read_matrix_words(
-              {0, 0}, a_address & 0xffff, 128, desc.k * sizeof(T) / 4));
+      physical[rank] = tcgen05_unpack_dense_a<T>(
+          tmem[rank]->memory.read_matrix_words({0, 0}, a_address & 0xffff, 128,
+                                               desc.k * sizeof(T) / 4),
+          desc.a_type);
     output = tcgen05_dense_unscaled_tmem_compute(
         desc, physical, b, input, accumulate, folded, a_address >> 16,
         scale_input_d);

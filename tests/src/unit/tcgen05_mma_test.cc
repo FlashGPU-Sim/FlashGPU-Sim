@@ -1,9 +1,11 @@
 #include <gtest/gtest.h>
 
 #include "gpgpu-sim/flash/tcgen05.h"
+#include "gpgpu-sim/flash/tcgen05/dense_unscaled.h"
 
 #include <cmath>
 #include <cstring>
+#include <set>
 
 using namespace flash_gpgpu_sim;
 
@@ -677,7 +679,7 @@ TEST(Tcgen05Mma, MnMajor32ByteAtomsKeepAdjacentHalvesTogether) {
   EXPECT_EQ(address(0, 0), 0x4a0u);
 }
 
-TEST(Tcgen05Mma, Tf32DescriptorAcceptsDenseKMajorAndRejectsOtherForms) {
+TEST(Tcgen05Mma, Tf32DescriptorAcceptsDenseShapesAndTranspose) {
   for (unsigned group : {1u, 2u})
     for (unsigned local_m : {64u, 128u})
       for (unsigned n : {8u * group, 64u, 256u}) {
@@ -689,7 +691,7 @@ TEST(Tcgen05Mma, Tf32DescriptorAcceptsDenseKMajorAndRejectsOtherForms) {
         EXPECT_EQ(desc.m, local_m * group);
         EXPECT_EQ(desc.n, n);
         EXPECT_EQ(desc.k, 8u);
-        for (unsigned bit : {0u, 2u, 3u, 6u, 15u, 16u, 23u, 29u, 30u, 31u})
+        for (unsigned bit : {0u, 2u, 3u, 6u, 23u, 29u, 30u, 31u})
           EXPECT_FALSE(
               tcgen05_tf32_descriptor_supported(raw | (1u << bit), group))
               << bit;
@@ -750,28 +752,41 @@ TEST(Tcgen05Mma, MixedExecutionGateIsSharedAndNarrowerThanIsaDecoder) {
   EXPECT_FALSE(tcgen05_blackwell_mixed_descriptor_supported(raw, 3));
 }
 
-TEST(Tcgen05Mma, DenseFp8DescriptorBoundaryIsSharedByFrontends) {
-  for (unsigned a : {0u, 1u})
-    for (unsigned b : {0u, 1u})
-      for (unsigned n : {16u, 32u, 64u, 128u, 256u}) {
-        const uint32_t idesc =
-            (8u << 24) | ((n / 8) << 17) | 0x10 | (a << 7) | (b << 10);
-        ASSERT_TRUE(tcgen05_fp8_descriptor_supported(idesc));
-        const auto d = tcgen05_decode_fp8_mma_descriptor(idesc);
-        EXPECT_EQ(d.m, 128u);
-        EXPECT_EQ(d.n, n);
-        EXPECT_EQ(d.k, 32u);
-        for (unsigned bit : {0u, 1u, 2u, 3u, 6u, 15u, 16u, 23u, 29u, 30u, 31u})
-          EXPECT_FALSE(tcgen05_fp8_descriptor_supported(idesc | (1u << bit)));
-        EXPECT_TRUE(tcgen05_fp8_descriptor_supported(idesc | (3u << 13)));
-      }
+TEST(Tcgen05Mma, DenseSmallFloatDescriptorBoundaryIsSharedByFrontends) {
+  for (unsigned a : {0u, 1u, 3u, 4u, 5u})
+    for (unsigned b : {0u, 1u, 3u, 4u, 5u})
+      for (unsigned n : {8u, 16u, 24u, 256u})
+        for (unsigned m : {64u, 128u})
+          for (unsigned dtype : {0u, 1u}) {
+            const uint32_t raw = ((m / 16) << 24) | ((n / 8) << 17) |
+                                 (dtype << 4) | (a << 7) | (b << 10);
+            ASSERT_TRUE(tcgen05_fp8_descriptor_supported(raw));
+            const auto d = tcgen05_decode_fp8_mma_descriptor(raw);
+            EXPECT_EQ(d.m, m);
+            EXPECT_EQ(d.n, n);
+            EXPECT_EQ(d.k, 32u);
+            for (unsigned bit : {0u, 1u, 2u, 3u, 6u, 23u, 29u, 30u, 31u})
+              EXPECT_FALSE(tcgen05_fp8_descriptor_supported(raw | (1u << bit)));
+            EXPECT_TRUE(tcgen05_fp8_descriptor_supported(raw | (15u << 13)));
+          }
   EXPECT_FALSE(
-      tcgen05_fp8_descriptor_supported((4u << 24) | (2u << 17) | 0x10));
+      tcgen05_fp8_descriptor_supported((2u << 24) | (1u << 17) | 0x10));
   EXPECT_FALSE(
-      tcgen05_fp8_descriptor_supported((8u << 24) | (1u << 17) | 0x10));
-  EXPECT_FALSE(tcgen05_fp8_descriptor_supported((8u << 24) | (2u << 17)));
+      tcgen05_fp8_descriptor_supported((8u << 24) | (2u << 17) | 0x20));
   EXPECT_FALSE(
       tcgen05_fp8_descriptor_supported((8u << 24) | (2u << 17) | 0x110));
+}
+TEST(Tcgen05Mma, SmallFloatTmemContainersIgnoreOnlyDocumentedPadding) {
+  const std::vector<uint32_t> words{0xa7cb5ad3};
+  EXPECT_EQ(tcgen05_unpack_dense_a<uint8_t>(words, 5),
+            (std::vector<uint8_t>{4, 6, 2, 9}));
+  EXPECT_EQ(tcgen05_unpack_dense_a<uint8_t>(words, 3),
+            (std::vector<uint8_t>{19, 26, 11, 39}));
+  EXPECT_EQ(tcgen05_unpack_dense_a<uint8_t>(words, 4),
+            (std::vector<uint8_t>{19, 26, 11, 39}));
+  EXPECT_EQ(tcgen05_unpack_dense_a<uint8_t>(words, 0),
+            (std::vector<uint8_t>{211, 90, 203, 167}));
+  EXPECT_EQ(tcgen05_unpack_dense_a<uint32_t>(words, 2), words);
 }
 
 TEST(Tcgen05Mma, PairedFp8DescriptorPartitionsBothLegalMShapes) {
@@ -838,4 +853,28 @@ TEST(Tcgen05Mma, ScaleInputDScalesAccumulatorBeforeAddingProduct) {
   EXPECT_DEATH(tcgen05_mma_tf32_compute_words(64, 8, ta, tb, input, true, false,
                                               false, 16),
                "scale_input_d");
+}
+
+TEST(Tcgen05Mma, TransposedPackedOperandsChargeEachSharedByteOnce) {
+  for (const auto format : {3u, 4u, 5u}) {
+    constexpr unsigned rows = 64, k = 32;
+    const auto sd = tcgen05_decode_mma_shared_descriptor(
+        make_shared_desc(0, 128, k * 16), true);
+    tcgen05_shared_reads reads;
+    std::set<uint32_t> physical;
+    std::vector<uint8_t> values;
+    ASSERT_TRUE(tcgen05_gather_small_float(
+        sd, rows, k, 1, format, true, values,
+        [&](unsigned rank, uint32_t address, void *out, unsigned bytes) {
+          EXPECT_EQ(bytes, 1u);
+          physical.insert(address);
+          reads.add(address, bytes, rank);
+          *static_cast<uint8_t *>(out) = 0;
+          return true;
+        }));
+    tcgen05_mma_metadata metadata;
+    tcgen05_account_shared(metadata, reads.reads);
+    EXPECT_EQ(metadata.shared_bytes[0][0], physical.size());
+    EXPECT_EQ(physical.size(), rows * k * (format == 5 ? 4 : 6) / 8);
+  }
 }

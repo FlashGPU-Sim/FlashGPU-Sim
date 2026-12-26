@@ -21,6 +21,15 @@ Rubin-only forms remain outside this change.
   Native resource projection distinguishes an optional mask register group
   from the predicate followed by a scale immediate.
 
+- Ordinary K32 small-float E2M3/E3M2/E2M1 shared and TMEM A, plus M64/N8
+  and F16 accumulation for ordinary FP8. Shared FP6/FP4 uses packed 16-element
+  atoms; TMEM uses byte containers (FP4 in bits 5:2). Transpose uses the shared
+  layout backend, including TF32 shared A/B and TMEM A with transposed B.
+- Paired FP6/FP4 folded/full layouts, masks, accumulation and different A/B
+  formats. The oracle distinguishes peer CTAs, clusters and physical A halves.
+  New targeted gates pass 6 tests/21 launches and 4 tests/16 launches per
+  frontend. The expanded full suites also cover paired TF32 transpose.
+
 Both frontends share arithmetic and layout code. Timed launches test the
 functional and resource-metadata paths together. Acceptance gates use the same
 executable for both frontends, and record executable, runtime and configuration
@@ -29,7 +38,7 @@ its cycle totals are not B200 calibration data.
 
 ## Work still in progress
 
-Remaining small-float shapes/output formats, ordinary FP6/FP4, mixed-format TMEM-A and transpose,
+Mixed-format block-scaled TMEM-A and transpose,
 paired compact FP4, NVFP4/block16, integer/sparse MMA, remaining WS shapes/types,
 A collectors/fused ashift, descriptor modes and transfer cross-products are
 tracked separately. A form accepted by `ptxas` is not necessarily executed by
@@ -52,3 +61,11 @@ inputs: `cvt.rn.satfinite.e5m2x2.f32` and native
 fixtures construct exactly representable input bytes directly; this does not
 qualify packed conversion semantics. Keep its future implementation independent
 of the TCGen05 feature.
+
+The newly added small-float and transpose cases remain **native-pending**.
+Descriptor acceptance covers more cross-products than these representative
+launch tests; it is not a claim that every combination was measured. Timing
+profiles remain exact matches to the retained hardware table: unmeasured
+transposes or accumulator types do not borrow an unrelated calibrated profile.
+Packed transpose reads visit the packed dimension consecutively so physical
+byte overlaps are charged once per operand, as for existing K-major reads.

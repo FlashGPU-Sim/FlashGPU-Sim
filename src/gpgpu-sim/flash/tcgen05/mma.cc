@@ -418,7 +418,8 @@ std::vector<uint32_t> tcgen05_mma_mxf8f6f4_compute_words(
 std::vector<uint32_t> tcgen05_mma_tf32_compute_words(
     unsigned m, unsigned n, const std::vector<uint32_t> &a,
     const std::vector<uint32_t> &b, const std::vector<uint32_t> &input_d,
-    bool accumulate, bool negate_a, bool negate_b, unsigned scale_input_d) {
+    bool accumulate, bool negate_a, bool negate_b, unsigned scale_input_d,
+    bool transpose_a, bool transpose_b) {
   assert(scale_input_d <= 15);
   assert((m == 64 || m == 128 || m == 256) && n >= 8 && n <= 256 && n % 8 == 0);
   assert(a.size() == m * 8 && b.size() == n * 8);
@@ -431,8 +432,10 @@ std::vector<uint32_t> tcgen05_mma_tf32_compute_words(
       if (accumulate && scale_input_d)
         sum = std::ldexp(sum, -int(scale_input_d));
       for (unsigned k = 0; k < 8; ++k) {
-        float av = tcgen05_bits_to_f32(a[row * 8 + k] & ~0x1fffu);
-        float bv = tcgen05_bits_to_f32(b[col * 8 + k] & ~0x1fffu);
+        float av = tcgen05_bits_to_f32(
+            a[transpose_a ? k * m + row : row * 8 + k] & ~0x1fffu);
+        float bv = tcgen05_bits_to_f32(
+            b[transpose_b ? k * n + col : col * 8 + k] & ~0x1fffu);
         if (negate_a)
           av = -av;
         if (negate_b)
@@ -459,25 +462,6 @@ std::vector<uint32_t> tcgen05_mma_f16_tmem_a_compute_words(
                       const std::vector<uint32_t> &input, bool accumulate) {
         return tcgen05_mma_f16_compute_words(d, a, b, input, accumulate,
                                              scale_input_d);
-      });
-}
-
-std::vector<uint32_t> tcgen05_mma_tf32_tmem_a_compute_words(
-    const tcgen05_mma_descriptor_t &desc,
-    const std::vector<std::vector<uint32_t>> &physical_a,
-    const std::vector<uint32_t> &b, const std::vector<uint32_t> &input,
-    bool accumulate, bool folded, unsigned lane_origin,
-    unsigned scale_input_d) {
-  assert(desc.k == 8);
-  return tcgen05_mma_from_tmem(
-      desc, physical_a, b, input, accumulate, folded, lane_origin,
-      [scale_input_d](const tcgen05_mma_descriptor_t &d,
-                      const std::vector<uint32_t> &a,
-                      const std::vector<uint32_t> &b,
-                      const std::vector<uint32_t> &input, bool accumulate) {
-        return tcgen05_mma_tf32_compute_words(d.m, d.n, a, b, input, accumulate,
-                                              d.negate_a, d.negate_b,
-                                              scale_input_d);
       });
 }
 

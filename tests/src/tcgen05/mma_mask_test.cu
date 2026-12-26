@@ -9,13 +9,14 @@
 namespace {
 // Check physical output-lane masks with runtime values so ptxas cannot erase
 // the explicit mask operand. Seed D independently of enable-input-d.
-template <unsigned Kind, unsigned M, bool TmemA, unsigned Mode = 0>
+template <unsigned Kind, unsigned M, bool TmemA, unsigned Mode = 0,
+          bool TransposeA = false, bool TransposeB = false>
 __global__ void masked_mma(const unsigned char *input, float *output,
                            unsigned m0, unsigned m1, unsigned m2, unsigned m3) {
   constexpr unsigned K = Kind >= 3 ? 32 : Kind == 2 ? 8 : 16;
   constexpr unsigned Bytes = Kind >= 3 ? 1 : Kind == 2 ? 4 : 2;
-  using A = MmaTestLayout<Mode, false, TmemA ? 128 : M, K, Bytes>;
-  using B = MmaTestLayout<Mode, false, 16, K, Bytes>;
+  using A = MmaTestLayout<Mode, TransposeA, TmemA ? 128 : M, K, Bytes>;
+  using B = MmaTestLayout<Mode, TransposeB, 16, K, Bytes>;
   __shared__ __align__(1024) unsigned char a[A::Storage], b[B::Storage];
   __shared__ unsigned base;
   __shared__ unsigned long long barrier;
@@ -60,7 +61,7 @@ __global__ void masked_mma(const unsigned char *input, float *output,
                                   (uint64_t(Mode) << 61);
     const unsigned desc =
         ((M / 16) << 24) | (2u << 17) | 0x10 | ((Kind >= 3 ? Kind - 3 : Kind) << 7) |
-        ((Kind >= 3 ? Kind - 3 : Kind) << 10);
+        ((Kind >= 3 ? Kind - 3 : Kind) << 10) | (unsigned(TransposeA) << 15) | (unsigned(TransposeB) << 16);
 #define MASKED(KIND, AOPERAND, CONSTRAINT, AVALUE)                           \
   asm volatile(                                                              \
       "{ .reg .pred p; mov.pred p,0; "                                       \
@@ -115,12 +116,13 @@ __global__ void masked_mma(const unsigned char *input, float *output,
   }
 }
 
-template <unsigned Kind, unsigned M, bool TmemA, unsigned Mode = 0>
+template <unsigned Kind, unsigned M, bool TmemA, unsigned Mode = 0,
+          bool TransposeA = false, bool TransposeB = false>
 void check_mask(unsigned m0, unsigned m1, unsigned m2, unsigned m3) {
   constexpr unsigned K = Kind >= 3 ? 32 : Kind == 2 ? 8 : 16;
   constexpr unsigned Bytes = Kind >= 3 ? 1 : Kind == 2 ? 4 : 2;
-  using A = MmaTestLayout<Mode, false, TmemA ? 128 : M, K, Bytes>;
-  using B = MmaTestLayout<Mode, false, 16, K, Bytes>;
+  using A = MmaTestLayout<Mode, TransposeA, TmemA ? 128 : M, K, Bytes>;
+  using B = MmaTestLayout<Mode, TransposeB, 16, K, Bytes>;
   std::vector<unsigned char> input(A::Storage + B::Storage);
   auto fill = [&](unsigned rows, bool is_b) {
     for (unsigned row = 0; row < rows; ++row)
@@ -146,7 +148,7 @@ void check_mask(unsigned m0, unsigned m1, unsigned m2, unsigned m3) {
   ASSERT_EQ(cudaMalloc(&out, 128 * 16 * 4), cudaSuccess);
   ASSERT_EQ(cudaMemcpy(in, input.data(), input.size(), cudaMemcpyHostToDevice),
             cudaSuccess);
-  masked_mma<Kind, M, TmemA, Mode><<<1, 128>>>(in, out, m0, m1, m2, m3);
+  masked_mma<Kind, M, TmemA, Mode, TransposeA, TransposeB><<<1, 128>>>(in, out, m0, m1, m2, m3);
   ASSERT_EQ(cudaGetLastError(), cudaSuccess);
   ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
   std::vector<float> actual(128 * 16);
@@ -188,6 +190,11 @@ TEST(Tcgen05Mma, Tf32SharedSwizzles) {
   check_mask<2, 128, false, 6>(0, 0, 0, 0);
   check_mask<2, 64, false, 4>(0x80000001, 0x00008002, 0xffffffff, 0);
   check_mask<2, 128, false, 2>(0, 0, 0, 0);
+}
+TEST(Tcgen05Mma, Tf32TransposeSharedAndTmemB) {
+  check_mask<2, 128, false, 0, true, false>(0, 0, 0, 0);
+  check_mask<2, 64, false, 4, true, true>(0x80000001, 0x00008002, 0xffffffff, 0);
+  check_mask<2, 128, true, 6, false, true>(0, 0, 0, 0);
 }
 TEST(Tcgen05Mma, OutputMaskFp8E4M3) {
   check_mask<3, 128, false>(0x80000001, 0x00008002, 0xffffffff, 0);

@@ -11,17 +11,20 @@ struct MmaTestLayout {
   static constexpr unsigned KAtom = Mode == 1 ? 4 : 8;
   static constexpr unsigned MnAtom = Width / Bytes;
   static constexpr unsigned Lbo = !Mode ? 128 : Transpose ? K * Width : 16;
-  static constexpr unsigned Sbo = !Mode ? 256 : (Transpose ? KAtom : 8) * Width;
+  static constexpr unsigned Sbo =
+      !Mode ? (Transpose ? K * 16 : 256) : (Transpose ? KAtom : 8) * Width;
   static constexpr unsigned Storage =
-      !Mode ? Rows * K * Bytes
+      !Mode ? (Transpose ? ((Rows * Bytes + 15) / 16) * K * 16
+                         : ((Rows + 7) / 8) * 8 * ((K * Bytes + 15) / 16) * 16)
             : (Transpose ? (Rows + MnAtom - 1) / MnAtom * K * Width
                          : Rows * Width) +
                   1024;
   __host__ __device__ static unsigned offset(unsigned row, unsigned k) {
     unsigned address;
     if (!Mode) {
-      address = Transpose ? (row / 8) * 256 + (row % 8) * Bytes +
-                                (k / 8) * 128 + (k % 8) * 16
+      address = Transpose ? (row / (16 / Bytes)) * Sbo +
+                                (row % (16 / Bytes)) * Bytes + (k / 8) * 128 +
+                                (k % 8) * 16
                           : (row / 8) * 256 + (row % 8) * 16 +
                                 (k * Bytes / 16) * 128 + k * Bytes % 16;
       return address;
