@@ -286,6 +286,56 @@ static inline float f32_from_f16_bits(uint16_t bits) {
   return half_float::detail::half2float<float>(bits);
 }
 
+// Packed f16x2 helpers shared by fma/min/max/ex2. .ftz flushes
+// subnormal f16 inputs (zero exponent, nonzero mantissa) and results
+// that would round to a subnormal f16, to sign-preserving zero.
+static inline bool ptx_has_option(const ptx_instruction *pI, int option) {
+  for (int o : pI->get_options())
+    if (o == option) return true;
+  return false;
+}
+static inline float f16_lane_value(uint16_t bits, bool ftz) {
+  float v = f32_from_f16_bits(bits);
+  if (ftz && (bits & 0x7c00u) == 0 && (bits & 0x03ffu) != 0)
+    v = std::copysign(0.0f, v);
+  return v;
+}
+static inline uint16_t f16_lane_result(float v, bool ftz, bool sat, bool relu,
+                                       unsigned rounding_mode) {
+  if (sat) {
+    // .sat clamps to [0, 1]; NaN and -0 flush to +0.
+    if (std::isnan(v) || v <= 0.0f)
+      v = 0.0f;
+    else if (v > 1.0f)
+      v = 1.0f;
+  } else if (relu) {
+    if (std::isnan(v)) return 0x7e00u;  // canonical NaN
+    if (v < 0.0f) v = 0.0f;
+  }
+  uint16_t bits = f16_bits_from_f32(v, rounding_mode);
+  if (ftz && (bits & 0x7c00u) == 0 && (bits & 0x03ffu) != 0)
+    bits = static_cast<uint16_t>(bits & 0x8000u);
+  return bits;
+}
+static inline uint32_t f16x2_pack(uint16_t lo, uint16_t hi) {
+  return static_cast<uint32_t>(lo) | (static_cast<uint32_t>(hi) << 16);
+}
+// PTX min/max: the non-NaN operand wins, both NaN gives canonical NaN,
+// and -0 orders below +0.
+static inline uint16_t f16_minmax_lane(uint16_t a_bits, uint16_t b_bits,
+                                       bool is_max) {
+  const float a = f32_from_f16_bits(a_bits);
+  const float b = f32_from_f16_bits(b_bits);
+  if (std::isnan(a) && std::isnan(b)) return 0x7e00u;
+  if (std::isnan(a)) return b_bits;
+  if (std::isnan(b)) return a_bits;
+  if (a == b) {  // only +0/-0 can differ here
+    const bool a_neg = (a_bits & 0x8000u) != 0;
+    return (is_max == a_neg) ? b_bits : a_bits;
+  }
+  return ((a > b) == is_max) ? a_bits : b_bits;
+}
+
 void ptx_thread_info::set_reg(const symbol *reg, const ptx_reg_t &value) {
   assert(reg != NULL);
   if (reg->name() == "_") return;
@@ -3714,6 +3764,22 @@ void ex2_impl(const ptx_instruction *pI, ptx_thread_info *thread) {
     case F32_TYPE:
       data.f32 = cuda_math::__powf(2.0, src1_data.f32);
       break;
+    case F16_TYPE:
+    case F16X2_TYPE: {
+      const bool ftz = ptx_has_option(pI, FTZ_OPTION);
+      uint16_t lanes[2] = {0, 0};
+      const unsigned n = (i_type == F16_TYPE) ? 1 : 2;
+      for (unsigned lane = 0; lane < n; ++lane) {
+        const uint16_t bits =
+            static_cast<uint16_t>(src1_data.u32 >> (16 * lane));
+        const float x = f16_lane_value(bits, ftz);
+        lanes[lane] = f16_lane_result(cuda_math::__powf(2.0f, x), ftz, false,
+                                      false, RN_OPTION);
+      }
+      data.u64 = 0;
+      data.u32 = f16x2_pack(lanes[0], lanes[1]);
+      break;
+    }
     default:
       printf("Execution error: type mismatch with instruction\n");
       assert(0);
@@ -3735,6 +3801,40 @@ void mad_def(const ptx_instruction *pI, ptx_thread_info *thread,
 void fma_impl(const ptx_instruction *pI, ptx_thread_info *thread) {
   const auto types = pI->get_scalar_type();
   const unsigned type = pI->get_type();
+  if (type == F16_TYPE || type == F16X2_TYPE) {
+    const bool ftz = ptx_has_option(pI, FTZ_OPTION);
+    const bool relu = ptx_has_option(pI, RELU_OPTION);
+    const auto a =
+        thread->get_operand_value(pI->src1(), pI->dst(), type, thread, 1);
+    const auto b =
+        thread->get_operand_value(pI->src2(), pI->dst(), type, thread, 1);
+    const auto c =
+        thread->get_operand_value(pI->src3(), pI->dst(), type, thread, 1);
+    uint16_t lanes[2] = {0, 0};
+    const unsigned n = (type == F16_TYPE) ? 1 : 2;
+    for (unsigned lane = 0; lane < n; ++lane) {
+      const float x = f16_lane_value(
+          static_cast<uint16_t>(a.u32 >> (16 * lane)), ftz);
+      const float y = f16_lane_value(
+          static_cast<uint16_t>(b.u32 >> (16 * lane)), ftz);
+      const float z = f16_lane_value(
+          static_cast<uint16_t>(c.u32 >> (16 * lane)), ftz);
+      // The f16 product is exact in double; rounding the double FMA
+      // result once to f16 matches fused semantics except for rare
+      // double-rounding ties at extreme exponent separation.
+      const double r = std::fma(static_cast<double>(x),
+                                static_cast<double>(y),
+                                static_cast<double>(z));
+      lanes[lane] = f16_lane_result(static_cast<float>(r), ftz,
+                                    pI->saturation_mode() != 0, relu,
+                                    pI->rounding_mode());
+    }
+    ptx_reg_t result;
+    result.u64 = 0;
+    result.u32 = f16x2_pack(lanes[0], lanes[1]);
+    thread->set_operand_value(pI->dst(), result, type, thread, pI);
+    return;
+  }
   if (types.size() == 1 && (type == F32_TYPE || type == F32X2_TYPE)) {
     bool ftz = false;
     for (int option : pI->get_options()) ftz |= option == FTZ_OPTION;
@@ -4826,6 +4926,19 @@ void max_impl(const ptx_instruction *pI, ptx_thread_info *thread) {
         d = minmax_f32_pair(minmax_f32_pair(a, b, true), c, true);
       }
       break;
+    case F16_TYPE:
+      d.u64 = 0;
+      d.u32 = f16_minmax_lane(static_cast<uint16_t>(a.u32),
+                              static_cast<uint16_t>(b.u32), true);
+      break;
+    case F16X2_TYPE:
+      d.u64 = 0;
+      d.u32 = f16x2_pack(
+          f16_minmax_lane(static_cast<uint16_t>(a.u32),
+                          static_cast<uint16_t>(b.u32), true),
+          f16_minmax_lane(static_cast<uint16_t>(a.u32 >> 16),
+                          static_cast<uint16_t>(b.u32 >> 16), true));
+      break;
     case F64_TYPE:
     case FF64_TYPE:
       d.f64 = MY_MAX_F(a.f64, b.f64);
@@ -4879,6 +4992,19 @@ void min_impl(const ptx_instruction *pI, ptx_thread_info *thread) {
             thread->get_operand_value(pI->src3(), dst, i_type, thread, 1);
         d = minmax_f32_pair(minmax_f32_pair(a, b, false), c, false);
       }
+      break;
+    case F16_TYPE:
+      d.u64 = 0;
+      d.u32 = f16_minmax_lane(static_cast<uint16_t>(a.u32),
+                              static_cast<uint16_t>(b.u32), false);
+      break;
+    case F16X2_TYPE:
+      d.u64 = 0;
+      d.u32 = f16x2_pack(
+          f16_minmax_lane(static_cast<uint16_t>(a.u32),
+                          static_cast<uint16_t>(b.u32), false),
+          f16_minmax_lane(static_cast<uint16_t>(a.u32 >> 16),
+                          static_cast<uint16_t>(b.u32 >> 16), false));
       break;
     case F64_TYPE:
     case FF64_TYPE:

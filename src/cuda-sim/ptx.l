@@ -433,6 +433,7 @@ breakaddr  TC; yylval->int_value = BREAKADDR_OP; return OPCODE;
 
 \.satfinite	TC; return SATFINITE_OPTION;
 \.sat	TC; return SAT_OPTION;
+\.relu	TC; return RELU_OPTION;
 
 \.l		TC; return LEFT_OPTION;
 \.r		TC; return RIGHT_OPTION;
