@@ -23,8 +23,17 @@ Model limits:
 
 - MMA completion uses a fixed tail. The asynchronous queue depth is
   configurable; `0` leaves it unlimited, as in the B200 configuration.
-- CP/shift and vector-width-specific LD/ST timing use configurable tables
-  with provisional one-cycle defaults.
+- CP/shift timing uses configurable tables with provisional one-cycle
+  defaults. LD/ST timing combines per-width tables with a register-file
+  drain floor (`-gpgpu_tcgen05_ldst_rf_bytes_per_cycle`, 512 B/cycle in
+  the B200 config), so x64/x128 register vectors occupy the register
+  file proportionally longer and `tcgen05.wait::ld/st` drains on that
+  completion. The rate is provisional, not measured.
+- `tcgen05.mma` kind/M/N/K and `tcgen05.ld/st` shape/.num/register-vector
+  combinations are validated against the PTX shape tables; illegal
+  combinations abort with the violated constraint, and PTX-legal but
+  unimplemented variants (other kinds, sparse, `cta_group::2`) abort as
+  unsupported instead of executing as dense `kind::f16`.
 - TMEM banking and contention are not modeled. LD/ST share the tensor-pipeline
   and register-file infrastructure; there is no independent TMEM byte-rate
   knob.
