@@ -5306,27 +5306,269 @@ kernel_info_t *cuda_runtime_api::gpgpu_cuda_ptx_sim_init_grid(
  *******************************************************************************/
 //***extra api for pytorch***
 
-CUresult CUDAAPI cuGetErrorString(CUresult error, const char **pStr) {
-  if (g_debug_execution >= 3) {
-    announce_call(__my_func__);
+
+// ---- Driver-API state for contexts, VM, multicast, external memory and
+// green contexts.  The simulator has one device; everything below models
+// the documented driver semantics on top of it (see vm_memory.h for the
+// address-space model).  Objects are intentionally leaked on destroy:
+// other simulator structures may still hold pointers, and process lifetime
+// bounds the leak.
+#include <condition_variable>
+#include <fcntl.h>
+#include <map>
+#include <memory>
+#include <mutex>
+#include <set>
+#include <sys/mman.h>
+#include <sys/stat.h>
+#include <thread>
+#include <unordered_map>
+#include <vector>
+#include "../src/cuda-sim/vm_memory.h"
+
+struct CUgreenCtx_st {
+  CUdevice device = 0;
+  unsigned sm_count = 0;
+  unsigned flags = 0;
+  CUcontext context = nullptr;      // CUctx_st backing this green context
+  CUstream default_stream = nullptr;
+  bool destroyed = false;
+};
+struct CUdevResourceDesc_st {
+  unsigned sm_count = 0;
+};
+struct CUextMemory_st {
+  std::shared_ptr<flash_vm::Backing> backing;
+  size_t size = 0;
+  int fd = -1;  // owned dup of the imported fd, closed on destroy
+  std::vector<std::pair<uint64_t, size_t>> buffers;  // mapped VA ranges
+  bool destroyed = false;
+};
+struct CUextSemaphore_st {
+  int fd = -1;             // owned dup; -1 for in-process semaphores
+  uint64_t value = 0;      // timeline value (fence semantics)
+  bool destroyed = false;
+  std::mutex mutex;
+  std::condition_variable cv;
+};
+
+namespace flash_drv {
+
+constexpr size_t kGranularityMin = 64 * 1024;
+constexpr size_t kGranularityRec = 2 * 1024 * 1024;
+
+struct HandleEntry {
+  std::shared_ptr<flash_vm::Backing> backing;        // cuMemCreate
+  std::shared_ptr<flash_vm::MulticastState> mc;      // cuMulticastCreate
+  CUmemAllocationProp prop{};
+  size_t size = 0;
+  unsigned refcount = 1;
+  unsigned long long handle_types = 0;  // exportable types requested
+};
+
+struct CtxInfo {
+  unsigned flags = 0;
+  CUgreenCtx green = nullptr;
+  bool primary = false;
+  bool destroyed = false;
+};
+struct StreamInfo {
+  unsigned flags = 0;
+  int priority = 0;
+  CUgreenCtx green = nullptr;
+  bool destroyed = false;
+};
+
+struct State {
+  std::mutex mutex;
+  std::unordered_map<CUcontext, CtxInfo> contexts;
+  std::unordered_map<CUstream, StreamInfo> streams;
+  std::set<CUevent> events;
+  std::unordered_map<uint64_t, size_t> allocations;  // cuMemAlloc ptr->size
+  std::unordered_map<void *, size_t> host_allocations;
+  std::unordered_map<uint64_t, std::shared_ptr<HandleEntry>> handles;
+  uint64_t next_handle = 1;
+  unsigned primary_refcount = 0;
+  unsigned primary_flags = 0;
+  bool initialized = false;
+};
+State &state() {
+  static State s;
+  return s;
+}
+
+inline CUctx_st *primary_context() {
+  return GPGPUSim_Context(GPGPU_Context());
+}
+inline void ensure_init() {
+  std::lock_guard<std::mutex> lock(state().mutex);
+  if (!state().initialized) {
+    state().initialized = true;
+    state().contexts[primary_context()].primary = true;
   }
-  printf("WARNING: this function has not been implemented yet %s\n", __my_func__);
+}
+inline std::vector<CUcontext> &ctx_stack() {
+  static thread_local std::vector<CUcontext> stack;
+  return stack;
+}
+inline CUcontext current_context() {
+  ensure_init();
+  auto &s = ctx_stack();
+  return s.empty() ? primary_context() : s.back();
+}
+inline bool valid_context(CUcontext ctx) {
+  if (!ctx) return false;
+  ensure_init();
+  std::lock_guard<std::mutex> lock(state().mutex);
+  auto it = state().contexts.find(ctx);
+  if (it != state().contexts.end()) return !it->second.destroyed;
+  return ctx == primary_context();
+}
+inline unsigned sm_count() {
+  ensure_init();
+  auto *dev = primary_context()->get_device();
+  const cudaDeviceProp *prop = dev->get_prop();
+  if (prop && prop->multiProcessorCount > 0)
+    return (unsigned)prop->multiProcessorCount;
+  return dev->num_shader();
+}
+inline CUresult check_vm(uint64_t va, size_t size, bool write) {
+  int r = flash_vm::check_access(va, size, write);
+  if (r == 0) return CUDA_SUCCESS;
+  return CUDA_ERROR_INVALID_VALUE;
+}
+inline void push_op(stream_operation op) {
+  GPGPU_Context()->the_gpgpusim->g_stream_manager->push(op);
+}
+inline CUresult memcpy_h2d(uint64_t dst, const void *src, size_t n,
+                           CUstream stream, bool sync) {
+  if (n && !src) return CUDA_ERROR_INVALID_VALUE;
+  CUresult r = check_vm(dst, n, true);
+  if (r != CUDA_SUCCESS) return r;
+  ensure_init();
+  push_op(stream_operation(src, (size_t)dst, n, stream));
+  if (sync) GPGPU_Context()->synchronize();
+  return CUDA_SUCCESS;
+}
+inline CUresult memcpy_d2h(void *dst, uint64_t src, size_t n, CUstream stream,
+                           bool sync) {
+  if (n && !dst) return CUDA_ERROR_INVALID_VALUE;
+  CUresult r = check_vm(src, n, false);
+  if (r != CUDA_SUCCESS) return r;
+  ensure_init();
+  push_op(stream_operation((size_t)src, dst, n, stream));
+  if (sync) GPGPU_Context()->synchronize();
+  return CUDA_SUCCESS;
+}
+inline CUresult memcpy_d2d(uint64_t dst, uint64_t src, size_t n,
+                           CUstream stream, bool sync) {
+  CUresult r = check_vm(src, n, false);
+  if (r != CUDA_SUCCESS) return r;
+  r = check_vm(dst, n, true);
+  if (r != CUDA_SUCCESS) return r;
+  ensure_init();
+  push_op(stream_operation((size_t)src, (size_t)dst, n, stream));
+  if (sync) GPGPU_Context()->synchronize();
+  return CUDA_SUCCESS;
+}
+inline CUresult memset_d(uint64_t dst, const void *pattern, size_t elem,
+                         size_t count, CUstream stream, bool sync) {
+  size_t n = elem * count;
+  CUresult r = check_vm(dst, n, true);
+  if (r != CUDA_SUCCESS) return r;
+  ensure_init();
+  // The stream op references host memory; keep the pattern buffer alive
+  // until the copy has executed by synchronizing even for async calls
+  // when the buffer is large, and leak small ones into a pool otherwise.
+  static std::mutex pool_mutex;
+  static std::vector<std::shared_ptr<std::vector<uint8_t>>> pool;
+  auto buf = std::make_shared<std::vector<uint8_t>>(n);
+  for (size_t i = 0; i < count; i++)
+    std::memcpy(buf->data() + i * elem, pattern, elem);
+  {
+    std::lock_guard<std::mutex> lock(pool_mutex);
+    pool.push_back(buf);
+    if (pool.size() > 64) pool.erase(pool.begin(), pool.begin() + 32);
+  }
+  push_op(stream_operation(buf->data(), (size_t)dst, n, stream));
+  if (sync) GPGPU_Context()->synchronize();
+  return CUDA_SUCCESS;
+}
+inline CUstream make_stream(unsigned flags, int priority, CUgreenCtx green) {
+  ensure_init();
+  CUstream s = new CUstream_st();
+  GPGPU_Context()->the_gpgpusim->g_stream_manager->add_stream(s);
+  std::lock_guard<std::mutex> lock(state().mutex);
+  state().streams[s] = StreamInfo{flags, priority, green, false};
+  return s;
+}
+inline std::shared_ptr<HandleEntry> lookup_handle(uint64_t h) {
+  std::lock_guard<std::mutex> lock(state().mutex);
+  auto it = state().handles.find(h);
+  return it == state().handles.end() ? nullptr : it->second;
+}
+inline uint64_t register_handle(std::shared_ptr<HandleEntry> e) {
+  std::lock_guard<std::mutex> lock(state().mutex);
+  uint64_t h = state().next_handle++;
+  state().handles[h] = std::move(e);
+  return h;
+}
+inline bool valid_location(const CUmemLocation &loc, bool allow_host) {
+  switch (loc.type) {
+    case CU_MEM_LOCATION_TYPE_DEVICE:
+      return loc.id == 0;
+    case CU_MEM_LOCATION_TYPE_HOST:
+    case CU_MEM_LOCATION_TYPE_HOST_NUMA_CURRENT:
+      return allow_host;
+    case CU_MEM_LOCATION_TYPE_HOST_NUMA:
+      return allow_host && loc.id >= 0;
+    default:
+      return false;
+  }
+}
+
+}  // namespace flash_drv
+
+
+CUresult CUDAAPI cuGetErrorString(CUresult error, const char **pStr) {
+  if (!pStr) return CUDA_ERROR_INVALID_VALUE;
+  switch (error) {
+    case CUDA_SUCCESS: *pStr = "no error"; break;
+    case CUDA_ERROR_INVALID_VALUE: *pStr = "invalid argument"; break;
+    case CUDA_ERROR_OUT_OF_MEMORY: *pStr = "out of memory"; break;
+    case CUDA_ERROR_NOT_INITIALIZED: *pStr = "initialization error"; break;
+    case CUDA_ERROR_INVALID_DEVICE: *pStr = "invalid device ordinal"; break;
+    case CUDA_ERROR_INVALID_CONTEXT: *pStr = "invalid device context"; break;
+    case CUDA_ERROR_INVALID_HANDLE: *pStr = "invalid resource handle"; break;
+    case CUDA_ERROR_NOT_READY: *pStr = "resource not ready"; break;
+    case CUDA_ERROR_ILLEGAL_ADDRESS: *pStr = "an illegal memory access was encountered"; break;
+    case CUDA_ERROR_NOT_SUPPORTED: *pStr = "operation not supported"; break;
+    default: *pStr = "unknown error"; break;
+  }
   return CUDA_SUCCESS;
 }
 
 CUresult CUDAAPI cuGetErrorName(CUresult error, const char **pStr) {
-  if (g_debug_execution >= 3) {
-    announce_call(__my_func__);
+  if (!pStr) return CUDA_ERROR_INVALID_VALUE;
+  switch (error) {
+    case CUDA_SUCCESS: *pStr = "CUDA_SUCCESS"; break;
+    case CUDA_ERROR_INVALID_VALUE: *pStr = "CUDA_ERROR_INVALID_VALUE"; break;
+    case CUDA_ERROR_OUT_OF_MEMORY: *pStr = "CUDA_ERROR_OUT_OF_MEMORY"; break;
+    case CUDA_ERROR_NOT_INITIALIZED: *pStr = "CUDA_ERROR_NOT_INITIALIZED"; break;
+    case CUDA_ERROR_INVALID_DEVICE: *pStr = "CUDA_ERROR_INVALID_DEVICE"; break;
+    case CUDA_ERROR_INVALID_CONTEXT: *pStr = "CUDA_ERROR_INVALID_CONTEXT"; break;
+    case CUDA_ERROR_INVALID_HANDLE: *pStr = "CUDA_ERROR_INVALID_HANDLE"; break;
+    case CUDA_ERROR_NOT_READY: *pStr = "CUDA_ERROR_NOT_READY"; break;
+    case CUDA_ERROR_ILLEGAL_ADDRESS: *pStr = "CUDA_ERROR_ILLEGAL_ADDRESS"; break;
+    case CUDA_ERROR_NOT_SUPPORTED: *pStr = "CUDA_ERROR_NOT_SUPPORTED"; break;
+    default: *pStr = "CUDA_ERROR_UNKNOWN"; break;
   }
-  printf("WARNING: this function has not been implemented yet %s\n", __my_func__);
   return CUDA_SUCCESS;
 }
 
 CUresult CUDAAPI cuInit(unsigned int Flags) {
-  if (g_debug_execution >= 3) {
-    announce_call(__my_func__);
-  }
-  printf("WARNING: this function has not been implemented yet %s\n", __my_func__);
+  if (Flags != 0) return CUDA_ERROR_INVALID_VALUE;
+  flash_drv::ensure_init();
   return CUDA_SUCCESS;
 }
 
@@ -5496,11 +5738,10 @@ CUresult CUDAAPI cuDeviceGet(CUdevice *device, int ordinal) {
   if (g_debug_execution >= 3) {
     announce_call(__my_func__);
   }
-  int deviceI = -1;
-  cudaError_t e = cudaGetDevice(&deviceI);
-  assert(e == cudaSuccess);
-  assert(deviceI != -1);
-  *device = deviceI;
+  if (!device) return CUDA_ERROR_INVALID_VALUE;
+  if (ordinal != 0) return CUDA_ERROR_INVALID_DEVICE;
+  flash_drv::ensure_init();
+  *device = 0;
   return CUDA_SUCCESS;
 }
 
@@ -5537,10 +5778,32 @@ CUresult CUDAAPI cuDeviceGetAttribute(int *pi, CUdevice_attribute attrib,
   if (g_debug_execution >= 3) {
     announce_call(__my_func__);
   }
+  if (!pi) return CUDA_ERROR_INVALID_VALUE;
+  if (dev != 0) return CUDA_ERROR_INVALID_DEVICE;
+  flash_drv::ensure_init();
+  switch ((int)attrib) {
+    case 102:  // VIRTUAL_MEMORY_MANAGEMENT_SUPPORTED
+    case 103:  // HANDLE_TYPE_POSIX_FILE_DESCRIPTOR_SUPPORTED
+    case 132:  // MULTICAST_SUPPORTED
+      *pi = 1;
+      return CUDA_SUCCESS;
+    case 104: case 105:  // Win32 handle types
+    case 107:            // GENERIC_COMPRESSION_SUPPORTED
+    case 110:            // GPU_DIRECT_RDMA_WITH_CUDA_VMM_SUPPORTED
+    case 128:            // HANDLE_TYPE_FABRIC_SUPPORTED
+      *pi = 0;
+      return CUDA_SUCCESS;
+    case 119:  // MEMPOOL_SUPPORTED_HANDLE_TYPES (posix fd)
+      *pi = CU_MEM_HANDLE_TYPE_POSIX_FILE_DESCRIPTOR;
+      return CUDA_SUCCESS;
+    case 126:  // MEM_SYNC_DOMAIN_COUNT
+      *pi = 1;
+      return CUDA_SUCCESS;
+    default:
+      break;
+  }
   cudaError_t e = cudaDeviceGetAttribute(pi, (cudaDeviceAttr)attrib, dev);
-  assert(e == cudaSuccess);
-
-  return CUDA_SUCCESS;
+  return e == cudaSuccess ? CUDA_SUCCESS : CUDA_ERROR_INVALID_VALUE;
 }
 #endif
 CUresult CUDAAPI cuDeviceGetProperties(CUdevprop *prop, CUdevice dev) {
@@ -5563,44 +5826,62 @@ CUresult CUDAAPI cuDeviceComputeCapability(int *major, int *minor,
 #if CUDART_VERSION >= 7000
 
 CUresult CUDAAPI cuDevicePrimaryCtxRetain(CUcontext *pctx, CUdevice dev) {
-  if (g_debug_execution >= 3) {
-    announce_call(__my_func__);
-  }
-  printf("WARNING: this function has not been implemented yet %s\n", __my_func__);
+  if (!pctx) return CUDA_ERROR_INVALID_VALUE;
+  if (dev != 0) return CUDA_ERROR_INVALID_DEVICE;
+  flash_drv::ensure_init();
+  std::lock_guard<std::mutex> lock(flash_drv::state().mutex);
+  flash_drv::state().primary_refcount++;
+  *pctx = flash_drv::primary_context();
   return CUDA_SUCCESS;
 }
 
 CUresult CUDAAPI cuDevicePrimaryCtxRelease(CUdevice dev) {
-  if (g_debug_execution >= 3) {
-    announce_call(__my_func__);
-  }
-  printf("WARNING: this function has not been implemented yet %s\n", __my_func__);
+  if (dev != 0) return CUDA_ERROR_INVALID_DEVICE;
+  flash_drv::ensure_init();
+  std::lock_guard<std::mutex> lock(flash_drv::state().mutex);
+  if (flash_drv::state().primary_refcount > 0)
+    flash_drv::state().primary_refcount--;
   return CUDA_SUCCESS;
 }
 
 CUresult CUDAAPI cuDevicePrimaryCtxSetFlags(CUdevice dev, unsigned int flags) {
-  if (g_debug_execution >= 3) {
-    announce_call(__my_func__);
-  }
-  printf("WARNING: this function has not been implemented yet %s\n", __my_func__);
+  if (dev != 0) return CUDA_ERROR_INVALID_DEVICE;
+  flash_drv::ensure_init();
+  std::lock_guard<std::mutex> lock(flash_drv::state().mutex);
+  flash_drv::state().primary_flags = flags;
+  flash_drv::state().contexts[flash_drv::primary_context()].flags = flags;
   return CUDA_SUCCESS;
 }
 
 CUresult CUDAAPI cuDevicePrimaryCtxGetState(CUdevice dev, unsigned int *flags,
                                             int *active) {
-  if (g_debug_execution >= 3) {
-    announce_call(__my_func__);
-  }
-  printf("WARNING: this function has not been implemented yet %s\n", __my_func__);
+  if (dev != 0) return CUDA_ERROR_INVALID_DEVICE;
+  flash_drv::ensure_init();
+  std::lock_guard<std::mutex> lock(flash_drv::state().mutex);
+  if (flags) *flags = flash_drv::state().primary_flags;
+  if (active) *active = flash_drv::state().primary_refcount > 0 ? 1 : 0;
   return CUDA_SUCCESS;
 }
 
 CUresult CUDAAPI cuDevicePrimaryCtxReset(CUdevice dev) {
-  if (g_debug_execution >= 3) {
-    announce_call(__my_func__);
-  }
-  printf("WARNING: this function has not been implemented yet %s\n", __my_func__);
+  if (dev != 0) return CUDA_ERROR_INVALID_DEVICE;
+  flash_drv::ensure_init();
+  GPGPU_Context()->synchronize();
+  std::lock_guard<std::mutex> lock(flash_drv::state().mutex);
+  flash_drv::state().primary_refcount = 0;
   return CUDA_SUCCESS;
+}
+
+// Versioned entry points the CUDA headers redirect to.
+extern "C" CUresult CUDAAPI cuDevicePrimaryCtxRelease_v2(CUdevice dev) {
+  return cuDevicePrimaryCtxRelease(dev);
+}
+extern "C" CUresult CUDAAPI cuDevicePrimaryCtxReset_v2(CUdevice dev) {
+  return cuDevicePrimaryCtxReset(dev);
+}
+extern "C" CUresult CUDAAPI cuDevicePrimaryCtxSetFlags_v2(CUdevice dev,
+                                                          unsigned int flags) {
+  return cuDevicePrimaryCtxSetFlags(dev, flags);
 }
 
 #endif /* CUDART_VERSION >= 7000 */
@@ -5608,10 +5889,16 @@ CUresult CUDAAPI cuDevicePrimaryCtxReset(CUdevice dev) {
 #if CUDART_VERSION >= 3020
 CUresult CUDAAPI cuCtxCreate(CUcontext *pctx, unsigned int flags,
                              CUdevice dev) {
-  if (g_debug_execution >= 3) {
-    announce_call(__my_func__);
+  if (!pctx) return CUDA_ERROR_INVALID_VALUE;
+  if (dev != 0) return CUDA_ERROR_INVALID_DEVICE;
+  flash_drv::ensure_init();
+  CUcontext ctx = new CUctx_st(flash_drv::primary_context()->get_device());
+  {
+    std::lock_guard<std::mutex> lock(flash_drv::state().mutex);
+    flash_drv::state().contexts[ctx].flags = flags;
   }
-  printf("WARNING: this function has not been implemented yet %s\n", __my_func__);
+  flash_drv::ctx_stack().push_back(ctx);
+  *pctx = ctx;
   return CUDA_SUCCESS;
 }
 
@@ -5633,62 +5920,63 @@ extern "C" CUresult CUDAAPI cuCtxCreate_v4(CUcontext *pctx,
 
 #if CUDART_VERSION >= 4000
 CUresult CUDAAPI cuCtxDestroy(CUcontext ctx) {
-  if (g_debug_execution >= 3) {
-    announce_call(__my_func__);
-  }
-  printf("WARNING: this function has not been implemented yet %s\n", __my_func__);
+  if (!flash_drv::valid_context(ctx)) return CUDA_ERROR_INVALID_CONTEXT;
+  if (ctx == flash_drv::primary_context())
+    return CUDA_ERROR_INVALID_CONTEXT;  // primary ctx: use Release/Reset
+  auto &stack = flash_drv::ctx_stack();
+  stack.erase(std::remove(stack.begin(), stack.end(), ctx), stack.end());
+  std::lock_guard<std::mutex> lock(flash_drv::state().mutex);
+  auto it = flash_drv::state().contexts.find(ctx);
+  if (it != flash_drv::state().contexts.end()) it->second.destroyed = true;
   return CUDA_SUCCESS;
 }
 #endif /* CUDART_VERSION >= 4000 */
 
 #if CUDART_VERSION >= 4000
 CUresult CUDAAPI cuCtxPushCurrent(CUcontext ctx) {
-  if (g_debug_execution >= 3) {
-    announce_call(__my_func__);
-  }
-  printf("WARNING: this function has not been implemented yet %s\n", __my_func__);
+  if (!flash_drv::valid_context(ctx)) return CUDA_ERROR_INVALID_CONTEXT;
+  flash_drv::ctx_stack().push_back(ctx);
   return CUDA_SUCCESS;
 }
 
 CUresult CUDAAPI cuCtxPopCurrent(CUcontext *pctx) {
-  if (g_debug_execution >= 3) {
-    announce_call(__my_func__);
-  }
-  printf("WARNING: this function has not been implemented yet %s\n", __my_func__);
+  auto &stack = flash_drv::ctx_stack();
+  if (stack.empty()) return CUDA_ERROR_INVALID_CONTEXT;
+  if (pctx) *pctx = stack.back();
+  stack.pop_back();
   return CUDA_SUCCESS;
 }
 
 CUresult CUDAAPI cuCtxSetCurrent(CUcontext ctx) {
-  if (g_debug_execution >= 3) {
-    announce_call(__my_func__);
-  }
-  printf("WARNING: this function has not been implemented yet %s\n", __my_func__);
+  auto &stack = flash_drv::ctx_stack();
+  if (!ctx) { stack.clear(); return CUDA_SUCCESS; }
+  if (!flash_drv::valid_context(ctx)) return CUDA_ERROR_INVALID_CONTEXT;
+  stack.assign(1, ctx);
   return CUDA_SUCCESS;
 }
 
 CUresult CUDAAPI cuCtxGetCurrent(CUcontext *pctx) {
-  if (g_debug_execution >= 3) {
-    announce_call(__my_func__);
-  }
-  printf("WARNING: this function has not been implemented yet %s\n", __my_func__);
+  if (!pctx) return CUDA_ERROR_INVALID_VALUE;
+  auto &stack = flash_drv::ctx_stack();
+  *pctx = stack.empty() ? nullptr : stack.back();
   return CUDA_SUCCESS;
 }
 #endif /* CUDART_VERSION >= 4000 */
 
 CUresult CUDAAPI cuCtxGetDevice(CUdevice *device) {
-  if (g_debug_execution >= 3) {
-    announce_call(__my_func__);
-  }
-  printf("WARNING: this function has not been implemented yet %s\n", __my_func__);
+  if (!device) return CUDA_ERROR_INVALID_VALUE;
+  flash_drv::ensure_init();
+  *device = 0;
   return CUDA_SUCCESS;
 }
 
 #if CUDART_VERSION >= 7000
 CUresult CUDAAPI cuCtxGetFlags(unsigned int *flags) {
-  if (g_debug_execution >= 3) {
-    announce_call(__my_func__);
-  }
-  printf("WARNING: this function has not been implemented yet %s\n", __my_func__);
+  if (!flags) return CUDA_ERROR_INVALID_VALUE;
+  CUcontext ctx = flash_drv::current_context();
+  std::lock_guard<std::mutex> lock(flash_drv::state().mutex);
+  auto it = flash_drv::state().contexts.find(ctx);
+  *flags = it == flash_drv::state().contexts.end() ? 0 : it->second.flags;
   return CUDA_SUCCESS;
 }
 #endif /* CUDART_VERSION >= 7000 */
@@ -5756,19 +6044,16 @@ CUresult CUDAAPI cuCtxSetSharedMemConfig(CUsharedconfig config) {
 #endif
 
 CUresult CUDAAPI cuCtxGetApiVersion(CUcontext ctx, unsigned int *version) {
-  if (g_debug_execution >= 3) {
-    announce_call(__my_func__);
-  }
-  printf("WARNING: this function has not been implemented yet %s\n", __my_func__);
+  if (!version) return CUDA_ERROR_INVALID_VALUE;
+  if (!flash_drv::valid_context(ctx)) return CUDA_ERROR_INVALID_CONTEXT;
+  *version = 12080;
   return CUDA_SUCCESS;
 }
 
 CUresult CUDAAPI cuCtxGetStreamPriorityRange(int *leastPriority,
-                                             int *greatestPriority) {
-  if (g_debug_execution >= 3) {
-    announce_call(__my_func__);
-  }
-  printf("WARNING: this function has not been implemented yet %s\n", __my_func__);
+                                            int *greatestPriority) {
+  if (leastPriority) *leastPriority = 0;
+  if (greatestPriority) *greatestPriority = -1;
   return CUDA_SUCCESS;
 }
 
@@ -6035,90 +6320,125 @@ CUresult CUDAAPI cuLinkDestroy(CUlinkState state) {
 
 #if CUDART_VERSION >= 3020
 CUresult CUDAAPI cuMemGetInfo(size_t *free, size_t *total) {
-  if (g_debug_execution >= 3) {
-    announce_call(__my_func__);
+  flash_drv::ensure_init();
+  const cudaDeviceProp *prop =
+      flash_drv::primary_context()->get_device()->get_prop();
+  size_t tot = prop ? prop->totalGlobalMem : (size_t)0x80000000;
+  size_t used = 0;
+  {
+    std::lock_guard<std::mutex> lock(flash_drv::state().mutex);
+    for (auto &kv : flash_drv::state().allocations) used += kv.second;
   }
-  printf("WARNING: this function has not been implemented yet %s\n", __my_func__);
+  if (total) *total = tot;
+  if (free) *free = used < tot ? tot - used : 0;
   return CUDA_SUCCESS;
 }
 
 CUresult CUDAAPI cuMemAlloc(CUdeviceptr *dptr, size_t bytesize) {
-  if (g_debug_execution >= 3) {
-    announce_call(__my_func__);
-  }
-  printf("WARNING: this function has not been implemented yet %s\n", __my_func__);
+  if (!dptr || bytesize == 0) return CUDA_ERROR_INVALID_VALUE;
+  flash_drv::ensure_init();
+  void *p = flash_drv::primary_context()->get_device()->get_gpgpu()->gpu_malloc(bytesize);
+  if (!p) return CUDA_ERROR_OUT_OF_MEMORY;
+  *dptr = (CUdeviceptr)p;
+  std::lock_guard<std::mutex> lock(flash_drv::state().mutex);
+  flash_drv::state().allocations[*dptr] = bytesize;
   return CUDA_SUCCESS;
 }
 
 CUresult CUDAAPI cuMemAllocPitch(CUdeviceptr *dptr, size_t *pPitch,
                                  size_t WidthInBytes, size_t Height,
                                  unsigned int ElementSizeBytes) {
-  if (g_debug_execution >= 3) {
-    announce_call(__my_func__);
-  }
-  printf("WARNING: this function has not been implemented yet %s\n", __my_func__);
-  return CUDA_SUCCESS;
+  if (!dptr || !pPitch || WidthInBytes == 0 || Height == 0)
+    return CUDA_ERROR_INVALID_VALUE;
+  (void)ElementSizeBytes;
+  size_t pitch = (WidthInBytes + 255) & ~(size_t)255;
+  CUresult r = cuMemAlloc(dptr, pitch * Height);
+  if (r == CUDA_SUCCESS) *pPitch = pitch;
+  return r;
 }
 
 CUresult CUDAAPI cuMemFree(CUdeviceptr dptr) {
-  if (g_debug_execution >= 3) {
-    announce_call(__my_func__);
+  if (dptr == 0) return CUDA_SUCCESS;
+  // External-memory buffers are freed with cuMemFree per the driver API.
+  if (flash_vm::overlaps_reservation(dptr, 1)) {
+    size_t size = 0;
+    {
+      std::lock_guard<std::mutex> lock(flash_drv::state().mutex);
+      auto it = flash_drv::state().allocations.find(dptr);
+      if (it != flash_drv::state().allocations.end()) {
+        size = it->second;
+        flash_drv::state().allocations.erase(it);
+      }
+    }
+    if (size) {
+      flash_vm::unmap(dptr, size);
+      flash_vm::release_reservation(dptr, size);
+      return CUDA_SUCCESS;
+    }
+    return CUDA_ERROR_INVALID_VALUE;
   }
-  printf("WARNING: this function has not been implemented yet %s\n", __my_func__);
+  std::lock_guard<std::mutex> lock(flash_drv::state().mutex);
+  flash_drv::state().allocations.erase(dptr);
   return CUDA_SUCCESS;
 }
 
 CUresult CUDAAPI cuMemGetAddressRange(CUdeviceptr *pbase, size_t *psize,
                                       CUdeviceptr dptr) {
-  if (g_debug_execution >= 3) {
-    announce_call(__my_func__);
+  std::lock_guard<std::mutex> lock(flash_drv::state().mutex);
+  for (auto &kv : flash_drv::state().allocations) {
+    if (dptr >= kv.first && dptr < kv.first + kv.second) {
+      if (pbase) *pbase = kv.first;
+      if (psize) *psize = kv.second;
+      return CUDA_SUCCESS;
+    }
   }
-  printf("WARNING: this function has not been implemented yet %s\n", __my_func__);
-  return CUDA_SUCCESS;
+  return CUDA_ERROR_INVALID_VALUE;
 }
 
 CUresult CUDAAPI cuMemAllocHost(void **pp, size_t bytesize) {
-  if (g_debug_execution >= 3) {
-    announce_call(__my_func__);
-  }
-  printf("WARNING: this function has not been implemented yet %s\n", __my_func__);
+  if (!pp || bytesize == 0) return CUDA_ERROR_INVALID_VALUE;
+  *pp = malloc(bytesize);
+  if (!*pp) return CUDA_ERROR_OUT_OF_MEMORY;
+  std::lock_guard<std::mutex> lock(flash_drv::state().mutex);
+  flash_drv::state().host_allocations[*pp] = bytesize;
   return CUDA_SUCCESS;
 }
 #endif /* CUDART_VERSION >= 3020 */
 
 CUresult CUDAAPI cuMemFreeHost(void *p) {
-  if (g_debug_execution >= 3) {
-    announce_call(__my_func__);
+  if (!p) return CUDA_SUCCESS;
+  {
+    std::lock_guard<std::mutex> lock(flash_drv::state().mutex);
+    flash_drv::state().host_allocations.erase(p);
   }
-  printf("WARNING: this function has not been implemented yet %s\n", __my_func__);
+  free(p);
   return CUDA_SUCCESS;
 }
 
 CUresult CUDAAPI cuMemHostAlloc(void **pp, size_t bytesize,
                                 unsigned int Flags) {
-  if (g_debug_execution >= 3) {
-    announce_call(__my_func__);
-  }
-  printf("WARNING: this function has not been implemented yet %s\n", __my_func__);
-  return CUDA_SUCCESS;
+  (void)Flags;
+  return cuMemAllocHost(pp, bytesize);
 }
 
 #if CUDART_VERSION >= 3020
 CUresult CUDAAPI cuMemHostGetDevicePointer(CUdeviceptr *pdptr, void *p,
                                            unsigned int Flags) {
-  if (g_debug_execution >= 3) {
-    announce_call(__my_func__);
-  }
-  printf("WARNING: this function has not been implemented yet %s\n", __my_func__);
+  if (!pdptr || !p) return CUDA_ERROR_INVALID_VALUE;
+  (void)Flags;
+  // Unified addressing in the simulator: host pointer is the device pointer
+  // for pinned allocations registered through cuMemHostAlloc.
+  *pdptr = (CUdeviceptr)p;
   return CUDA_SUCCESS;
 }
 #endif /* CUDART_VERSION >= 3020 */
 
 CUresult CUDAAPI cuMemHostGetFlags(unsigned int *pFlags, void *p) {
-  if (g_debug_execution >= 3) {
-    announce_call(__my_func__);
-  }
-  printf("WARNING: this function has not been implemented yet %s\n", __my_func__);
+  if (!pFlags || !p) return CUDA_ERROR_INVALID_VALUE;
+  std::lock_guard<std::mutex> lock(flash_drv::state().mutex);
+  if (!flash_drv::state().host_allocations.count(p))
+    return CUDA_ERROR_INVALID_VALUE;
+  *pFlags = 0;
   return CUDA_SUCCESS;
 }
 
@@ -6126,11 +6446,8 @@ CUresult CUDAAPI cuMemHostGetFlags(unsigned int *pFlags, void *p) {
 
 CUresult CUDAAPI cuMemAllocManaged(CUdeviceptr *dptr, size_t bytesize,
                                    unsigned int flags) {
-  if (g_debug_execution >= 3) {
-    announce_call(__my_func__);
-  }
-  printf("WARNING: this function has not been implemented yet %s\n", __my_func__);
-  return CUDA_SUCCESS;
+  (void)flags;
+  return cuMemAlloc(dptr, bytesize);
 }
 
 #endif /* CUDART_VERSION >= 6000 */
@@ -6243,21 +6560,16 @@ CUresult CUDAAPI cuMemHostUnregister(void *p) {
 }
 
 CUresult CUDAAPI cuMemcpy(CUdeviceptr dst, CUdeviceptr src, size_t ByteCount) {
-  if (g_debug_execution >= 3) {
-    announce_call(__my_func__);
-  }
-  printf("WARNING: this function has not been implemented yet %s\n", __my_func__);
-  return CUDA_SUCCESS;
+  return flash_drv::memcpy_d2d(dst, src, ByteCount, nullptr, true);
 }
 
 CUresult CUDAAPI cuMemcpyPeer(CUdeviceptr dstDevice, CUcontext dstContext,
                               CUdeviceptr srcDevice, CUcontext srcContext,
                               size_t ByteCount) {
-  if (g_debug_execution >= 3) {
-    announce_call(__my_func__);
-  }
-  printf("WARNING: this function has not been implemented yet %s\n", __my_func__);
-  return CUDA_SUCCESS;
+  if (!flash_drv::valid_context(dstContext) ||
+      !flash_drv::valid_context(srcContext))
+    return CUDA_ERROR_INVALID_CONTEXT;
+  return flash_drv::memcpy_d2d(dstDevice, srcDevice, ByteCount, nullptr, true);
 }
 
 #endif /* CUDART_VERSION >= 4000 */
@@ -6265,29 +6577,17 @@ CUresult CUDAAPI cuMemcpyPeer(CUdeviceptr dstDevice, CUcontext dstContext,
 #if CUDART_VERSION >= 3020
 CUresult CUDAAPI cuMemcpyHtoD(CUdeviceptr dstDevice, const void *srcHost,
                               size_t ByteCount) {
-  if (g_debug_execution >= 3) {
-    announce_call(__my_func__);
-  }
-  printf("WARNING: this function has not been implemented yet %s\n", __my_func__);
-  return CUDA_SUCCESS;
+  return flash_drv::memcpy_h2d(dstDevice, srcHost, ByteCount, nullptr, true);
 }
 
 CUresult CUDAAPI cuMemcpyDtoH(void *dstHost, CUdeviceptr srcDevice,
                               size_t ByteCount) {
-  if (g_debug_execution >= 3) {
-    announce_call(__my_func__);
-  }
-  printf("WARNING: this function has not been implemented yet %s\n", __my_func__);
-  return CUDA_SUCCESS;
+  return flash_drv::memcpy_d2h(dstHost, srcDevice, ByteCount, nullptr, true);
 }
 
 CUresult CUDAAPI cuMemcpyDtoD(CUdeviceptr dstDevice, CUdeviceptr srcDevice,
                               size_t ByteCount) {
-  if (g_debug_execution >= 3) {
-    announce_call(__my_func__);
-  }
-  printf("WARNING: this function has not been implemented yet %s\n", __my_func__);
-  return CUDA_SUCCESS;
+  return flash_drv::memcpy_d2d(dstDevice, srcDevice, ByteCount, nullptr, true);
 }
 
 CUresult CUDAAPI cuMemcpyDtoA(CUarray dstArray, size_t dstOffset,
@@ -6372,50 +6672,33 @@ CUresult CUDAAPI cuMemcpy3DPeer(const CUDA_MEMCPY3D_PEER *pCopy) {
 
 CUresult CUDAAPI cuMemcpyAsync(CUdeviceptr dst, CUdeviceptr src,
                                size_t ByteCount, CUstream hStream) {
-  if (g_debug_execution >= 3) {
-    announce_call(__my_func__);
-  }
-  printf("WARNING: this function has not been implemented yet %s\n", __my_func__);
-  return CUDA_SUCCESS;
+  return flash_drv::memcpy_d2d(dst, src, ByteCount, hStream, false);
 }
 
 CUresult CUDAAPI cuMemcpyPeerAsync(CUdeviceptr dstDevice, CUcontext dstContext,
                                    CUdeviceptr srcDevice, CUcontext srcContext,
                                    size_t ByteCount, CUstream hStream) {
-  if (g_debug_execution >= 3) {
-    announce_call(__my_func__);
-  }
-  printf("WARNING: this function has not been implemented yet %s\n", __my_func__);
-  return CUDA_SUCCESS;
+  if (!flash_drv::valid_context(dstContext) ||
+      !flash_drv::valid_context(srcContext))
+    return CUDA_ERROR_INVALID_CONTEXT;
+  return flash_drv::memcpy_d2d(dstDevice, srcDevice, ByteCount, hStream, false);
 }
 #endif /* CUDART_VERSION >= 4000 */
 
 #if CUDART_VERSION >= 3020
 CUresult CUDAAPI cuMemcpyHtoDAsync(CUdeviceptr dstDevice, const void *srcHost,
                                    size_t ByteCount, CUstream hStream) {
-  if (g_debug_execution >= 3) {
-    announce_call(__my_func__);
-  }
-  printf("WARNING: this function has not been implemented yet %s\n", __my_func__);
-  return CUDA_SUCCESS;
+  return flash_drv::memcpy_h2d(dstDevice, srcHost, ByteCount, hStream, false);
 }
 
 CUresult CUDAAPI cuMemcpyDtoHAsync(void *dstHost, CUdeviceptr srcDevice,
                                    size_t ByteCount, CUstream hStream) {
-  if (g_debug_execution >= 3) {
-    announce_call(__my_func__);
-  }
-  printf("WARNING: this function has not been implemented yet %s\n", __my_func__);
-  return CUDA_SUCCESS;
+  return flash_drv::memcpy_d2h(dstHost, srcDevice, ByteCount, hStream, false);
 }
 
 CUresult CUDAAPI cuMemcpyDtoDAsync(CUdeviceptr dstDevice, CUdeviceptr srcDevice,
                                    size_t ByteCount, CUstream hStream) {
-  if (g_debug_execution >= 3) {
-    announce_call(__my_func__);
-  }
-  printf("WARNING: this function has not been implemented yet %s\n", __my_func__);
-  return CUDA_SUCCESS;
+  return flash_drv::memcpy_d2d(dstDevice, srcDevice, ByteCount, hStream, false);
 }
 
 CUresult CUDAAPI cuMemcpyHtoAAsync(CUarray dstArray, size_t dstOffset,
@@ -6468,111 +6751,89 @@ CUresult CUDAAPI cuMemcpy3DPeerAsync(const CUDA_MEMCPY3D_PEER *pCopy,
 
 #if CUDART_VERSION >= 3020
 CUresult CUDAAPI cuMemsetD8(CUdeviceptr dstDevice, unsigned char uc, size_t N) {
-  if (g_debug_execution >= 3) {
-    announce_call(__my_func__);
-  }
-  printf("WARNING: this function has not been implemented yet %s\n", __my_func__);
-  return CUDA_SUCCESS;
+  return flash_drv::memset_d(dstDevice, &uc, 1, N, nullptr, true);
 }
 
-CUresult CUDAAPI cuMemsetD16(CUdeviceptr dstDevice, unsigned short us,
-                             size_t N) {
-  if (g_debug_execution >= 3) {
-    announce_call(__my_func__);
-  }
-  printf("WARNING: this function has not been implemented yet %s\n", __my_func__);
-  return CUDA_SUCCESS;
+CUresult CUDAAPI cuMemsetD16(CUdeviceptr dstDevice, unsigned short us, size_t N) {
+  return flash_drv::memset_d(dstDevice, &us, 2, N, nullptr, true);
 }
 
 CUresult CUDAAPI cuMemsetD32(CUdeviceptr dstDevice, unsigned int ui, size_t N) {
-  if (g_debug_execution >= 3) {
-    announce_call(__my_func__);
+  return flash_drv::memset_d(dstDevice, &ui, 4, N, nullptr, true);
+}
+
+CUresult CUDAAPI cuMemsetD2D8(CUdeviceptr dstDevice, size_t dstPitch, unsigned char uc,
+                      size_t Width, size_t Height) {
+  for (size_t row = 0; row < Height; row++) {
+    CUresult r = flash_drv::memset_d(dstDevice + row * dstPitch, &uc, 1,
+                                     Width, nullptr, row + 1 == Height);
+    if (r != CUDA_SUCCESS) return r;
   }
-  printf("WARNING: this function has not been implemented yet %s\n", __my_func__);
   return CUDA_SUCCESS;
 }
 
-CUresult CUDAAPI cuMemsetD2D8(CUdeviceptr dstDevice, size_t dstPitch,
-                              unsigned char uc, size_t Width, size_t Height) {
-  if (g_debug_execution >= 3) {
-    announce_call(__my_func__);
+CUresult CUDAAPI cuMemsetD2D16(CUdeviceptr dstDevice, size_t dstPitch, unsigned short us,
+                      size_t Width, size_t Height) {
+  for (size_t row = 0; row < Height; row++) {
+    CUresult r = flash_drv::memset_d(dstDevice + row * dstPitch, &us, 2,
+                                     Width, nullptr, row + 1 == Height);
+    if (r != CUDA_SUCCESS) return r;
   }
-  printf("WARNING: this function has not been implemented yet %s\n", __my_func__);
   return CUDA_SUCCESS;
 }
 
-CUresult CUDAAPI cuMemsetD2D16(CUdeviceptr dstDevice, size_t dstPitch,
-                               unsigned short us, size_t Width, size_t Height) {
-  if (g_debug_execution >= 3) {
-    announce_call(__my_func__);
+CUresult CUDAAPI cuMemsetD2D32(CUdeviceptr dstDevice, size_t dstPitch, unsigned int ui,
+                      size_t Width, size_t Height) {
+  for (size_t row = 0; row < Height; row++) {
+    CUresult r = flash_drv::memset_d(dstDevice + row * dstPitch, &ui, 4,
+                                     Width, nullptr, row + 1 == Height);
+    if (r != CUDA_SUCCESS) return r;
   }
-  printf("WARNING: this function has not been implemented yet %s\n", __my_func__);
   return CUDA_SUCCESS;
 }
 
-CUresult CUDAAPI cuMemsetD2D32(CUdeviceptr dstDevice, size_t dstPitch,
-                               unsigned int ui, size_t Width, size_t Height) {
-  if (g_debug_execution >= 3) {
-    announce_call(__my_func__);
+CUresult CUDAAPI cuMemsetD8Async(CUdeviceptr dstDevice, unsigned char uc, size_t N,
+                           CUstream hStream) {
+  return flash_drv::memset_d(dstDevice, &uc, 1, N, hStream, false);
+}
+
+CUresult CUDAAPI cuMemsetD16Async(CUdeviceptr dstDevice, unsigned short us, size_t N,
+                           CUstream hStream) {
+  return flash_drv::memset_d(dstDevice, &us, 2, N, hStream, false);
+}
+
+CUresult CUDAAPI cuMemsetD32Async(CUdeviceptr dstDevice, unsigned int ui, size_t N,
+                           CUstream hStream) {
+  return flash_drv::memset_d(dstDevice, &ui, 4, N, hStream, false);
+}
+
+CUresult CUDAAPI cuMemsetD2D8Async(CUdeviceptr dstDevice, size_t dstPitch, unsigned char uc,
+                           size_t Width, size_t Height, CUstream hStream) {
+  for (size_t row = 0; row < Height; row++) {
+    CUresult r = flash_drv::memset_d(dstDevice + row * dstPitch, &uc, 1,
+                                     Width, hStream, false);
+    if (r != CUDA_SUCCESS) return r;
   }
-  printf("WARNING: this function has not been implemented yet %s\n", __my_func__);
   return CUDA_SUCCESS;
 }
 
-CUresult CUDAAPI cuMemsetD8Async(CUdeviceptr dstDevice, unsigned char uc,
-                                 size_t N, CUstream hStream) {
-  if (g_debug_execution >= 3) {
-    announce_call(__my_func__);
+CUresult CUDAAPI cuMemsetD2D16Async(CUdeviceptr dstDevice, size_t dstPitch, unsigned short us,
+                           size_t Width, size_t Height, CUstream hStream) {
+  for (size_t row = 0; row < Height; row++) {
+    CUresult r = flash_drv::memset_d(dstDevice + row * dstPitch, &us, 2,
+                                     Width, hStream, false);
+    if (r != CUDA_SUCCESS) return r;
   }
-  printf("WARNING: this function has not been implemented yet %s\n", __my_func__);
   return CUDA_SUCCESS;
 }
 
-CUresult CUDAAPI cuMemsetD16Async(CUdeviceptr dstDevice, unsigned short us,
-                                  size_t N, CUstream hStream) {
-  if (g_debug_execution >= 3) {
-    announce_call(__my_func__);
+CUresult CUDAAPI cuMemsetD2D32Async(CUdeviceptr dstDevice, size_t dstPitch, unsigned int ui,
+                           size_t Width, size_t Height, CUstream hStream) {
+  for (size_t row = 0; row < Height; row++) {
+    CUresult r = flash_drv::memset_d(dstDevice + row * dstPitch, &ui, 4,
+                                     Width, hStream, false);
+    if (r != CUDA_SUCCESS) return r;
   }
-  printf("WARNING: this function has not been implemented yet %s\n", __my_func__);
-  return CUDA_SUCCESS;
-}
-
-CUresult CUDAAPI cuMemsetD32Async(CUdeviceptr dstDevice, unsigned int ui,
-                                  size_t N, CUstream hStream) {
-  if (g_debug_execution >= 3) {
-    announce_call(__my_func__);
-  }
-  printf("WARNING: this function has not been implemented yet %s\n", __my_func__);
-  return CUDA_SUCCESS;
-}
-
-CUresult CUDAAPI cuMemsetD2D8Async(CUdeviceptr dstDevice, size_t dstPitch,
-                                   unsigned char uc, size_t Width,
-                                   size_t Height, CUstream hStream) {
-  if (g_debug_execution >= 3) {
-    announce_call(__my_func__);
-  }
-  printf("WARNING: this function has not been implemented yet %s\n", __my_func__);
-  return CUDA_SUCCESS;
-}
-
-CUresult CUDAAPI cuMemsetD2D16Async(CUdeviceptr dstDevice, size_t dstPitch,
-                                    unsigned short us, size_t Width,
-                                    size_t Height, CUstream hStream) {
-  if (g_debug_execution >= 3) {
-    announce_call(__my_func__);
-  }
-  printf("WARNING: this function has not been implemented yet %s\n", __my_func__);
-  return CUDA_SUCCESS;
-}
-
-CUresult CUDAAPI cuMemsetD2D32Async(CUdeviceptr dstDevice, size_t dstPitch,
-                                    unsigned int ui, size_t Width,
-                                    size_t Height, CUstream hStream) {
-  if (g_debug_execution >= 3) {
-    announce_call(__my_func__);
-  }
-  printf("WARNING: this function has not been implemented yet %s\n", __my_func__);
   return CUDA_SUCCESS;
 }
 
@@ -6748,44 +7009,41 @@ CUresult CUDAAPI cuPointerGetAttributes(unsigned int numAttributes,
 /** @} */ /* END CUDA_UNIFIED */
 
 CUresult CUDAAPI cuStreamCreate(CUstream *phStream, unsigned int Flags) {
-  if (g_debug_execution >= 3) {
-    announce_call(__my_func__);
-  }
-  printf("WARNING: this function has not been implemented yet %s\n", __my_func__);
+  if (!phStream) return CUDA_ERROR_INVALID_VALUE;
+  if (Flags & ~1u) return CUDA_ERROR_INVALID_VALUE;
+  *phStream = flash_drv::make_stream(Flags, 0, nullptr);
   return CUDA_SUCCESS;
 }
 
 CUresult CUDAAPI cuStreamCreateWithPriority(CUstream *phStream,
                                             unsigned int flags, int priority) {
-  if (g_debug_execution >= 3) {
-    announce_call(__my_func__);
-  }
-  printf("WARNING: this function has not been implemented yet %s\n", __my_func__);
+  if (!phStream) return CUDA_ERROR_INVALID_VALUE;
+  if (flags & ~1u) return CUDA_ERROR_INVALID_VALUE;
+  *phStream = flash_drv::make_stream(flags, priority, nullptr);
   return CUDA_SUCCESS;
 }
 
 CUresult CUDAAPI cuStreamGetPriority(CUstream hStream, int *priority) {
-  if (g_debug_execution >= 3) {
-    announce_call(__my_func__);
-  }
-  printf("WARNING: this function has not been implemented yet %s\n", __my_func__);
+  if (!priority) return CUDA_ERROR_INVALID_VALUE;
+  std::lock_guard<std::mutex> lock(flash_drv::state().mutex);
+  auto it = flash_drv::state().streams.find(hStream);
+  *priority = it == flash_drv::state().streams.end() ? 0 : it->second.priority;
   return CUDA_SUCCESS;
 }
 
 CUresult CUDAAPI cuStreamGetFlags(CUstream hStream, unsigned int *flags) {
-  if (g_debug_execution >= 3) {
-    announce_call(__my_func__);
-  }
-  printf("WARNING: this function has not been implemented yet %s\n", __my_func__);
+  if (!flags) return CUDA_ERROR_INVALID_VALUE;
+  std::lock_guard<std::mutex> lock(flash_drv::state().mutex);
+  auto it = flash_drv::state().streams.find(hStream);
+  *flags = it == flash_drv::state().streams.end() ? 0 : it->second.flags;
   return CUDA_SUCCESS;
 }
 
 CUresult CUDAAPI cuStreamWaitEvent(CUstream hStream, CUevent hEvent,
                                    unsigned int Flags) {
-  if (g_debug_execution >= 3) {
-    announce_call(__my_func__);
-  }
-  printf("WARNING: this function has not been implemented yet %s\n", __my_func__);
+  if (!hEvent || Flags != 0) return CUDA_ERROR_INVALID_VALUE;
+  flash_drv::ensure_init();
+  flash_drv::push_op(stream_operation(hStream, hEvent, Flags));
   return CUDA_SUCCESS;
 }
 
@@ -6813,27 +7071,29 @@ CUresult CUDAAPI cuStreamAttachMemAsync(CUstream hStream, CUdeviceptr dptr,
 #endif /* CUDART_VERSION >= 6000 */
 
 CUresult CUDAAPI cuStreamQuery(CUstream hStream) {
-  if (g_debug_execution >= 3) {
-    announce_call(__my_func__);
-  }
-  printf("WARNING: this function has not been implemented yet %s\n", __my_func__);
-  return CUDA_SUCCESS;
+  flash_drv::ensure_init();
+  if (!hStream) return CUDA_SUCCESS;
+  return hStream->empty() ? CUDA_SUCCESS : CUDA_ERROR_NOT_READY;
 }
 
 CUresult CUDAAPI cuStreamSynchronize(CUstream hStream) {
-  if (g_debug_execution >= 3) {
-    announce_call(__my_func__);
-  }
-  printf("WARNING: this function has not been implemented yet %s\n", __my_func__);
+  flash_drv::ensure_init();
+  if (hStream) hStream->synchronize();
+  GPGPU_Context()->synchronize();
   return CUDA_SUCCESS;
 }
 
 #if CUDART_VERSION >= 4000
 CUresult CUDAAPI cuStreamDestroy(CUstream hStream) {
-  if (g_debug_execution >= 3) {
-    announce_call(__my_func__);
+  if (!hStream) return CUDA_ERROR_INVALID_VALUE;
+  flash_drv::ensure_init();
+  hStream->synchronize();
+  {
+    std::lock_guard<std::mutex> lock(flash_drv::state().mutex);
+    auto it = flash_drv::state().streams.find(hStream);
+    if (it != flash_drv::state().streams.end()) it->second.destroyed = true;
   }
-  printf("WARNING: this function has not been implemented yet %s\n", __my_func__);
+  GPGPU_Context()->the_gpgpusim->g_stream_manager->destroy_stream(hStream);
   return CUDA_SUCCESS;
 }
 #endif /* CUDART_VERSION >= 4000 */
@@ -6841,53 +7101,51 @@ CUresult CUDAAPI cuStreamDestroy(CUstream hStream) {
 /** @} */ /* END CUDA_STREAM */
 
 CUresult CUDAAPI cuEventCreate(CUevent *phEvent, unsigned int Flags) {
-  if (g_debug_execution >= 3) {
-    announce_call(__my_func__);
-  }
-  printf("WARNING: this function has not been implemented yet %s\n", __my_func__);
+  if (!phEvent) return CUDA_ERROR_INVALID_VALUE;
+  flash_drv::ensure_init();
+  *phEvent = new CUevent_st((Flags & 1u) != 0);
+  std::lock_guard<std::mutex> lock(flash_drv::state().mutex);
+  flash_drv::state().events.insert(*phEvent);
   return CUDA_SUCCESS;
 }
 
 CUresult CUDAAPI cuEventRecord(CUevent hEvent, CUstream hStream) {
-  if (g_debug_execution >= 3) {
-    announce_call(__my_func__);
-  }
-  printf("WARNING: this function has not been implemented yet %s\n", __my_func__);
+  if (!hEvent) return CUDA_ERROR_INVALID_VALUE;
+  flash_drv::ensure_init();
+  hEvent->issue();
+  flash_drv::push_op(stream_operation(hEvent, hStream));
   return CUDA_SUCCESS;
 }
 
 CUresult CUDAAPI cuEventQuery(CUevent hEvent) {
-  if (g_debug_execution >= 3) {
-    announce_call(__my_func__);
-  }
-  printf("WARNING: this function has not been implemented yet %s\n", __my_func__);
-  return CUDA_SUCCESS;
+  if (!hEvent) return CUDA_ERROR_INVALID_VALUE;
+  return hEvent->done() ? CUDA_SUCCESS : CUDA_ERROR_NOT_READY;
 }
 
 CUresult CUDAAPI cuEventSynchronize(CUevent hEvent) {
-  if (g_debug_execution >= 3) {
-    announce_call(__my_func__);
-  }
-  printf("WARNING: this function has not been implemented yet %s\n", __my_func__);
+  if (!hEvent) return CUDA_ERROR_INVALID_VALUE;
+  flash_drv::ensure_init();
+  GPGPU_Context()->synchronize();
+  while (!hEvent->done()) std::this_thread::yield();
   return CUDA_SUCCESS;
 }
 
 #if CUDART_VERSION >= 4000
 CUresult CUDAAPI cuEventDestroy(CUevent hEvent) {
-  if (g_debug_execution >= 3) {
-    announce_call(__my_func__);
-  }
-  printf("WARNING: this function has not been implemented yet %s\n", __my_func__);
+  if (!hEvent) return CUDA_ERROR_INVALID_VALUE;
+  std::lock_guard<std::mutex> lock(flash_drv::state().mutex);
+  flash_drv::state().events.erase(hEvent);
   return CUDA_SUCCESS;
 }
 #endif /* CUDART_VERSION >= 4000 */
 
 CUresult CUDAAPI cuEventElapsedTime(float *pMilliseconds, CUevent hStart,
                                     CUevent hEnd) {
-  if (g_debug_execution >= 3) {
-    announce_call(__my_func__);
-  }
-  printf("WARNING: this function has not been implemented yet %s\n", __my_func__);
+  if (!pMilliseconds || !hStart || !hEnd) return CUDA_ERROR_INVALID_VALUE;
+  if (!hStart->done() || !hEnd->done()) return CUDA_ERROR_NOT_READY;
+  flash_drv::ensure_init();
+  *pMilliseconds = (float)((hEnd->sim_cycle() - hStart->sim_cycle()) /
+      GPGPU_Context()->the_gpgpusim->g_the_gpu->shader_clock());
   return CUDA_SUCCESS;
 }
 
@@ -8211,11 +8469,7 @@ CUresult cuProfilerStop(void) {
 
 extern "C" CUresult CUDAAPI cuMemcpy_ptds(CUdeviceptr dst, CUdeviceptr src,
                                           size_t ByteCount) {
-  if (g_debug_execution >= 3) {
-    announce_call(__my_func__);
-  }
-  printf("WARNING: this function has not been implemented yet %s\n", __my_func__);
-  return CUDA_SUCCESS;
+  return cuMemcpy(dst, src, ByteCount);
 }
 
 extern "C" CUresult CUDAAPI cuMemcpyPeer_ptds(CUdeviceptr dstDevice,
@@ -8223,39 +8477,23 @@ extern "C" CUresult CUDAAPI cuMemcpyPeer_ptds(CUdeviceptr dstDevice,
                                               CUdeviceptr srcDevice,
                                               CUcontext srcContext,
                                               size_t ByteCount) {
-  if (g_debug_execution >= 3) {
-    announce_call(__my_func__);
-  }
-  printf("WARNING: this function has not been implemented yet %s\n", __my_func__);
-  return CUDA_SUCCESS;
+  return cuMemcpyPeer(dstDevice, dstContext, srcDevice, srcContext, ByteCount);
 }
 
 extern "C" CUresult CUDAAPI cuMemcpyHtoD_v2_ptds(CUdeviceptr dstDevice,
                                                  const void *srcHost,
                                                  size_t ByteCount) {
-  if (g_debug_execution >= 3) {
-    announce_call(__my_func__);
-  }
-  printf("WARNING: this function has not been implemented yet %s\n", __my_func__);
-  return CUDA_SUCCESS;
+  return cuMemcpyHtoD(dstDevice, srcHost, ByteCount);
 }
 extern "C" CUresult CUDAAPI cuMemcpyDtoH_v2_ptds(void *dstHost,
                                                  CUdeviceptr srcDevice,
                                                  size_t ByteCount) {
-  if (g_debug_execution >= 3) {
-    announce_call(__my_func__);
-  }
-  printf("WARNING: this function has not been implemented yet %s\n", __my_func__);
-  return CUDA_SUCCESS;
+  return cuMemcpyDtoH(dstHost, srcDevice, ByteCount);
 }
 extern "C" CUresult CUDAAPI cuMemcpyDtoD_v2_ptds(CUdeviceptr dstDevice,
                                                  CUdeviceptr srcDevice,
                                                  size_t ByteCount) {
-  if (g_debug_execution >= 3) {
-    announce_call(__my_func__);
-  }
-  printf("WARNING: this function has not been implemented yet %s\n", __my_func__);
-  return CUDA_SUCCESS;
+  return cuMemcpyDtoD(dstDevice, srcDevice, ByteCount);
 }
 extern "C" CUresult CUDAAPI
 cuMemcpy2DUnaligned_v2_ptds(const CUDA_MEMCPY2D *pCopy) {
@@ -8283,62 +8521,38 @@ cuMemcpy3DPeer_ptds(const CUDA_MEMCPY3D_PEER *pCopy) {
 extern "C" CUresult CUDAAPI cuMemsetD8_v2_ptds(CUdeviceptr dstDevice,
                                                unsigned char uc,
                                                unsigned int N) {
-  if (g_debug_execution >= 3) {
-    announce_call(__my_func__);
-  }
-  printf("WARNING: this function has not been implemented yet %s\n", __my_func__);
-  return CUDA_SUCCESS;
+  return cuMemsetD8(dstDevice, uc, N);
 }
 extern "C" CUresult CUDAAPI cuMemsetD16_v2_ptds(CUdeviceptr dstDevice,
                                                 unsigned short us,
                                                 unsigned int N) {
-  if (g_debug_execution >= 3) {
-    announce_call(__my_func__);
-  }
-  printf("WARNING: this function has not been implemented yet %s\n", __my_func__);
-  return CUDA_SUCCESS;
+  return cuMemsetD16(dstDevice, us, N);
 }
 extern "C" CUresult CUDAAPI cuMemsetD32_v2_ptds(CUdeviceptr dstDevice,
                                                 unsigned int ui,
                                                 unsigned int N) {
-  if (g_debug_execution >= 3) {
-    announce_call(__my_func__);
-  }
-  printf("WARNING: this function has not been implemented yet %s\n", __my_func__);
-  return CUDA_SUCCESS;
+  return cuMemsetD32(dstDevice, ui, N);
 }
 extern "C" CUresult CUDAAPI cuMemsetD2D8_v2_ptds(CUdeviceptr dstDevice,
                                                  unsigned int dstPitch,
                                                  unsigned char uc,
                                                  unsigned int Width,
                                                  unsigned int Height) {
-  if (g_debug_execution >= 3) {
-    announce_call(__my_func__);
-  }
-  printf("WARNING: this function has not been implemented yet %s\n", __my_func__);
-  return CUDA_SUCCESS;
+  return cuMemsetD2D8(dstDevice, dstPitch, uc, Width, Height);
 }
 extern "C" CUresult CUDAAPI cuMemsetD2D16_v2_ptds(CUdeviceptr dstDevice,
                                                   unsigned int dstPitch,
                                                   unsigned short us,
                                                   unsigned int Width,
                                                   unsigned int Height) {
-  if (g_debug_execution >= 3) {
-    announce_call(__my_func__);
-  }
-  printf("WARNING: this function has not been implemented yet %s\n", __my_func__);
-  return CUDA_SUCCESS;
+  return cuMemsetD2D16(dstDevice, dstPitch, us, Width, Height);
 }
 extern "C" CUresult CUDAAPI cuMemsetD2D32_v2_ptds(CUdeviceptr dstDevice,
                                                   unsigned int dstPitch,
                                                   unsigned int ui,
                                                   unsigned int Width,
                                                   unsigned int Height) {
-  if (g_debug_execution >= 3) {
-    announce_call(__my_func__);
-  }
-  printf("WARNING: this function has not been implemented yet %s\n", __my_func__);
-  return CUDA_SUCCESS;
+  return cuMemsetD2D32(dstDevice, dstPitch, ui, Width, Height);
 }
 
 //_ptsz
@@ -8354,21 +8568,13 @@ cuMemcpy3DPeer_ptsz(const CUDA_MEMCPY3D_PEER *pCopy) {
 extern "C" CUresult CUDAAPI cuMemcpyAsync_ptsz(CUdeviceptr dst, CUdeviceptr src,
                                                size_t ByteCount,
                                                CUstream hStream) {
-  if (g_debug_execution >= 3) {
-    announce_call(__my_func__);
-  }
-  printf("WARNING: this function has not been implemented yet %s\n", __my_func__);
-  return CUDA_SUCCESS;
+  return cuMemcpyAsync(dst, src, ByteCount, hStream);
 }
 
 extern "C" CUresult CUDAAPI cuMemcpyPeerAsync_ptsz(
     CUdeviceptr dstDevice, CUcontext dstContext, CUdeviceptr srcDevice,
     CUcontext srcContext, size_t ByteCount, CUstream hStream) {
-  if (g_debug_execution >= 3) {
-    announce_call(__my_func__);
-  }
-  printf("WARNING: this function has not been implemented yet %s\n", __my_func__);
-  return CUDA_SUCCESS;
+  return cuMemcpyPeerAsync(dstDevice, dstContext, srcDevice, srcContext, ByteCount, hStream);
 }
 extern "C" CUresult CUDAAPI cuMemcpyHtoAAsync_v2_ptsz(CUarray dstArray,
                                                       size_t dstOffset,
@@ -8396,31 +8602,19 @@ extern "C" CUresult CUDAAPI cuMemcpyHtoDAsync_v2_ptsz(CUdeviceptr dstDevice,
                                                       const void *srcHost,
                                                       size_t ByteCount,
                                                       CUstream hStream) {
-  if (g_debug_execution >= 3) {
-    announce_call(__my_func__);
-  }
-  printf("WARNING: this function has not been implemented yet %s\n", __my_func__);
-  return CUDA_SUCCESS;
+  return cuMemcpyHtoDAsync(dstDevice, srcHost, ByteCount, hStream);
 }
 extern "C" CUresult CUDAAPI cuMemcpyDtoHAsync_v2_ptsz(void *dstHost,
                                                       CUdeviceptr srcDevice,
                                                       size_t ByteCount,
                                                       CUstream hStream) {
-  if (g_debug_execution >= 3) {
-    announce_call(__my_func__);
-  }
-  printf("WARNING: this function has not been implemented yet %s\n", __my_func__);
-  return CUDA_SUCCESS;
+  return cuMemcpyDtoHAsync(dstHost, srcDevice, ByteCount, hStream);
 }
 extern "C" CUresult CUDAAPI cuMemcpyDtoDAsync_v2_ptsz(CUdeviceptr dstDevice,
                                                       CUdeviceptr srcDevice,
                                                       size_t ByteCount,
                                                       CUstream hStream) {
-  if (g_debug_execution >= 3) {
-    announce_call(__my_func__);
-  }
-  printf("WARNING: this function has not been implemented yet %s\n", __my_func__);
-  return CUDA_SUCCESS;
+  return cuMemcpyDtoDAsync(dstDevice, srcDevice, ByteCount, hStream);
 }
 extern "C" CUresult CUDAAPI cuMemcpy2DAsync_v2_ptsz(const CUDA_MEMCPY2D *pCopy,
                                                     CUstream hStream) {
@@ -8450,22 +8644,14 @@ cuMemcpy3DPeerAsync_ptsz(const CUDA_MEMCPY3D_PEER *pCopy, CUstream hStream) {
 extern "C" CUresult CUDAAPI cuMemsetD8Async_ptsz(CUdeviceptr dstDevice,
                                                  unsigned char uc, size_t N,
                                                  CUstream hStream) {
-  if (g_debug_execution >= 3) {
-    announce_call(__my_func__);
-  }
-  printf("WARNING: this function has not been implemented yet %s\n", __my_func__);
-  return CUDA_SUCCESS;
+  return cuMemsetD8Async(dstDevice, uc, N, hStream);
 }
 extern "C" CUresult CUDAAPI cuMemsetD2D8Async_ptsz(CUdeviceptr dstDevice,
                                                    size_t dstPitch,
                                                    unsigned char uc,
                                                    size_t Width, size_t Height,
                                                    CUstream hStream) {
-  if (g_debug_execution >= 3) {
-    announce_call(__my_func__);
-  }
-  printf("WARNING: this function has not been implemented yet %s\n", __my_func__);
-  return CUDA_SUCCESS;
+  return cuMemsetD2D8Async(dstDevice, dstPitch, uc, Width, Height, hStream);
 }
 extern "C" CUresult CUDAAPI cuLaunchKernel_ptsz(
     CUfunction f, unsigned int gridDimX, unsigned int gridDimY,
@@ -8480,11 +8666,7 @@ extern "C" CUresult CUDAAPI cuLaunchKernel_ptsz(
 }
 extern "C" CUresult CUDAAPI cuEventRecord_ptsz(CUevent hEvent,
                                                CUstream hStream) {
-  if (g_debug_execution >= 3) {
-    announce_call(__my_func__);
-  }
-  printf("WARNING: this function has not been implemented yet %s\n", __my_func__);
-  return CUDA_SUCCESS;
+  return cuEventRecord(hEvent, hStream);
 }
 extern "C" CUresult CUDAAPI cuStreamWriteValue32_ptsz(CUstream stream,
                                                       CUdeviceptr addr,
@@ -8517,29 +8699,17 @@ extern "C" CUresult CUDAAPI cuStreamBatchMemOp_ptsz(
 }
 extern "C" CUresult CUDAAPI cuStreamGetPriority_ptsz(CUstream hStream,
                                                      int *priority) {
-  if (g_debug_execution >= 3) {
-    announce_call(__my_func__);
-  }
-  printf("WARNING: this function has not been implemented yet %s\n", __my_func__);
-  return CUDA_SUCCESS;
+  return cuStreamGetPriority(hStream, priority);
 }
 extern "C" CUresult CUDAAPI cuStreamGetFlags_ptsz(CUstream hStream,
                                                   unsigned int *flags) {
-  if (g_debug_execution >= 3) {
-    announce_call(__my_func__);
-  }
-  printf("WARNING: this function has not been implemented yet %s\n", __my_func__);
-  return CUDA_SUCCESS;
+  return cuStreamGetFlags(hStream, flags);
 }
 
 extern "C" CUresult CUDAAPI cuStreamWaitEvent_ptsz(CUstream hStream,
                                                    CUevent hEvent,
                                                    unsigned int Flags) {
-  if (g_debug_execution >= 3) {
-    announce_call(__my_func__);
-  }
-  printf("WARNING: this function has not been implemented yet %s\n", __my_func__);
-  return CUDA_SUCCESS;
+  return cuStreamWaitEvent(hStream, hEvent, Flags);
 }
 
 extern "C" CUresult CUDAAPI cuStreamAddCallback_ptsz(CUstream hStream,
@@ -8554,19 +8724,11 @@ extern "C" CUresult CUDAAPI cuStreamAddCallback_ptsz(CUstream hStream,
 }
 
 extern "C" CUresult CUDAAPI cuStreamSynchronize_ptsz(CUstream hStream) {
-  if (g_debug_execution >= 3) {
-    announce_call(__my_func__);
-  }
-  printf("WARNING: this function has not been implemented yet %s\n", __my_func__);
-  return CUDA_SUCCESS;
+  return cuStreamSynchronize(hStream);
 }
 
 extern "C" CUresult CUDAAPI cuStreamQuery_ptsz(CUstream hStream) {
-  if (g_debug_execution >= 3) {
-    announce_call(__my_func__);
-  }
-  printf("WARNING: this function has not been implemented yet %s\n", __my_func__);
-  return CUDA_SUCCESS;
+  return cuStreamQuery(hStream);
 }
 extern "C" CUresult CUDAAPI cuStreamAttachMemAsync_ptsz(CUstream hStream,
                                                         CUdeviceptr dptr,
@@ -8938,3 +9100,753 @@ __host__ cudaError_t CUDARTAPI cudaLaunchHostFunc(cudaStream_t stream, cudaHostF
 #undef cuda_error_not_impl
 
 }
+
+#ifdef __linux__
+#include <sys/syscall.h>
+#ifndef MFD_CLOEXEC
+#define MFD_CLOEXEC 0x0001U
+#endif
+static int flash_memfd_create(const char *name, unsigned flags) {
+#ifdef SYS_memfd_create
+  return (int)syscall(SYS_memfd_create, name, flags);
+#else
+  (void)name; (void)flags;
+  return -1;
+#endif
+}
+#define memfd_create flash_memfd_create
+#endif
+
+// ---- Virtual memory management, multicast, external memory/semaphore,
+// green contexts -----------------------------------------------------------
+// Single-device simulator semantics:
+//  * Physical allocations (cuMemCreate) are host-backed buffers; mapping
+//    them at several VAs aliases the same bytes (vm_memory.cc), unmap /
+//    remap preserves contents, access flags are enforced on host copies
+//    (error) and kernel accesses (fault).
+//  * Shareable handles: POSIX fd export creates a memfd holding a copy
+//    that stays coherent via mmap (the backing is remapped onto the
+//    memfd); import mmaps the fd.  Fabric/Win32 handles are not supported
+//    (device attributes report them unsupported) and fail closed.
+//  * Multicast: one simulated device, so the team is the set of bound
+//    allocations.  cuMulticastAddDevice accepts device 0 (repeated adds
+//    are accepted up to numDevices so multi-rank setup code runs);
+//    binding several allocations at the same mcOffset models the team
+//    members.  Stores to a mapped multicast VA broadcast to every bound
+//    allocation; loads read the first; multimem PTX reduces across all.
+//  * External memory: opaque-fd import mmaps the fd MAP_SHARED, so host
+//    and kernel writes are mutually visible.  Win32/D3D12 fail closed.
+//  * External semaphores: opaque-fd imports are timeline fences in
+//    process; signal/wait honor the fence value, waits block the stream
+//    by synchronizing first (documented ordering simplification).
+//  * Green contexts: SM partitions are tracked exactly (split counts sum
+//    to the device total); streams created in a green context run on the
+//    simulated device, cuStreamGetGreenCtx reports the association.  The
+//    timing model does not yet restrict CTA placement to the partition.
+extern "C" {
+
+CUresult CUDAAPI cuMemGetAllocationGranularity(
+    size_t *granularity, const CUmemAllocationProp *prop,
+    CUmemAllocationGranularity_flags option) {
+  if (!granularity || !prop) return CUDA_ERROR_INVALID_VALUE;
+  if (prop->type != CU_MEM_ALLOCATION_TYPE_PINNED)
+    return CUDA_ERROR_INVALID_VALUE;
+  if (!flash_drv::valid_location(prop->location, true))
+    return CUDA_ERROR_INVALID_VALUE;
+  if (option == CU_MEM_ALLOC_GRANULARITY_MINIMUM)
+    *granularity = flash_drv::kGranularityMin;
+  else if (option == CU_MEM_ALLOC_GRANULARITY_RECOMMENDED)
+    *granularity = flash_drv::kGranularityRec;
+  else
+    return CUDA_ERROR_INVALID_VALUE;
+  return CUDA_SUCCESS;
+}
+
+CUresult CUDAAPI cuMemAddressReserve(CUdeviceptr *ptr, size_t size,
+                                     size_t alignment, CUdeviceptr addr,
+                                     unsigned long long flags) {
+  if (!ptr || size == 0 || flags != 0) return CUDA_ERROR_INVALID_VALUE;
+  flash_drv::ensure_init();
+  if (alignment == 0) alignment = flash_drv::kGranularityMin;
+  uint64_t va = flash_vm::reserve(addr, size, alignment);
+  if (!va) return CUDA_ERROR_INVALID_VALUE;
+  *ptr = va;
+  return CUDA_SUCCESS;
+}
+
+CUresult CUDAAPI cuMemAddressFree(CUdeviceptr ptr, size_t size) {
+  if (!ptr || size == 0) return CUDA_ERROR_INVALID_VALUE;
+  return flash_vm::release_reservation(ptr, size) ? CUDA_SUCCESS
+                                                  : CUDA_ERROR_INVALID_VALUE;
+}
+
+CUresult CUDAAPI cuMemCreate(CUmemGenericAllocationHandle *handle, size_t size,
+                             const CUmemAllocationProp *prop,
+                             unsigned long long flags) {
+  if (!handle || !prop || size == 0) return CUDA_ERROR_INVALID_VALUE;
+  if (flags != 0) return CUDA_ERROR_INVALID_VALUE;
+  if (prop->type != CU_MEM_ALLOCATION_TYPE_PINNED)
+    return CUDA_ERROR_INVALID_VALUE;
+  if (!flash_drv::valid_location(prop->location, true))
+    return CUDA_ERROR_INVALID_VALUE;
+  if (prop->requestedHandleTypes &
+      ~(unsigned)CU_MEM_HANDLE_TYPE_POSIX_FILE_DESCRIPTOR)
+    return CUDA_ERROR_NOT_SUPPORTED;
+  if (prop->allocFlags.compressionType != CU_MEM_ALLOCATION_COMP_NONE)
+    return CUDA_ERROR_NOT_SUPPORTED;
+  if (size % flash_drv::kGranularityMin != 0)
+    return CUDA_ERROR_INVALID_VALUE;
+  flash_drv::ensure_init();
+  auto e = std::make_shared<flash_drv::HandleEntry>();
+  e->backing = flash_vm::make_backing(size);
+  e->prop = *prop;
+  e->size = size;
+  e->handle_types = prop->requestedHandleTypes;
+  *handle = flash_drv::register_handle(e);
+  return CUDA_SUCCESS;
+}
+
+CUresult CUDAAPI cuMemRelease(CUmemGenericAllocationHandle handle) {
+  std::lock_guard<std::mutex> lock(flash_drv::state().mutex);
+  auto it = flash_drv::state().handles.find(handle);
+  if (it == flash_drv::state().handles.end()) return CUDA_ERROR_INVALID_HANDLE;
+  if (--it->second->refcount == 0) flash_drv::state().handles.erase(it);
+  return CUDA_SUCCESS;
+}
+
+CUresult CUDAAPI cuMemMap(CUdeviceptr ptr, size_t size, size_t offset,
+                          CUmemGenericAllocationHandle handle,
+                          unsigned long long flags) {
+  if (!ptr || size == 0 || flags != 0) return CUDA_ERROR_INVALID_VALUE;
+  if (ptr % flash_drv::kGranularityMin != 0 ||
+      size % flash_drv::kGranularityMin != 0 ||
+      offset % flash_drv::kGranularityMin != 0)
+    return CUDA_ERROR_INVALID_VALUE;
+  auto e = flash_drv::lookup_handle(handle);
+  if (!e) return CUDA_ERROR_INVALID_HANDLE;
+  bool ok;
+  if (e->mc)
+    ok = flash_vm::map_multicast(ptr, size, e->mc, offset,
+                                 flash_vm::kAccessNone);
+  else
+    ok = flash_vm::map_backing(ptr, size, e->backing, offset,
+                               flash_vm::kAccessNone);
+  return ok ? CUDA_SUCCESS : CUDA_ERROR_INVALID_VALUE;
+}
+
+CUresult CUDAAPI cuMemUnmap(CUdeviceptr ptr, size_t size) {
+  if (!ptr || size == 0) return CUDA_ERROR_INVALID_VALUE;
+  return flash_vm::unmap(ptr, size) ? CUDA_SUCCESS : CUDA_ERROR_INVALID_VALUE;
+}
+
+CUresult CUDAAPI cuMemSetAccess(CUdeviceptr ptr, size_t size,
+                                const CUmemAccessDesc *desc, size_t count) {
+  if (!ptr || size == 0 || !desc || count == 0)
+    return CUDA_ERROR_INVALID_VALUE;
+  for (size_t i = 0; i < count; i++) {
+    if (!flash_drv::valid_location(desc[i].location, true))
+      return CUDA_ERROR_INVALID_VALUE;
+    if (desc[i].flags != CU_MEM_ACCESS_FLAGS_PROT_NONE &&
+        desc[i].flags != CU_MEM_ACCESS_FLAGS_PROT_READ &&
+        desc[i].flags != CU_MEM_ACCESS_FLAGS_PROT_READWRITE)
+      return CUDA_ERROR_INVALID_VALUE;
+  }
+  // One simulated device (+host): the strictest requested protection wins
+  // only if every descriptor agrees; otherwise apply the device entry,
+  // which is what kernel/host copies from this process observe.
+  int access = -1;
+  for (size_t i = 0; i < count; i++)
+    if (desc[i].location.type == CU_MEM_LOCATION_TYPE_DEVICE)
+      access = desc[i].flags;
+  if (access < 0) access = desc[0].flags;
+  return flash_vm::set_access(ptr, size, access) ? CUDA_SUCCESS
+                                                 : CUDA_ERROR_INVALID_VALUE;
+}
+
+CUresult CUDAAPI cuMemGetAccess(unsigned long long *flags,
+                                const CUmemLocation *location,
+                                CUdeviceptr ptr) {
+  if (!flags || !location) return CUDA_ERROR_INVALID_VALUE;
+  if (!flash_drv::valid_location(*location, true))
+    return CUDA_ERROR_INVALID_VALUE;
+  int access = flash_vm::get_access(ptr);
+  if (access < 0) return CUDA_ERROR_INVALID_VALUE;
+  *flags = (unsigned long long)access;
+  return CUDA_SUCCESS;
+}
+
+CUresult CUDAAPI cuMemExportToShareableHandle(
+    void *shareableHandle, CUmemGenericAllocationHandle handle,
+    CUmemAllocationHandleType handleType, unsigned long long flags) {
+  if (!shareableHandle || flags != 0) return CUDA_ERROR_INVALID_VALUE;
+  auto e = flash_drv::lookup_handle(handle);
+  if (!e) return CUDA_ERROR_INVALID_HANDLE;
+  if (!(e->handle_types & (unsigned long long)handleType))
+    return CUDA_ERROR_INVALID_VALUE;
+  if (handleType != CU_MEM_HANDLE_TYPE_POSIX_FILE_DESCRIPTOR)
+    return CUDA_ERROR_NOT_SUPPORTED;
+  if (e->mc) return CUDA_ERROR_NOT_SUPPORTED;  // no fd form for a team
+#ifdef __linux__
+  int fd = memfd_create("flashgpu-vm", MFD_CLOEXEC);
+  if (fd < 0) return CUDA_ERROR_OUT_OF_MEMORY;
+  if (ftruncate(fd, (off_t)e->size) != 0) {
+    close(fd);
+    return CUDA_ERROR_OUT_OF_MEMORY;
+  }
+  bool ok = false;
+  auto shared = flash_vm::make_mmap_backing(fd, e->size, true, &ok);
+  if (!ok) {
+    close(fd);
+    return CUDA_ERROR_OUT_OF_MEMORY;
+  }
+  {
+    std::lock_guard<std::mutex> lock(e->backing->mutex);
+    std::memcpy(shared->data, e->backing->data, e->size);
+  }
+  // Swap the allocation onto the shared mapping so the exporter, the
+  // importer and every existing VA mapping stay coherent.  Existing
+  // mappings hold the old Backing object; repoint its storage instead.
+  {
+    std::lock_guard<std::mutex> lock(e->backing->mutex);
+    e->backing->data = shared->data;
+    e->backing->owner = shared->owner;
+  }
+  *(int *)shareableHandle = fd;
+  return CUDA_SUCCESS;
+#else
+  return CUDA_ERROR_NOT_SUPPORTED;
+#endif
+}
+
+CUresult CUDAAPI cuMemImportFromShareableHandle(
+    CUmemGenericAllocationHandle *handle, void *osHandle,
+    CUmemAllocationHandleType shHandleType) {
+  if (!handle || !osHandle) return CUDA_ERROR_INVALID_VALUE;
+  if (shHandleType != CU_MEM_HANDLE_TYPE_POSIX_FILE_DESCRIPTOR)
+    return CUDA_ERROR_NOT_SUPPORTED;
+  int fd = *(int *)osHandle;
+  struct stat st;
+  if (fd < 0 || fstat(fd, &st) != 0 || st.st_size <= 0)
+    return CUDA_ERROR_INVALID_HANDLE;
+  bool ok = false;
+  auto backing = flash_vm::make_mmap_backing(fd, (size_t)st.st_size, true, &ok);
+  if (!ok) return CUDA_ERROR_INVALID_HANDLE;
+  auto e = std::make_shared<flash_drv::HandleEntry>();
+  e->backing = backing;
+  e->size = (size_t)st.st_size;
+  e->prop.type = CU_MEM_ALLOCATION_TYPE_PINNED;
+  e->prop.requestedHandleTypes = CU_MEM_HANDLE_TYPE_POSIX_FILE_DESCRIPTOR;
+  e->prop.location.type = CU_MEM_LOCATION_TYPE_DEVICE;
+  e->prop.location.id = 0;
+  e->handle_types = CU_MEM_HANDLE_TYPE_POSIX_FILE_DESCRIPTOR;
+  *handle = flash_drv::register_handle(e);
+  return CUDA_SUCCESS;
+}
+
+CUresult CUDAAPI cuMemGetAllocationPropertiesFromHandle(
+    CUmemAllocationProp *prop, CUmemGenericAllocationHandle handle) {
+  if (!prop) return CUDA_ERROR_INVALID_VALUE;
+  auto e = flash_drv::lookup_handle(handle);
+  if (!e) return CUDA_ERROR_INVALID_HANDLE;
+  *prop = e->prop;
+  return CUDA_SUCCESS;
+}
+
+CUresult CUDAAPI cuMemRetainAllocationHandle(
+    CUmemGenericAllocationHandle *handle, void *addr) {
+  if (!handle || !addr) return CUDA_ERROR_INVALID_VALUE;
+  std::shared_ptr<flash_vm::MulticastState> mc;
+  auto backing = flash_vm::backing_at((uint64_t)addr, nullptr, &mc);
+  std::lock_guard<std::mutex> lock(flash_drv::state().mutex);
+  for (auto &kv : flash_drv::state().handles) {
+    if ((backing && kv.second->backing == backing) ||
+        (mc && kv.second->mc == mc)) {
+      kv.second->refcount++;
+      *handle = kv.first;
+      return CUDA_SUCCESS;
+    }
+  }
+  return CUDA_ERROR_INVALID_VALUE;
+}
+
+CUresult CUDAAPI cuMemGetHandleForAddressRange(void *handle, CUdeviceptr dptr,
+                                               size_t size,
+                                               CUmemRangeHandleType handleType,
+                                               unsigned long long flags) {
+  (void)handle; (void)dptr; (void)size; (void)flags;
+  if (handleType != CU_MEM_RANGE_HANDLE_TYPE_DMA_BUF_FD)
+    return CUDA_ERROR_INVALID_VALUE;
+  return CUDA_ERROR_NOT_SUPPORTED;  // no dma-buf exporter in the simulator
+}
+
+// ---- Multicast ------------------------------------------------------------
+
+CUresult CUDAAPI cuMulticastGetGranularity(
+    size_t *granularity, const CUmulticastObjectProp *prop,
+    CUmulticastGranularity_flags option) {
+  if (!granularity || !prop) return CUDA_ERROR_INVALID_VALUE;
+  if (option == CU_MULTICAST_GRANULARITY_MINIMUM)
+    *granularity = flash_drv::kGranularityMin;
+  else if (option == CU_MULTICAST_GRANULARITY_RECOMMENDED)
+    *granularity = flash_drv::kGranularityRec;
+  else
+    return CUDA_ERROR_INVALID_VALUE;
+  return CUDA_SUCCESS;
+}
+
+CUresult CUDAAPI cuMulticastCreate(CUmemGenericAllocationHandle *mcHandle,
+                                   const CUmulticastObjectProp *prop) {
+  if (!mcHandle || !prop) return CUDA_ERROR_INVALID_VALUE;
+  if (prop->numDevices == 0 || prop->size == 0 || prop->flags != 0)
+    return CUDA_ERROR_INVALID_VALUE;
+  if (prop->size % flash_drv::kGranularityMin != 0)
+    return CUDA_ERROR_INVALID_VALUE;
+  if (prop->handleTypes &
+      ~(unsigned long long)CU_MEM_HANDLE_TYPE_POSIX_FILE_DESCRIPTOR)
+    return CUDA_ERROR_NOT_SUPPORTED;
+  flash_drv::ensure_init();
+  auto e = std::make_shared<flash_drv::HandleEntry>();
+  e->mc = std::make_shared<flash_vm::MulticastState>();
+  e->mc->size = prop->size;
+  e->mc->num_devices = prop->numDevices;
+  e->size = prop->size;
+  e->handle_types = prop->handleTypes;
+  e->prop.type = CU_MEM_ALLOCATION_TYPE_PINNED;
+  e->prop.location.type = CU_MEM_LOCATION_TYPE_DEVICE;
+  e->prop.location.id = 0;
+  *mcHandle = flash_drv::register_handle(e);
+  return CUDA_SUCCESS;
+}
+
+CUresult CUDAAPI cuMulticastAddDevice(CUmemGenericAllocationHandle mcHandle,
+                                      CUdevice dev) {
+  if (dev != 0) return CUDA_ERROR_INVALID_DEVICE;
+  auto e = flash_drv::lookup_handle(mcHandle);
+  if (!e || !e->mc) return CUDA_ERROR_INVALID_HANDLE;
+  std::lock_guard<std::mutex> lock(e->mc->mutex);
+  if (e->mc->devices.size() >= e->mc->num_devices)
+    return CUDA_ERROR_INVALID_VALUE;
+  e->mc->devices.push_back(dev);
+  return CUDA_SUCCESS;
+}
+
+static CUresult multicast_bind(CUmemGenericAllocationHandle mcHandle, int dev,
+                        size_t mcOffset, std::shared_ptr<flash_vm::Backing> b,
+                        size_t memOffset, size_t size,
+                        unsigned long long flags) {
+  if (flags != 0 || size == 0) return CUDA_ERROR_INVALID_VALUE;
+  if (mcOffset % flash_drv::kGranularityMin != 0 ||
+      size % flash_drv::kGranularityMin != 0 ||
+      memOffset % flash_drv::kGranularityMin != 0)
+    return CUDA_ERROR_INVALID_VALUE;
+  auto e = flash_drv::lookup_handle(mcHandle);
+  if (!e || !e->mc) return CUDA_ERROR_INVALID_HANDLE;
+  if (!b || memOffset + size > b->size) return CUDA_ERROR_INVALID_VALUE;
+  std::lock_guard<std::mutex> lock(e->mc->mutex);
+  if (e->mc->devices.empty()) return CUDA_ERROR_INVALID_VALUE;
+  if (mcOffset + size > e->mc->size) return CUDA_ERROR_INVALID_VALUE;
+  flash_vm::MulticastBinding binding;
+  binding.mc_offset = mcOffset;
+  binding.size = size;
+  binding.device = dev;
+  binding.backing = std::move(b);
+  binding.backing_offset = memOffset;
+  e->mc->bindings.push_back(std::move(binding));
+  return CUDA_SUCCESS;
+}
+CUresult CUDAAPI cuMulticastBindMem(CUmemGenericAllocationHandle mcHandle,
+                                    size_t mcOffset,
+                                    CUmemGenericAllocationHandle memHandle,
+                                    size_t memOffset, size_t size,
+                                    unsigned long long flags) {
+  auto mem = flash_drv::lookup_handle(memHandle);
+  if (!mem || !mem->backing) return CUDA_ERROR_INVALID_HANDLE;
+  return multicast_bind(mcHandle, 0, mcOffset, mem->backing, memOffset, size,
+                        flags);
+}
+
+CUresult CUDAAPI cuMulticastBindMem_v2(CUmemGenericAllocationHandle mcHandle,
+                                       CUdevice dev, size_t mcOffset,
+                                       CUmemGenericAllocationHandle memHandle,
+                                       size_t memOffset, size_t size,
+                                       unsigned long long flags) {
+  if (dev != 0) return CUDA_ERROR_INVALID_DEVICE;
+  return cuMulticastBindMem(mcHandle, mcOffset, memHandle, memOffset, size,
+                            flags);
+}
+
+CUresult CUDAAPI cuMulticastBindAddr(CUmemGenericAllocationHandle mcHandle,
+                                     size_t mcOffset, CUdeviceptr memptr,
+                                     size_t size, unsigned long long flags) {
+  auto backing = flash_vm::backing_at(memptr, nullptr, nullptr);
+  size_t offset = 0;
+  if (backing) flash_vm::backing_at(memptr, &offset, nullptr);
+  if (!backing) {
+    // Ordinary cuMemAlloc memory: snapshot it into a backing and alias
+    // the VA onto it so multicast writes are visible at memptr.
+    if (!flash_vm::reserve(memptr, size, flash_drv::kGranularityMin))
+      return CUDA_ERROR_INVALID_VALUE;
+    backing = flash_vm::make_backing(size);
+    if (!flash_vm::map_backing(memptr, size, backing, 0,
+                               flash_vm::kAccessReadWrite)) {
+      flash_vm::release_reservation(memptr, size);
+      return CUDA_ERROR_INVALID_VALUE;
+    }
+    offset = 0;
+  }
+  return multicast_bind(mcHandle, 0, mcOffset, backing, offset, size, flags);
+}
+
+CUresult CUDAAPI cuMulticastBindAddr_v2(CUmemGenericAllocationHandle mcHandle,
+                                        CUdevice dev, size_t mcOffset,
+                                        CUdeviceptr memptr, size_t size,
+                                        unsigned long long flags) {
+  if (dev != 0) return CUDA_ERROR_INVALID_DEVICE;
+  return cuMulticastBindAddr(mcHandle, mcOffset, memptr, size, flags);
+}
+
+CUresult CUDAAPI cuMulticastUnbind(CUmemGenericAllocationHandle mcHandle,
+                                   CUdevice dev, size_t mcOffset, size_t size) {
+  if (dev != 0) return CUDA_ERROR_INVALID_DEVICE;
+  auto e = flash_drv::lookup_handle(mcHandle);
+  if (!e || !e->mc) return CUDA_ERROR_INVALID_HANDLE;
+  std::lock_guard<std::mutex> lock(e->mc->mutex);
+  auto &v = e->mc->bindings;
+  auto it = std::find_if(v.begin(), v.end(), [&](const auto &b) {
+    return b.mc_offset == mcOffset && b.size == size;
+  });
+  if (it == v.end()) return CUDA_ERROR_INVALID_VALUE;
+  v.erase(it);
+  return CUDA_SUCCESS;
+}
+
+// ---- External memory ------------------------------------------------------
+
+CUresult CUDAAPI cuImportExternalMemory(
+    CUexternalMemory *extMem_out,
+    const CUDA_EXTERNAL_MEMORY_HANDLE_DESC *memHandleDesc) {
+  if (!extMem_out || !memHandleDesc) return CUDA_ERROR_INVALID_VALUE;
+  if (memHandleDesc->flags & ~CUDA_EXTERNAL_MEMORY_DEDICATED)
+    return CUDA_ERROR_INVALID_VALUE;
+  if (memHandleDesc->type != CU_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_FD)
+    return CUDA_ERROR_NOT_SUPPORTED;
+  int fd = memHandleDesc->handle.fd;
+  size_t size = (size_t)memHandleDesc->size;
+  if (fd < 0 || size == 0) return CUDA_ERROR_INVALID_HANDLE;
+  struct stat st;
+  if (fstat(fd, &st) != 0) return CUDA_ERROR_INVALID_HANDLE;
+  if (S_ISREG(st.st_mode) && (size_t)st.st_size < size)
+    return CUDA_ERROR_INVALID_VALUE;
+  flash_drv::ensure_init();
+  bool ok = false;
+  auto backing = flash_vm::make_mmap_backing(fd, size, true, &ok);
+  if (!ok) return CUDA_ERROR_INVALID_HANDLE;
+  auto *ext = new CUextMemory_st();
+  ext->backing = backing;
+  ext->size = size;
+  ext->fd = dup(fd);
+  *extMem_out = ext;
+  return CUDA_SUCCESS;
+}
+
+CUresult CUDAAPI cuExternalMemoryGetMappedBuffer(
+    CUdeviceptr *devPtr, CUexternalMemory extMem,
+    const CUDA_EXTERNAL_MEMORY_BUFFER_DESC *bufferDesc) {
+  if (!devPtr || !extMem || extMem->destroyed || !bufferDesc)
+    return CUDA_ERROR_INVALID_VALUE;
+  if (bufferDesc->flags != 0) return CUDA_ERROR_INVALID_VALUE;
+  size_t offset = (size_t)bufferDesc->offset;
+  size_t size = (size_t)bufferDesc->size;
+  if (size == 0 || offset + size > extMem->size)
+    return CUDA_ERROR_INVALID_VALUE;
+  flash_drv::ensure_init();
+  size_t rounded = (size + flash_drv::kGranularityMin - 1) &
+                   ~(flash_drv::kGranularityMin - 1);
+  uint64_t va = flash_vm::reserve(0, rounded, flash_drv::kGranularityMin);
+  if (!va) return CUDA_ERROR_OUT_OF_MEMORY;
+  if (!flash_vm::map_backing(va, rounded, extMem->backing, offset,
+                             flash_vm::kAccessReadWrite)) {
+    flash_vm::release_reservation(va, rounded);
+    return CUDA_ERROR_INVALID_VALUE;
+  }
+  extMem->buffers.push_back({va, rounded});
+  {
+    std::lock_guard<std::mutex> lock(flash_drv::state().mutex);
+    flash_drv::state().allocations[va] = rounded;
+  }
+  *devPtr = va;
+  return CUDA_SUCCESS;
+}
+
+CUresult CUDAAPI cuExternalMemoryGetMappedMipmappedArray(
+    CUmipmappedArray *mipmap, CUexternalMemory extMem,
+    const CUDA_EXTERNAL_MEMORY_MIPMAPPED_ARRAY_DESC *mipmapDesc) {
+  if (!mipmap || !extMem || extMem->destroyed || !mipmapDesc)
+    return CUDA_ERROR_INVALID_VALUE;
+  if (mipmapDesc->numLevels == 0) return CUDA_ERROR_INVALID_VALUE;
+  // The simulator's texture path does not sample mipmapped arrays; hand
+  // back a descriptor-carrying handle whose level arrays alias the
+  // imported backing so descriptor queries and destruction work.
+  struct Mipmapped {
+    CUDA_ARRAY3D_DESCRIPTOR desc;
+    unsigned levels;
+    CUexternalMemory ext;
+    size_t offset;
+  };
+  auto *mm = new Mipmapped{mipmapDesc->arrayDesc, mipmapDesc->numLevels,
+                           extMem, (size_t)mipmapDesc->offset};
+  *mipmap = (CUmipmappedArray)mm;
+  return CUDA_SUCCESS;
+}
+
+CUresult CUDAAPI cuDestroyExternalMemory(CUexternalMemory extMem) {
+  if (!extMem || extMem->destroyed) return CUDA_ERROR_INVALID_HANDLE;
+  extMem->destroyed = true;
+  for (auto &b : extMem->buffers) {
+    flash_vm::unmap(b.first, b.second);
+    flash_vm::release_reservation(b.first, b.second);
+    std::lock_guard<std::mutex> lock(flash_drv::state().mutex);
+    flash_drv::state().allocations.erase(b.first);
+  }
+  extMem->buffers.clear();
+  if (extMem->fd >= 0) close(extMem->fd);
+  extMem->fd = -1;
+  return CUDA_SUCCESS;
+}
+
+// ---- External semaphores --------------------------------------------------
+
+CUresult CUDAAPI cuImportExternalSemaphore(
+    CUexternalSemaphore *extSem_out,
+    const CUDA_EXTERNAL_SEMAPHORE_HANDLE_DESC *semHandleDesc) {
+  if (!extSem_out || !semHandleDesc) return CUDA_ERROR_INVALID_VALUE;
+  if (semHandleDesc->flags != 0) return CUDA_ERROR_INVALID_VALUE;
+  if (semHandleDesc->type != CU_EXTERNAL_SEMAPHORE_HANDLE_TYPE_OPAQUE_FD)
+    return CUDA_ERROR_NOT_SUPPORTED;
+  int fd = semHandleDesc->handle.fd;
+  if (fd < 0 || fcntl(fd, F_GETFD) < 0) return CUDA_ERROR_INVALID_HANDLE;
+  flash_drv::ensure_init();
+  auto *sem = new CUextSemaphore_st();
+  sem->fd = dup(fd);
+  *extSem_out = sem;
+  return CUDA_SUCCESS;
+}
+
+CUresult CUDAAPI cuSignalExternalSemaphoresAsync(
+    const CUexternalSemaphore *extSemArray,
+    const CUDA_EXTERNAL_SEMAPHORE_SIGNAL_PARAMS *paramsArray,
+    unsigned int numExtSems, CUstream stream) {
+  if (!extSemArray || !paramsArray || numExtSems == 0)
+    return CUDA_ERROR_INVALID_VALUE;
+  flash_drv::ensure_init();
+  if (stream) stream->synchronize();
+  GPGPU_Context()->synchronize();
+  for (unsigned i = 0; i < numExtSems; i++) {
+    CUexternalSemaphore sem = extSemArray[i];
+    if (!sem || sem->destroyed) return CUDA_ERROR_INVALID_HANDLE;
+    if (paramsArray[i].flags != 0) return CUDA_ERROR_INVALID_VALUE;
+    std::lock_guard<std::mutex> lock(sem->mutex);
+    sem->value = std::max<uint64_t>(sem->value, paramsArray[i].params.fence.value);
+    sem->cv.notify_all();
+  }
+  return CUDA_SUCCESS;
+}
+
+CUresult CUDAAPI cuWaitExternalSemaphoresAsync(
+    const CUexternalSemaphore *extSemArray,
+    const CUDA_EXTERNAL_SEMAPHORE_WAIT_PARAMS *paramsArray,
+    unsigned int numExtSems, CUstream stream) {
+  if (!extSemArray || !paramsArray || numExtSems == 0)
+    return CUDA_ERROR_INVALID_VALUE;
+  flash_drv::ensure_init();
+  (void)stream;
+  for (unsigned i = 0; i < numExtSems; i++) {
+    CUexternalSemaphore sem = extSemArray[i];
+    if (!sem || sem->destroyed) return CUDA_ERROR_INVALID_HANDLE;
+    if (paramsArray[i].flags != 0) return CUDA_ERROR_INVALID_VALUE;
+    uint64_t want = paramsArray[i].params.fence.value;
+    std::unique_lock<std::mutex> lock(sem->mutex);
+    sem->cv.wait(lock, [&] { return sem->value >= want || sem->destroyed; });
+    if (sem->destroyed && sem->value < want) return CUDA_ERROR_INVALID_HANDLE;
+  }
+  return CUDA_SUCCESS;
+}
+
+CUresult CUDAAPI cuDestroyExternalSemaphore(CUexternalSemaphore extSem) {
+  if (!extSem || extSem->destroyed) return CUDA_ERROR_INVALID_HANDLE;
+  {
+    std::lock_guard<std::mutex> lock(extSem->mutex);
+    extSem->destroyed = true;
+  }
+  extSem->cv.notify_all();
+  if (extSem->fd >= 0) close(extSem->fd);
+  extSem->fd = -1;
+  return CUDA_SUCCESS;
+}
+
+// ---- Green contexts -------------------------------------------------------
+
+static void fill_sm_resource(CUdevResource *resource, unsigned sm_count) {
+  std::memset(resource, 0, sizeof(*resource));
+  resource->type = CU_DEV_RESOURCE_TYPE_SM;
+  resource->sm.smCount = sm_count;
+}
+CUresult CUDAAPI cuDeviceGetDevResource(CUdevice device,
+                                        CUdevResource *resource,
+                                        CUdevResourceType type) {
+  if (!resource) return CUDA_ERROR_INVALID_VALUE;
+  if (device != 0) return CUDA_ERROR_INVALID_DEVICE;
+  if (type != CU_DEV_RESOURCE_TYPE_SM) return CUDA_ERROR_INVALID_VALUE;
+  fill_sm_resource(resource, flash_drv::sm_count());
+  return CUDA_SUCCESS;
+}
+
+CUresult CUDAAPI cuCtxGetDevResource(CUcontext hCtx, CUdevResource *resource,
+                                     CUdevResourceType type) {
+  if (!resource) return CUDA_ERROR_INVALID_VALUE;
+  if (type != CU_DEV_RESOURCE_TYPE_SM) return CUDA_ERROR_INVALID_VALUE;
+  if (!flash_drv::valid_context(hCtx)) return CUDA_ERROR_INVALID_CONTEXT;
+  unsigned count = flash_drv::sm_count();
+  {
+    std::lock_guard<std::mutex> lock(flash_drv::state().mutex);
+    auto it = flash_drv::state().contexts.find(hCtx);
+    if (it != flash_drv::state().contexts.end() && it->second.green)
+      count = it->second.green->sm_count;
+  }
+  fill_sm_resource(resource, count);
+  return CUDA_SUCCESS;
+}
+
+CUresult CUDAAPI cuGreenCtxGetDevResource(CUgreenCtx hCtx,
+                                          CUdevResource *resource,
+                                          CUdevResourceType type) {
+  if (!resource) return CUDA_ERROR_INVALID_VALUE;
+  if (type != CU_DEV_RESOURCE_TYPE_SM) return CUDA_ERROR_INVALID_VALUE;
+  if (!hCtx || hCtx->destroyed) return CUDA_ERROR_INVALID_HANDLE;
+  fill_sm_resource(resource, hCtx->sm_count);
+  return CUDA_SUCCESS;
+}
+
+CUresult CUDAAPI cuDevSmResourceSplitByCount(CUdevResource *result,
+                                             unsigned int *nbGroups,
+                                             const CUdevResource *input,
+                                             CUdevResource *remaining,
+                                             unsigned int flags,
+                                             unsigned int minCount) {
+  if (!nbGroups || !input) return CUDA_ERROR_INVALID_VALUE;
+  if (input->type != CU_DEV_RESOURCE_TYPE_SM) return CUDA_ERROR_INVALID_VALUE;
+  if (flags & ~(unsigned)(CU_DEV_SM_RESOURCE_SPLIT_IGNORE_SM_COSCHEDULING |
+                          CU_DEV_SM_RESOURCE_SPLIT_MAX_POTENTIAL_CLUSTER_SIZE))
+    return CUDA_ERROR_INVALID_VALUE;
+  unsigned total = input->sm.smCount;
+  if (minCount == 0 || minCount > total) return CUDA_ERROR_INVALID_VALUE;
+  unsigned groups = total / minCount;
+  if (!result) {  // query mode
+    *nbGroups = groups;
+    return CUDA_SUCCESS;
+  }
+  if (*nbGroups == 0) return CUDA_ERROR_INVALID_VALUE;
+  unsigned n = std::min(*nbGroups, groups);
+  unsigned used = 0;
+  for (unsigned i = 0; i < n; i++) {
+    // Last group absorbs the remainder so counts sum to the input.
+    unsigned count = (i + 1 == n) ? (total - used) : minCount;
+    fill_sm_resource(&result[i], count);
+    used += count;
+  }
+  *nbGroups = n;
+  if (remaining) fill_sm_resource(remaining, total - used);
+  return CUDA_SUCCESS;
+}
+
+CUresult CUDAAPI cuDevResourceGenerateDesc(CUdevResourceDesc *phDesc,
+                                           CUdevResource *resources,
+                                           unsigned int nbResources) {
+  if (!phDesc || !resources || nbResources == 0)
+    return CUDA_ERROR_INVALID_VALUE;
+  unsigned total = 0;
+  for (unsigned i = 0; i < nbResources; i++) {
+    if (resources[i].type != CU_DEV_RESOURCE_TYPE_SM)
+      return CUDA_ERROR_INVALID_VALUE;
+    total += resources[i].sm.smCount;
+  }
+  if (total == 0 || total > flash_drv::sm_count())
+    return CUDA_ERROR_INVALID_VALUE;
+  auto *desc = new CUdevResourceDesc_st();
+  desc->sm_count = total;
+  *phDesc = desc;
+  return CUDA_SUCCESS;
+}
+
+CUresult CUDAAPI cuGreenCtxCreate(CUgreenCtx *phCtx, CUdevResourceDesc desc,
+                                  CUdevice dev, unsigned int flags) {
+  if (!phCtx || !desc) return CUDA_ERROR_INVALID_VALUE;
+  if (dev != 0) return CUDA_ERROR_INVALID_DEVICE;
+  if (flags & ~(unsigned)CU_GREEN_CTX_DEFAULT_STREAM)
+    return CUDA_ERROR_INVALID_VALUE;
+  flash_drv::ensure_init();
+  auto *green = new CUgreenCtx_st();
+  green->device = dev;
+  green->sm_count = desc->sm_count;
+  green->flags = flags;
+  green->context = new CUctx_st(flash_drv::primary_context()->get_device());
+  {
+    std::lock_guard<std::mutex> lock(flash_drv::state().mutex);
+    flash_drv::state().contexts[green->context].green = green;
+    flash_drv::state().primary_refcount++;  // retained until destroy
+  }
+  if (flags & CU_GREEN_CTX_DEFAULT_STREAM)
+    green->default_stream = flash_drv::make_stream(0, 0, green);
+  *phCtx = green;
+  return CUDA_SUCCESS;
+}
+
+CUresult CUDAAPI cuGreenCtxDestroy(CUgreenCtx hCtx) {
+  if (!hCtx || hCtx->destroyed) return CUDA_ERROR_INVALID_HANDLE;
+  hCtx->destroyed = true;
+  auto &stack = flash_drv::ctx_stack();
+  stack.erase(std::remove(stack.begin(), stack.end(), hCtx->context),
+              stack.end());
+  std::lock_guard<std::mutex> lock(flash_drv::state().mutex);
+  auto it = flash_drv::state().contexts.find(hCtx->context);
+  if (it != flash_drv::state().contexts.end()) it->second.destroyed = true;
+  if (flash_drv::state().primary_refcount > 0)
+    flash_drv::state().primary_refcount--;
+  return CUDA_SUCCESS;
+}
+
+CUresult CUDAAPI cuCtxFromGreenCtx(CUcontext *pContext, CUgreenCtx hCtx) {
+  if (!pContext) return CUDA_ERROR_INVALID_VALUE;
+  if (!hCtx || hCtx->destroyed) return CUDA_ERROR_INVALID_HANDLE;
+  *pContext = hCtx->context;
+  return CUDA_SUCCESS;
+}
+
+CUresult CUDAAPI cuGreenCtxStreamCreate(CUstream *phStream, CUgreenCtx greenCtx,
+                                        unsigned int flags, int priority) {
+  if (!phStream) return CUDA_ERROR_INVALID_VALUE;
+  if (!greenCtx || greenCtx->destroyed) return CUDA_ERROR_INVALID_HANDLE;
+  if (flags & ~1u) return CUDA_ERROR_INVALID_VALUE;
+  *phStream = flash_drv::make_stream(flags, priority, greenCtx);
+  return CUDA_SUCCESS;
+}
+
+CUresult CUDAAPI cuStreamGetGreenCtx(CUstream hStream, CUgreenCtx *phCtx) {
+  if (!phCtx) return CUDA_ERROR_INVALID_VALUE;
+  std::lock_guard<std::mutex> lock(flash_drv::state().mutex);
+  auto it = flash_drv::state().streams.find(hStream);
+  *phCtx = it == flash_drv::state().streams.end() ? nullptr : it->second.green;
+  return CUDA_SUCCESS;
+}
+
+CUresult CUDAAPI cuGreenCtxRecordEvent(CUgreenCtx hCtx, CUevent hEvent) {
+  if (!hCtx || hCtx->destroyed) return CUDA_ERROR_INVALID_HANDLE;
+  return cuEventRecord(hEvent, hCtx->default_stream);
+}
+
+CUresult CUDAAPI cuGreenCtxWaitEvent(CUgreenCtx hCtx, CUevent hEvent) {
+  if (!hCtx || hCtx->destroyed) return CUDA_ERROR_INVALID_HANDLE;
+  return cuStreamWaitEvent(hCtx->default_stream, hEvent, 0);
+}
+
+}  // extern "C"

@@ -1745,12 +1745,16 @@ static unsigned datatype2size(unsigned data_type) {
     case S16_TYPE:
     case U16_TYPE:
     case F16_TYPE:
+    case BF16_TYPE:
       data_size = 2;
       break;
     case B32_TYPE:
     case S32_TYPE:
     case U32_TYPE:
     case F32_TYPE:
+    case F16X2_TYPE:
+    case BF16X2_TYPE:
+    case TF32_TYPE:
       data_size = 4;
       break;
     case B64_TYPE:
@@ -1759,6 +1763,7 @@ static unsigned datatype2size(unsigned data_type) {
     case U64_TYPE:
     case F64_TYPE:
     case FF64_TYPE:
+    case F32X2_TYPE:
       data_size = 8;
       break;
     case BB128_TYPE:
