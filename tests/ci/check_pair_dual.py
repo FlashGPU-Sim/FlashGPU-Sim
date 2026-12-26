@@ -2,4 +2,4 @@
 """Qualify paired-CTA launches through both frontends and the shared backend."""
 from tcgen05_dual import run_suite
 if __name__ == "__main__":
-    run_suite("Tcgen05Pair.*", 10, 24, timeout=600, cluster_validation=True)
+    run_suite("Tcgen05Pair.*", 12, 32, timeout=600, cluster_validation=True)

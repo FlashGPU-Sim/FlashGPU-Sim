@@ -2,10 +2,28 @@
 #include <gtest/gtest.h>
 #include <vector>
 
+template <unsigned Kind>
+__device__ unsigned pair_element(float value) {
+  if constexpr (Kind == 2) return __float_as_uint(value);
+  // All probe values are positive, normal and exactly representable. Build
+  // their bytes without introducing an unrelated packed CVT into this fixture.
+  const unsigned bits = __float_as_uint(value);
+  constexpr unsigned mantissa = Kind == 0 ? 3 : 2;
+  constexpr unsigned bias = Kind == 0 ? 7 : 15;
+  return (((bits >> 23) - 127 + bias) << mantissa) |
+         ((bits & 0x7fffffu) >> (23 - mantissa));
+}
+template <unsigned Kind>
+__device__ unsigned pair_a_word(float value) {
+  const unsigned bits = pair_element<Kind>(value);
+  return Kind == 2 ? bits : bits * 0x01010101u;
+}
+
 // Distinct CTA/cluster values and physical TMEM halves expose Layout B
 // aliasing.
-template <unsigned M, unsigned N, bool TmemA, bool Masked, unsigned Shift = 0>
-__global__ __cluster_dims__(2, 1, 1) void paired_tf32_mma(float *out) {
+template <unsigned M, unsigned N, bool TmemA, bool Masked, unsigned Shift = 0,
+          unsigned Kind = 2>
+__global__ __cluster_dims__(2, 1, 1) void paired_unscaled_mma(float *out) {
   __shared__ __align__(16) unsigned a[M / 2 * 8], b[N / 2 * 8];
   __shared__ __align__(8) unsigned long long barrier;
   __shared__ unsigned tmem;
@@ -15,12 +33,18 @@ __global__ __cluster_dims__(2, 1, 1) void paired_tf32_mma(float *out) {
     const float value =
         float((rank + 1) * (row % 4 + 1) * (blockIdx.x / 2 + 1));
     a[(row / 8) * 64 + (k / 4) * 32 + (row % 8) * 4 + k % 4] =
-        __float_as_uint(value);
+        pair_a_word<Kind>(value);
   }
   for (unsigned i = t; i < N / 2 * 8; i += 128) {
     const unsigned row = i / 8, k = i % 8;
-    b[(row / 8) * 64 + (k / 4) * 32 + (row % 8) * 4 + k % 4] =
-        __float_as_uint(float((rank + 1) * (k % 4 + 1)));
+    unsigned bits = 0;
+    if constexpr (Kind == 2)
+      bits = pair_element<Kind>(float((rank + 1) * (k % 4 + 1)));
+    else
+      for (unsigned elem = 0; elem < 4; ++elem)
+        bits |= pair_element<Kind>(float((rank + 1) * (elem + 1)))
+                << (8 * elem);
+    b[(row / 8) * 64 + (k / 4) * 32 + (row % 8) * 4 + k % 4] = bits;
   }
   const unsigned bar = (unsigned)__cvta_generic_to_shared(&barrier);
   if (!t)
@@ -32,9 +56,9 @@ __global__ __cluster_dims__(2, 1, 1) void paired_tf32_mma(float *out) {
         : "memory");
   __syncthreads();
   if constexpr (TmemA) {
-    const unsigned bits =
-        __float_as_uint(float((rank + 1) * (t % 4 + 1) * (blockIdx.x / 2 + 1) *
-                              (M == 128 ? t / 64 + 1 : 1)));
+    const unsigned bits = pair_a_word<Kind>(
+        float((rank + 1) * (t % 4 + 1) * (blockIdx.x / 2 + 1) *
+              (M == 128 ? t / 64 + 1 : 1)));
     asm volatile(
         "tcgen05.st.sync.aligned.32x32b.x8.b32 "
         "[%0],{%1,%1,%1,%1,%1,%1,%1,%1};" ::"r"(tmem + 64),
@@ -57,23 +81,32 @@ __global__ __cluster_dims__(2, 1, 1) void paired_tf32_mma(float *out) {
           ((unsigned)__cvta_generic_to_shared(b) >> 4) | (8ull << 16) |
           (16ull << 32) | (1ull << 46);
       const unsigned desc = ((M / 16) << 24) | ((N / 8) << 17) | 0x10 |
-                            (2u << 7) | (2u << 10) | (1u << 13);  // negate A
+                            (Kind << 7) | (Kind << 10) |
+                            (1u << 13);  // negate A
       const unsigned mask = Masked && round ? 1 : 0;
-#define ISSUE_TF32(A, CONSTRAINT, VALUE)                            \
+#define ISSUE_DENSE(KIND, SCALE, A, CONSTRAINT, VALUE)              \
   asm volatile(                                                     \
       "{ .reg .pred p; setp.ne.u32 p,%4,0; "                        \
-      "tcgen05.mma.cta_group::2.kind::tf32 [%0]," A                 \
+      "tcgen05.mma.cta_group::2.kind::" KIND " [%0]," A             \
       ",%2,%3,"                                                     \
-      "{%5,%6,%7,%8,%8,%7,%6,%5},p,%9; }" ::"r"(tmem),              \
+      "{%5,%6,%7,%8,%8,%7,%6,%5},p" SCALE "; }" ::"r"(tmem),        \
       CONSTRAINT(VALUE), "l"(bd), "r"(desc), "r"(round), "r"(mask), \
       "r"(mask << 1), "r"(mask << 2), "r"(mask << 3), "n"(Shift)    \
       : "memory")
       if constexpr (TmemA) {
-        ISSUE_TF32("[%1]", "r", tmem + 64);
+        if constexpr (Kind == 2) {
+          ISSUE_DENSE("tf32", ",%9", "[%1]", "r", tmem + 64);
+        } else {
+          ISSUE_DENSE("f8f6f4", "", "[%1]", "r", tmem + 64);
+        }
       } else {
-        ISSUE_TF32("%1", "l", ad);
+        if constexpr (Kind == 2) {
+          ISSUE_DENSE("tf32", ",%9", "%1", "l", ad);
+        } else {
+          ISSUE_DENSE("f8f6f4", "", "%1", "l", ad);
+        }
       }
-#undef ISSUE_TF32
+#undef ISSUE_DENSE
       asm volatile(
           "tcgen05.commit.cta_group::2.mbarrier::arrive::one.shared::cluster."
           "multicast::cluster.b64 [%0],%1;" ::"r"(bar),
@@ -118,8 +151,8 @@ __global__ __cluster_dims__(2, 1, 1) void paired_tf32_mma(float *out) {
 }
 
 template <unsigned M, unsigned N, bool TmemA, bool Masked = false,
-          unsigned Shift = 0>
-void check_tf32_pair() {
+          unsigned Shift = 0, unsigned Kind = 2>
+void check_unscaled_pair() {
   float *dst = nullptr;
   ASSERT_EQ(cudaMalloc(&dst, 2 * M * N * sizeof(float)), cudaSuccess);
   cudaLaunchConfig_t cfg{};
@@ -130,9 +163,10 @@ void check_tf32_pair() {
   attr.val.clusterDim = {2, 1, 1};
   cfg.attrs = &attr;
   cfg.numAttrs = 1;
-  ASSERT_EQ(cudaLaunchKernelEx(
-                &cfg, paired_tf32_mma<M, N, TmemA, Masked, Shift>, dst),
-            cudaSuccess);
+  ASSERT_EQ(
+      cudaLaunchKernelEx(
+          &cfg, paired_unscaled_mma<M, N, TmemA, Masked, Shift, Kind>, dst),
+      cudaSuccess);
   ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
   std::vector<float> values(2 * M * N);
   ASSERT_EQ(cudaMemcpy(values.data(), dst, values.size() * sizeof(float),
@@ -145,8 +179,8 @@ void check_tf32_pair() {
           M == 128 ? row % 64 + (col / (N / 2)) * 64 : row % 128;
       const unsigned mask_bit = rank ? 3 - lane / 32 : lane / 32;
       const bool masked = Masked && lane % 32 == mask_bit;
-      const float dot = -20.0f * (rank + 1) * (row % 4 + 1) * (row / M + 1) *
-                        (col / (N / 2) + 1) *
+      const float dot = (Kind == 2 ? -20.0f : -80.0f) * (rank + 1) *
+                        (row % 4 + 1) * (row / M + 1) * (col / (N / 2) + 1) *
                         (TmemA && M == 128 ? col / (N / 2) + 1 : 1);
       EXPECT_EQ(values[row * N + col],
                 (masked ? 1.0f : 1.0f + 1.0f / (1u << Shift)) * dot)
@@ -155,15 +189,28 @@ void check_tf32_pair() {
   ASSERT_EQ(cudaFree(dst), cudaSuccess);
 }
 TEST(Tcgen05Pair, Tf32SharedFoldedAndFullLayouts) {
-  check_tf32_pair<128, 16, false>();
-  check_tf32_pair<256, 32, false>();
+  check_unscaled_pair<128, 16, false>();
+  check_unscaled_pair<256, 32, false>();
 }
 TEST(Tcgen05Pair, Tf32TmemPhysicalImagesAndMasks) {
-  check_tf32_pair<128, 32, true, true>();
-  check_tf32_pair<256, 64, true, true>();
+  check_unscaled_pair<128, 32, true, true>();
+  check_unscaled_pair<256, 64, true, true>();
 }
 
 TEST(Tcgen05Pair, Tf32ScaleInputDWithMasks) {
-  check_tf32_pair<128, 16, false, true, 1>();
-  check_tf32_pair<256, 32, true, true, 15>();
+  check_unscaled_pair<128, 16, false, true, 1>();
+  check_unscaled_pair<256, 32, true, true, 15>();
+}
+
+TEST(Tcgen05Pair, Fp8SharedFoldedAndFullLayouts) {
+  check_unscaled_pair<128, 16, false, false, 0, 0>();
+  check_unscaled_pair<256, 32, false, false, 0, 0>();
+  check_unscaled_pair<128, 16, false, false, 0, 1>();
+  check_unscaled_pair<256, 32, false, false, 0, 1>();
+}
+TEST(Tcgen05Pair, Fp8TmemPhysicalImagesAndMasks) {
+  check_unscaled_pair<128, 32, true, true, 0, 0>();
+  check_unscaled_pair<256, 64, true, true, 0, 0>();
+  check_unscaled_pair<128, 32, true, true, 0, 1>();
+  check_unscaled_pair<256, 64, true, true, 0, 1>();
 }

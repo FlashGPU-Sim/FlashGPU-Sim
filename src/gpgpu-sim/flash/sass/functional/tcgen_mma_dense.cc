@@ -8,7 +8,8 @@ static step_result half_mma_scaled(const instruction &inst, warp_state &state,
                                    execution_context &context,
                                    unsigned scale_input_d) {
   const bool ws = inst.opcode == "UTCHMMA.WS";
-  const unsigned group = inst.opcode == "UTCHMMA.2CTA" ? 2 : 1;
+  const unsigned group =
+      (inst.opcode == "UTCHMMA.2CTA" || inst.opcode == "UTCQMMA.2CTA") ? 2 : 1;
   if ((inst.operands.size() != 6 && inst.operands.size() != 7) ||
       !context.cta || !context.memory)
     return unsupported(inst,
@@ -59,9 +60,11 @@ static step_result half_mma_scaled(const instruction &inst, warp_state &state,
   const unsigned m = ((idesc >> 24) & 31) * 16;
   const unsigned n = ((idesc >> 17) & 63) * 8;
   const unsigned af = (idesc >> 7) & 7, bf = (idesc >> 10) & 7;
-  if (af == 2 || bf == 2)
-    return tf32_mma(inst, state, context, idesc, tmem_a, a_address, destination,
-                    ar, br, disable_lanes.data(), scale_input_d);
+  if (inst.opcode == "UTCQMMA" || inst.opcode == "UTCQMMA.2CTA" || af == 2 ||
+      bf == 2)
+    return unscaled_mma(inst, state, context, idesc, tmem_a, a_address,
+                        destination, ar, br, disable_lanes.data(),
+                        scale_input_d);
   if (!tcgen05_f16_descriptor_supported(idesc, group, ws))
     return unsupported(inst,
                        "unqualified dense F16/BF16 instruction descriptor");
@@ -191,7 +194,8 @@ step_result half_mma(const instruction &inst, warp_state &state,
   if (!inst.operands.empty() &&
       inst.operands.back().kind == operand_kind::kImmediate) {
     const auto shift = inst.operands.back().immediate;
-    if (inst.opcode == "UTCHMMA.WS" || shift < 0 || shift > 15 ||
+    if ((inst.opcode != "UTCHMMA" && inst.opcode != "UTCHMMA.2CTA") ||
+        shift < 0 || shift > 15 ||
         (inst.operands.size() != 7 && inst.operands.size() != 8) ||
         inst.operands[inst.operands.size() - 2].kind !=
             operand_kind::kUniformPredicate)

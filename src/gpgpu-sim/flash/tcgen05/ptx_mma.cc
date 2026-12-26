@@ -204,57 +204,6 @@ static void tcgen05_mma_mxf4_ptx(const ptx_instruction *inst,
       thread->get_laneid(), timing);
 }
 
-static void tcgen05_mma_fp8_ptx(const ptx_instruction *inst,
-                                ptx_thread_info *thread) {
-  tcgen05_shared_reads shared_reads;
-  tcgen05_assert_cta_group1(inst);
-  const bool masked = inst->operand_lookup(4).is_vector();
-  assert(inst->get_num_operands() == (masked ? 6u : 5u) &&
-         "FP8 MMA scale-input-d is not qualified");
-  const auto disable_lanes = masked ? tcgen05_read_disable_output_lanes(
-                                          inst->operand_lookup(4), thread, 1)
-                                    : std::vector<uint32_t>(4, 0);
-  assert(!inst->operand_lookup(1).is_memory_operand());
-  const auto desc = tcgen05_decode_fp8_mma_descriptor(
-      tcgen05_read_operand(inst, thread, 3).u32);
-  const auto scope = tcgen05_tmem_scope(inst, thread);
-  auto &tm = thread->get_gpu()->get_tcgen05_tmem_manager();
-  const uint32_t destination =
-      tcgen05_eval_address(inst->operand_lookup(0), thread);
-  const bool accumulate =
-      tcgen05_read_enable_input_d(inst->operand_lookup(masked ? 5 : 4), thread);
-  auto gather = [&](unsigned operand, unsigned rows) {
-    shared_reads.begin_operand();
-    const auto sd = tcgen05_decode_mma_shared_descriptor(
-        tcgen05_read_u64_operand(inst, thread, operand).u64);
-    std::vector<uint8_t> values;
-    const bool ok = tcgen05_gather_shared(
-        sd, rows, 32, 1, false, values,
-        [&](unsigned, uint32_t address, void *dst, unsigned bytes) {
-          shared_reads.add(address, bytes);
-          thread->m_shared_mem->read(address, bytes, dst);
-          return true;
-        });
-    assert(ok);
-    return values;
-  };
-  const auto a = gather(1, desc.m), b = gather(2, desc.n);
-  const auto input =
-      accumulate ? tm.read_matrix_words(scope, destination, desc.m, desc.n)
-                 : std::vector<uint32_t>{};
-  const auto output = tcgen05_mma_mxf8f6f4_compute_words(
-      desc, a, b, std::vector<uint8_t>(desc.m, 127),
-      std::vector<uint8_t>(desc.n, 127), input, accumulate);
-  tm.write_accumulator(scope, destination, output, desc.m, desc.n, false,
-                       disable_lanes.data());
-  inst_t::tcgen05_dyn_info_t timing;
-  timing.mma_work = 2ull * desc.m * desc.n * desc.k;
-  timing.mma = tcgen05_metadata(tcgen05_mma_kind::fp8, desc);
-  tcgen05_account_shared(timing.mma, shared_reads.reads);
-  const_cast<ptx_instruction *>(inst)->set_tcgen05_dyn_info(
-      thread->get_laneid(), timing);
-}
-
 void handle_tcgen05_mma_inst(const ptx_instruction *pI,
                              ptx_thread_info *thread) {
   assert(pI->get_num_operands() >= 5);
@@ -268,7 +217,7 @@ void handle_tcgen05_mma_inst(const ptx_instruction *pI,
                                ? tcgen05_read_u64_operand(pI, thread, 5).u64
                                : 0;
   if (tcgen05_has_option(pI, TCGEN05_KIND_F8F6F4_OPTION)) {
-    tcgen05_mma_fp8_ptx(pI, thread);
+    tcgen05_mma_unscaled_ptx(pI, thread);
     return;
   }
   if (tcgen05_has_option(pI, TCGEN05_KIND_MXF8F6F4_OPTION)) {
@@ -276,7 +225,7 @@ void handle_tcgen05_mma_inst(const ptx_instruction *pI,
     return;
   }
   if (tcgen05_has_option(pI, TCGEN05_KIND_TF32_OPTION)) {
-    tcgen05_mma_tf32_ptx(pI, thread);
+    tcgen05_mma_unscaled_ptx(pI, thread);
     return;
   }
   if (tcgen05_has_option(pI, TCGEN05_KIND_MXF4_OPTION)) {

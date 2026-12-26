@@ -137,14 +137,15 @@ __global__ void dense_patterns(const unsigned char *input, float *output) {
             : "memory");
       }
     } else if constexpr (TmemA) {
-      asm volatile(
-          "{ .reg .pred p; mov.pred p,0; "
-          "tcgen05.mma.cta_group::1.kind::f16 [%0],[%1],%2,%3,p; "
-          "mov.pred p,1; "
-          "tcgen05.mma.cta_group::1.kind::f16 [%0],[%1],%2,%3,p; }" ::"r"(
-              destination),
-          "r"(base + 128 + (Origin << 16)), "l"(bd), "r"(desc)
-          : "memory");
+#define DENSE_TMEM_MMA(KIND) \
+      asm volatile("{ .reg .pred p; mov.pred p,0; " \
+          "tcgen05.mma.cta_group::1.kind::" KIND " [%0],[%1],%2,%3,p; " \
+          "mov.pred p,1; " \
+          "tcgen05.mma.cta_group::1.kind::" KIND " [%0],[%1],%2,%3,p; }" \
+          :: "r"(destination), "r"(base + 128 + (Origin << 16)), "l"(bd), "r"(desc) : "memory")
+      if constexpr (Kind < 2) { DENSE_TMEM_MMA("f16"); }
+      else { DENSE_TMEM_MMA("f8f6f4"); }
+#undef DENSE_TMEM_MMA
     } else if constexpr (Kind < 2) {
       DENSE_MMA("f16");
     } else {
@@ -270,6 +271,10 @@ TEST(Tcgen05Mma, DenseBf16PatternsAndAccumulation) {
 }
 TEST(Tcgen05Mma, DenseE4M3PatternsAndAccumulation) { check_dense<2, 128>(); }
 TEST(Tcgen05Mma, DenseE5M2PatternsAndAccumulation) { check_dense<3, 128>(); }
+TEST(Tcgen05Mma, OrdinaryTmemFp8FormatsAndAccumulation) {
+  check_dense<2, 128, 16, false, true>();
+  check_dense<3, 128, 16, false, true>();
+}
 TEST(Tcgen05Mma, WsSharedF16ShapesAndAccumulation) {
   check_dense<0, 64, 64, true>();
   check_dense<0, 64, 128, true>();

@@ -774,6 +774,26 @@ TEST(Tcgen05Mma, DenseFp8DescriptorBoundaryIsSharedByFrontends) {
       tcgen05_fp8_descriptor_supported((8u << 24) | (2u << 17) | 0x110));
 }
 
+TEST(Tcgen05Mma, PairedFp8DescriptorPartitionsBothLegalMShapes) {
+  for (unsigned m : {128u, 256u})
+    for (unsigned n : {16u, 32u, 256u})
+      for (unsigned a : {0u, 1u})
+        for (unsigned b : {0u, 1u}) {
+          const uint32_t raw =
+              ((m / 16) << 24) | ((n / 8) << 17) | 0x10 | (a << 7) | (b << 10);
+          ASSERT_TRUE(tcgen05_fp8_descriptor_supported(raw, 2));
+          const auto desc = tcgen05_decode_fp8_mma_descriptor(raw, 2);
+          EXPECT_EQ(desc.m, m);
+          EXPECT_EQ(desc.n, n);
+          EXPECT_EQ(desc.k, 32u);
+          EXPECT_FALSE(tcgen05_fp8_descriptor_supported(raw, 3));
+        }
+  EXPECT_FALSE(
+      tcgen05_fp8_descriptor_supported((4u << 24) | (2u << 17) | 0x10, 2));
+  EXPECT_FALSE(
+      tcgen05_fp8_descriptor_supported((8u << 24) | (1u << 17) | 0x10, 2));
+}
+
 TEST(Tcgen05Mma, WsMaximumShiftDoesNotEnableOrdinaryMmaBits) {
   const uint32_t base = (4u << 24) | (8u << 17) | 0x10;
   for (unsigned code = 1; code <= 3; ++code) {

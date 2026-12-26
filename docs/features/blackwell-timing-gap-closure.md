@@ -1,5 +1,7 @@
 # Blackwell TCGen05: mask, TF32 and TMEM timing closure
 
+Later ISA extensions and current boundaries: [completion follow-up](blackwell-isa-completion.md).
+
 This document preserves the original checkpoint and its limitations. Current
 functional ownership and validation are in [the extraction status](tcgen05-extraction-status.md).
 Subsequent work supports nonzero WS masks, dense FP8/output masks, shared-A TF32

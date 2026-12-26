@@ -251,15 +251,17 @@ bool tcgen05_mxf8f6f4_dense_shape_supported(uint32_t m, uint32_t n, uint32_t k,
          n <= 256 && n % 16 == 0;
 }
 
-bool tcgen05_fp8_descriptor_supported(uint32_t idesc) {
+bool tcgen05_fp8_descriptor_supported(uint32_t idesc, unsigned group) {
   const unsigned m = ((idesc >> 24) & 31) * 16;
   const unsigned n = ((idesc >> 17) & 63) * 8;
   return !(idesc & 0xe081804fu) && ((idesc >> 4) & 3) == 1 &&
-         ((idesc >> 7) & 7) <= 1 && ((idesc >> 10) & 7) <= 1 && m == 128 &&
+         ((idesc >> 7) & 7) <= 1 && ((idesc >> 10) & 7) <= 1 &&
+         (group == 1 ? m == 128 : group == 2 && (m == 128 || m == 256)) &&
          n >= 16 && n <= 256 && n % 16 == 0;
 }
 
-tcgen05_mma_descriptor_t tcgen05_decode_fp8_mma_descriptor(uint32_t idesc) {
+tcgen05_mma_descriptor_t tcgen05_decode_fp8_mma_descriptor(uint32_t idesc,
+                                                           unsigned group) {
   tcgen05_mma_descriptor_t d{};
   d.m = ((idesc >> 24) & 31) * 16;
   d.n = ((idesc >> 17) & 63) * 8;
@@ -267,7 +269,7 @@ tcgen05_mma_descriptor_t tcgen05_decode_fp8_mma_descriptor(uint32_t idesc) {
   d.a_type = (idesc >> 7) & 7;
   d.b_type = (idesc >> 10) & 7;
   d.d_type = (idesc >> 4) & 3;
-  assert(tcgen05_fp8_descriptor_supported(idesc));
+  assert(tcgen05_fp8_descriptor_supported(idesc, group));
   d.negate_a = idesc & (1u << 13);
   d.negate_b = idesc & (1u << 14);
   d.scale_format = TCGEN05_SCALE_FORMAT_UE8M0;

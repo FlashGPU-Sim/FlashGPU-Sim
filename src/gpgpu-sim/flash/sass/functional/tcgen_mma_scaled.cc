@@ -2,86 +2,6 @@
 namespace flash_gpgpu_sim {
 namespace sass {
 namespace functional_detail {
-step_result dense_fp8_mma(const instruction &inst, warp_state &state,
-                          execution_context &context) {
-  if (inst.opcode != "UTCQMMA" ||
-      (inst.operands.size() != 6 && inst.operands.size() != 7) ||
-      !context.cta || !context.memory)
-    return unsupported(inst, "unqualified dense FP8 MMA CTA/operand form");
-  if (!any_lane_executes(inst, state)) {
-    advance(inst, state);
-    return {step_status::kAdvanced, {}};
-  }
-  operand ar, br, dr, metadata;
-  uint32_t destination = 0;
-  if (!wrapped_uniform(inst.operands[0], "gdesc", ar) ||
-      !wrapped_uniform(inst.operands[1], "gdesc", br) ||
-      !tmem_address(inst.operands[2], state, destination) ||
-      !wrapped_uniform(inst.operands[3], "tmem", metadata) ||
-      !wrapped_uniform(inst.operands[4], "idesc", dr) ||
-      ar.index >= kZeroUniformRegister - 1 ||
-      br.index >= kZeroUniformRegister - 1 ||
-      inst.operands.back().kind != operand_kind::kUniformPredicate ||
-      state.read_uniform_register(metadata.index) != 0 || (destination >> 16))
-    return unsupported(inst, "unqualified dense FP8 MMA operands");
-  std::vector<uint32_t> disable_lanes(4, 0);
-  if (inst.operands.size() == 7 &&
-      !read_output_lane_mask(inst.operands[5], state, disable_lanes))
-    return unsupported(inst, "invalid dense FP8 output-lane mask");
-  const uint32_t idesc = state.read_uniform_register(dr.index);
-  const unsigned m = ((idesc >> 24) & 31) * 16;
-  const unsigned n = ((idesc >> 17) & 63) * 8;
-  if (!tcgen05_fp8_descriptor_supported(idesc))
-    return unsupported(inst, "unqualified dense K-major FP8 descriptor");
-  tcgen05_shared_descriptor_t ad, bd;
-  if (!shared_descriptor(read_uniform_register_pair(state, ar.index), ad,
-                         context) ||
-      !shared_descriptor(read_uniform_register_pair(state, br.index), bd,
-                         context) ||
-      !context.cta->tcgen)
-    return unsupported(
-        inst, "dense FP8 requires qualified shared operands and live TMEM");
-  auto &tm = *context.cta->tcgen;
-  for (unsigned row = 0; row < m; ++row)
-    if (!tm.contains(destination + (row << 16), n))
-      return unsupported(inst, "dense FP8 MMA exceeds destination allocation");
-  mma_shared_reads shared_reads;
-  std::vector<uint8_t> a(m * 32), b(n * 32);
-  auto gather = [&](const tcgen05_shared_descriptor_t &sd, unsigned rows,
-                    std::vector<uint8_t> &values) {
-    shared_reads.begin_operand();
-    return tcgen05_gather_shared(
-        sd, rows, 32, 1, false, values,
-        [&](unsigned rank, uint32_t address, void *dst, unsigned bytes) {
-          shared_reads.add(address, bytes, rank);
-          return context.memory->read(memory_space::kShared, address, dst,
-                                      bytes);
-        });
-  };
-  if (!gather(ad, m, a) || !gather(bd, n, b))
-    return unsupported(inst,
-                       "dense FP8 operand is outside mapped shared memory");
-  const auto desc = tcgen05_decode_fp8_mma_descriptor(idesc);
-  const auto &predicate = inst.operands.back();
-  const bool accumulate =
-      state.read_uniform_predicate(predicate.index) != predicate.negated;
-  const auto input =
-      accumulate ? tm.memory.read_matrix_words({0, 0}, destination, m, n)
-                 : std::vector<uint32_t>{};
-  // Reuse only the arithmetic core with multiplicative identity scales.
-  // There are no scale-memory reads or block-scale descriptor decoding here.
-  const auto output = tcgen05_mma_mxf8f6f4_compute_words(
-      desc, a, b, std::vector<uint8_t>(m, 127), std::vector<uint8_t>(n, 127),
-      input, accumulate);
-  write_accumulator(tm, destination, output, m, n, false, disable_lanes.data());
-  context.tcgen_mma_effect = {true, true, m, n, 32, 1};
-  context.tcgen_mma_effect.timing =
-      tcgen05_metadata(tcgen05_mma_kind::fp8, desc);
-  context.tcgen_mma_effect.shared_reads = std::move(shared_reads.reads);
-  advance(inst, state);
-  return {step_status::kAdvanced, {}};
-}
-
 step_result fp4_mma(const instruction &inst, warp_state &state,
                     execution_context &context) {
   if (inst.opcode != "UTCOMMA" || inst.operands.size() != 7 || !context.cta ||
@@ -181,7 +101,7 @@ step_result mixed_mma(const instruction &inst, warp_state &state,
   if (inst.operands.size() == 6 ||
       (inst.operands.size() == 7 &&
        inst.operands[5].kind == operand_kind::kUniformRegister))
-    return dense_fp8_mma(inst, state, context);
+    return half_mma(inst, state, context);
   const unsigned group = inst.opcode == "UTCQMMA.2CTA" ? 2 : 1;
   if (inst.operands.size() != 7 || !context.cta || !context.memory)
     return unsupported(inst,

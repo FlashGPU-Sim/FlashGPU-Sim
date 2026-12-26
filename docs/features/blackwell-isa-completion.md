@@ -1,0 +1,54 @@
+# Blackwell TCGen05 ISA completion follow-up
+
+This is an incremental follow-up to the resource and synchronization work.
+It does not claim full Blackwell ISA coverage or new hardware calibration.
+Rubin-only forms remain outside this change.
+
+## Implemented and locally qualified
+
+- Equivalent compact MXFP4 default, `block32` and `scale_vec::2X` spellings;
+  mixed-format `block32` and `scale_vec::1X`. Numerical probes use non-unit
+  factors and nonzero scale-byte selectors.
+- Paired TF32 shared-A and TMEM-A, M128 folded and M256 full layouts,
+  independent physical A images for the N halves, accumulation and eight-word
+  output masks. F16/BF16 and TF32 share the physical TMEM layout helper.
+- E4M3/E5M2 paired shared-A and TMEM-A with independent physical images,
+  masks and accumulation, plus single-CTA TMEM-A. FP8 and TF32 now share
+  the unscaled frontend adapter path as well as the common layout backend.
+- F16/BF16 and TF32 `scale-input-d`, an immediate in [0,15], applied to the
+  input accumulator before adding the product. Tests include overwrite and
+  accumulate, F16/F32 output, paired masks, and illegal immediate forms.
+  Native resource projection distinguishes an optional mask register group
+  from the predicate followed by a scale immediate.
+
+Both frontends share arithmetic and layout code. Timed launches test the
+functional and resource-metadata paths together. Acceptance gates use the same
+executable for both frontends, and record executable, runtime and configuration
+hashes. The small cluster-validation topology is a functional qualification;
+its cycle totals are not B200 calibration data.
+
+## Work still in progress
+
+Remaining small-float shapes/output formats, ordinary FP6/FP4, mixed-format TMEM-A and transpose,
+paired compact FP4, NVFP4/block16, integer/sparse MMA, remaining WS shapes/types,
+A collectors/fused ashift, descriptor modes and transfer cross-products are
+tracked separately. A form accepted by `ptxas` is not necessarily executed by
+the simulator. `tests/native/tcgen05_isa/compile_forms.py` makes this distinction
+explicit; its kernels must never be launched.
+
+Final qualification also requires DeepInfer acceptance and a frozen native
+collection bundle. New timing and contention measurements remain pending on
+B200; this follow-up has not added unexplained fitted delays.
+
+## References
+
+- [PTX MMA syntax and semantics](https://docs.nvidia.com/cuda/parallel-thread-execution/#tcgen05-mma-instructions-mma)
+- [Matrix shapes and target restrictions](https://docs.nvidia.com/cuda/parallel-thread-execution/#tcgen05-matrix-shape)
+- [Tensor-memory data layouts](https://docs.nvidia.com/cuda/parallel-thread-execution/#tcgen05-data-path-layout-b)
+
+A separate scalar-conversion gap was found while building device-side FP8
+inputs: `cvt.rn.satfinite.e5m2x2.f32` and native
+`F2FP.SATFINITE.E5M2.F32.PACK_AB_MERGE_C` are unsupported. The paired MMA
+fixtures construct exactly representable input bytes directly; this does not
+qualify packed conversion semantics. Keep its future implementation independent
+of the TCGen05 feature.

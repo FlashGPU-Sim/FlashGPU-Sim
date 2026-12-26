@@ -1,16 +1,23 @@
 #include "../../gpu-sim.h"
+#include "dense_unscaled.h"
 #include "operands.h"
 #include "ptx_internal.h"
+class ptx_recognizer;
+typedef void *yyscan_t;
+#include "ptx.tab.h"
 
 namespace flash_gpgpu_sim {
-void tcgen05_mma_tf32_ptx(const ptx_instruction *inst,
-                          ptx_thread_info *thread) {
+template <typename T>
+static void dense_unscaled_mma_ptx(const ptx_instruction *inst,
+                                   ptx_thread_info *thread) {
   tcgen05_shared_reads shared_reads;
   const unsigned group = tcgen05_cta_group(inst);
   const auto targets = tcgen05_ptx_targets(inst, thread);
   const bool tmem_a = inst->operand_lookup(1).is_memory_operand();
-  const auto desc = tcgen05_decode_tf32_mma_descriptor(
-      tcgen05_read_operand(inst, thread, 3).u32, group);
+  constexpr bool tf32 = std::is_same_v<T, uint32_t>;
+  const auto raw = tcgen05_read_operand(inst, thread, 3).u32;
+  const auto desc = tf32 ? tcgen05_decode_tf32_mma_descriptor(raw, group)
+                         : tcgen05_decode_fp8_mma_descriptor(raw, group);
   const auto m = desc.m, n = desc.n, local_m = m / group;
   const bool folded = group == 2 && m == 128;
   unsigned enable = 4;
@@ -20,6 +27,7 @@ void tcgen05_mma_tf32_ptx(const ptx_instruction *inst,
                                                       thread, group);
     enable = 5;
   }
+  assert(tf32 || inst->get_num_operands() == enable + 1);
   const unsigned scale_input_d =
       tcgen05_read_scale_input_d(inst, thread, enable);
   const bool accumulate =
@@ -38,7 +46,7 @@ void tcgen05_mma_tf32_ptx(const ptx_instruction *inst,
     const auto sd = tcgen05_decode_mma_shared_descriptor(
         tcgen05_read_u64_operand(inst, thread, operand).u64);
     shared_reads.begin_operand();
-    std::vector<uint32_t> values;
+    std::vector<T> values;
     const bool ok = tcgen05_gather_shared(
         sd, rows, desc.k, group, false, values,
         [&](unsigned rank, uint32_t address, void *value, unsigned bytes) {
@@ -59,17 +67,16 @@ void tcgen05_mma_tf32_ptx(const ptx_instruction *inst,
     }
   std::vector<uint32_t> output;
   if (tmem_a) {
-    std::vector<std::vector<uint32_t>> physical(group);
+    std::vector<std::vector<T>> physical(group);
     for (unsigned rank = 0; rank < group; ++rank)
-      physical[rank] =
-          tm.read_matrix_words(scope(rank), aptr & 0xffff, 128, desc.k);
-    output = tcgen05_mma_tf32_tmem_a_compute_words(desc, physical, b, input,
-                                                   accumulate, folded,
-                                                   aptr >> 16, scale_input_d);
+      physical[rank] = tcgen05_unpack_dense_a<T>(tm.read_matrix_words(
+          scope(rank), aptr & 0xffff, 128, desc.k * sizeof(T) / 4));
+    output = tcgen05_dense_unscaled_tmem_compute(desc, physical, b, input,
+                                                 accumulate, folded, aptr >> 16,
+                                                 scale_input_d);
   } else {
-    output = tcgen05_mma_tf32_compute_words(m, n, gather(1, m), b, input,
-                                            accumulate, desc.negate_a,
-                                            desc.negate_b, scale_input_d);
+    output = tcgen05_dense_unscaled_compute(desc, gather(1, m), b, input,
+                                            accumulate, scale_input_d);
   }
   for (unsigned rank = 0; rank < group; ++rank) {
     const auto begin = output.begin() + rank * local_m * n;
@@ -79,9 +86,18 @@ void tcgen05_mma_tf32_ptx(const ptx_instruction *inst,
   }
   inst_t::tcgen05_dyn_info_t timing;
   timing.mma_work = 2ull * m * n * desc.k;
-  timing.mma = tcgen05_metadata(tcgen05_mma_kind::tf32, desc, group, tmem_a);
+  timing.mma =
+      tcgen05_metadata(tf32 ? tcgen05_mma_kind::tf32 : tcgen05_mma_kind::fp8,
+                       desc, group, tmem_a);
   tcgen05_account_shared(timing.mma, shared_reads.reads);
   const_cast<ptx_instruction *>(inst)->set_tcgen05_dyn_info(
       thread->get_laneid(), timing);
+}
+void tcgen05_mma_unscaled_ptx(const ptx_instruction *inst,
+                              ptx_thread_info *thread) {
+  if (tcgen05_has_option(inst, TCGEN05_KIND_TF32_OPTION))
+    dense_unscaled_mma_ptx<uint32_t>(inst, thread);
+  else
+    dense_unscaled_mma_ptx<uint8_t>(inst, thread);
 }
 } // namespace flash_gpgpu_sim

@@ -246,7 +246,7 @@ TEST(Tcgen05PairAdapter, Fp8RejectsTruncatedMaskBeforeSideEffects) {
   PairFixture f("UTCQMMA", operands.c_str());
   const auto result = f.run();
   EXPECT_EQ(result.status, step_status::kUnsupported);
-  EXPECT_NE(result.detail.find("invalid dense FP8 output-lane mask"),
+  EXPECT_NE(result.detail.find("invalid MMA mask register group"),
             std::string::npos);
   EXPECT_EQ(f.state.pc, 0u);
   EXPECT_FALSE(f.context.tcgen_mma_effect.valid);

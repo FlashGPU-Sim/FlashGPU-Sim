@@ -1,5 +1,7 @@
 # Blackwell paired-CTA extraction (private draft)
 
+Later ISA extensions and current boundaries: [completion follow-up](blackwell-isa-completion.md).
+
 > Historical extraction scope. For the assembled public draft #71, use the
 > [current functional coverage](blackwell-functional-coverage.md) and
 > [integration review](blackwell-integration-review.md).

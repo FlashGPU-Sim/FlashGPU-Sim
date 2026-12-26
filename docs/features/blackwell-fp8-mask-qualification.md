@@ -1,5 +1,7 @@
 # Dense FP8 mask qualification and public-fix integration
 
+Later ISA extensions and current boundaries: [completion follow-up](blackwell-isa-completion.md).
+
 This follow-up belongs to `feature/blackwell-timing-qualification`; it is not
 a claim that the individual feature-owner branches have been refreshed.
 No public PR is opened by this work.
