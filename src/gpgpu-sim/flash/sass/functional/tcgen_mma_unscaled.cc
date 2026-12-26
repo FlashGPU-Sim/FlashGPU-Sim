@@ -36,7 +36,9 @@ dense_unscaled_mma(const instruction &inst, warp_state &state,
       : tf32    ? tcgen05_decode_tf32_mma_descriptor(idesc, group)
                 : tcgen05_decode_fp8_mma_descriptor(idesc, group);
   const auto m = desc.m, n = desc.n, local_m = m / group;
-  const bool folded = group == 2 && m == 128;
+  // PTX Layout C: sparse M128/CTA2 uses half of each datapath,
+  // whereas dense M128/CTA2 folds the N halves (Layout B).
+  const bool folded = group == 2 && m == 128 && !sparse;
   if (!tcgen05_mma_tmem_alignment_supported(local_m, folded, destination,
                                             tmem_a, a_address) ||
       (tmem_a && desc.transpose_a))

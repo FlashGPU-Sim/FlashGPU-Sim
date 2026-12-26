@@ -33,10 +33,26 @@ Rubin-only forms remain outside this change.
 - Compact FP4 K64/block32 paired shared-A, M128 folded and M256 full layouts,
   two accumulated MMAs and nonzero scale selectors. Distinct peer/cluster signs
   and per-K-block factors check SFA ownership and the full replicated SFB image.
-  Both frontends now use the common scaled descriptor, packing and arithmetic
-  path. New compact pairs pass 2 tests/4 launches per frontend; existing
-  single-CTA scaled cases pass 4 tests/9 launches. The old runtime rejects the
-  exact new binary through both frontends. Compact TMEM-A remains separate.
+  Both frontends use the common scaled descriptor, packing and arithmetic
+  path. The original shared-A tests passed 2 tests/4 launches per frontend;
+  later tests also qualify compact TMEM-A and maximum N. Frozen binaries and
+  old-runtime rejection checks distinguish these incremental checkpoints.
+
+- Block-scaled mixed-format TMEM-A, transpose and differing A/B types;
+  compact NVFP4 block16 with UE8M0/UE4M3, block32 with UE8M0, single/paired
+  CTA and both A storage kinds. Block16 reads four scale bytes from ID0.
+- Dense I8 signed/unsigned combinations, S32 accumulation with modulo or
+  saturation, shared/TMEM A, masks and single/paired layouts.
+- Unscaled sparse I8/FP8/FP6/FP4 K64, F16/BF16 K32 and TF32 K16. One common
+  metadata expansion feeds the existing arithmetic. Half/TF32 metadata selectors
+  and row/K permutation differ from the byte formats. The Layout C correction
+  for sparse M128/CTA2 is undergoing requalification; earlier folded-layout
+  fixture passes are not evidence for that layout.
+- Block-scaled sparse mixed K64 and compact FP4 K128 with Blackwell v0 pair
+  sparsity. Shared/TMEM A, single/paired CTA (paired scaled sparse is M256 only),
+  block16/block32 and scale-vector aliases pass 8 tests/22 launches per frontend.
+  Scale spans double along expanded K; tests vary both metadata and factors.
+  No dense recurrence profile is assigned to these sparse forms.
 
 Both frontends share arithmetic and layout code. Timed launches test the
 functional and resource-metadata paths together. Acceptance gates use the same
@@ -46,9 +62,9 @@ its cycle totals are not B200 calibration data.
 
 ## Work still in progress
 
-Mixed-format block-scaled TMEM-A and transpose,
-NVFP4/block16, integer/sparse MMA, remaining WS shapes/types,
-A collectors/fused ashift, descriptor modes and transfer cross-products are
+Layout C requalification, WS shapes/types beyond the existing M64 half subset,
+WS sparse MMA, A collectors/fused ashift, descriptor modes and transfer
+cross-products are
 tracked separately. A form accepted by `ptxas` is not necessarily executed by
 the simulator. `tests/native/tcgen05_isa/compile_forms.py` makes this distinction
 explicit; its kernels must never be launched.

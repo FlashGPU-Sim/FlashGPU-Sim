@@ -21,10 +21,12 @@ __host__ __device__ unsigned mask_word(unsigned rank, unsigned partition) {
 }
 template <unsigned G, unsigned M, unsigned N, bool SA, bool SB, bool TA,
           bool Saturate, bool Mask, unsigned Init, bool Accumulate,
-          unsigned Swizzle = 0, bool Sparse = false>
+          unsigned Swizzle = 0, bool Sparse = false, bool Upper = false>
 __global__ __cluster_dims__(G, 1, 1) void integer_mma(unsigned *out) {
   constexpr unsigned LM = M / G, LN = N / G;
-  constexpr bool Fold = G == 2 && M == 128;
+  constexpr bool Fold = G == 2 && M == 128 && !Sparse;
+  constexpr unsigned Origin = Upper ? 16 : 0;
+  static_assert(!Upper || (Sparse && LM == 64));
   constexpr unsigned PN = Fold ? N / 2 : N;
   using A = MmaTestLayout<Swizzle, false, LM, 32, 1>;
   constexpr unsigned BK = Sparse ? 64 : 32;
@@ -136,21 +138,21 @@ __global__ __cluster_dims__(G, 1, 1) void integer_mma(unsigned *out) {
   asm volatile(                                                               \
       "{ .reg .pred p; setp.ne.u32 p,%9,0; "                                  \
       "tcgen05.mma.sp.cta_group::1.kind::i8 [%0]," AOP                         \
-      ",%2,[%3],%4,{%5,%6,%7,%8},p; }" :: "r"(base),                          \
-      CONSTRAINT(VALUE), "l"(bd), "r"(base + 288), "r"(desc),                  \
+      ",%2,[%3],%4,{%5,%6,%7,%8},p; }" :: "r"(base + (Origin << 16)),                          \
+      CONSTRAINT(VALUE), "l"(bd), "r"(base + 288 + (Origin << 16)), "r"(desc),                  \
       "r"(ma[0]), "r"(ma[1]), "r"(ma[2]), "r"(ma[3]),                         \
       "r"(unsigned(Accumulate)) : "memory")
 #define I8_SP_PAIR(AOP, CONSTRAINT, VALUE)                                    \
   asm volatile(                                                               \
       "{ .reg .pred p; setp.ne.u32 p,%13,0; "                                 \
       "tcgen05.mma.sp.cta_group::2.kind::i8 [%0]," AOP                         \
-      ",%2,[%3],%4,{%5,%6,%7,%8,%9,%10,%11,%12},p; }" :: "r"(base),           \
-      CONSTRAINT(VALUE), "l"(bd), "r"(base + 288), "r"(desc),                  \
+      ",%2,[%3],%4,{%5,%6,%7,%8,%9,%10,%11,%12},p; }" :: "r"(base + (Origin << 16)),           \
+      CONSTRAINT(VALUE), "l"(bd), "r"(base + 288 + (Origin << 16)), "r"(desc),                  \
       "r"(ma[0]), "r"(ma[1]), "r"(ma[2]), "r"(ma[3]), "r"(ma[4]),             \
       "r"(ma[5]), "r"(ma[6]), "r"(ma[7]), "r"(unsigned(Accumulate)) : "memory")
     if constexpr (G == 1) {
       if constexpr (TA) {
-        if constexpr (Sparse) { I8_SP_SINGLE("[%1]", "r", base + 256); }
+        if constexpr (Sparse) { I8_SP_SINGLE("[%1]", "r", base + 256 + (Origin << 16)); }
         else { I8_SINGLE("[%1]", "r", base + 256); }
       } else {
         if constexpr (Sparse) { I8_SP_SINGLE("%1", "l", ad); }
@@ -162,7 +164,7 @@ __global__ __cluster_dims__(G, 1, 1) void integer_mma(unsigned *out) {
           : "memory");
     } else {
       if constexpr (TA) {
-        if constexpr (Sparse) { I8_SP_PAIR("[%1]", "r", base + 256); }
+        if constexpr (Sparse) { I8_SP_PAIR("[%1]", "r", base + 256 + (Origin << 16)); }
         else { I8_PAIR("[%1]", "r", base + 256); }
       } else {
         if constexpr (Sparse) { I8_SP_PAIR("%1", "l", ad); }
@@ -191,7 +193,7 @@ __global__ __cluster_dims__(G, 1, 1) void integer_mma(unsigned *out) {
                  : "r"(base + col));
     asm volatile("tcgen05.wait::ld.sync.aligned;" ::: "memory");
     const unsigned row = Fold ? t % 64 : LM == 64 ? t / 32 * 16 + t % 16 : t;
-    if (Fold || LM != 64 || t % 32 < 16)
+    if (Fold || LM != 64 || (t % 32 >= Origin && t % 32 < Origin + 16))
       out[(blockIdx.x * LM + row) * N + (Fold ? t / 64 * PN : 0) + col] = value;
   }
   __syncthreads();
@@ -215,10 +217,12 @@ __global__ __cluster_dims__(G, 1, 1) void integer_mma(unsigned *out) {
 }
 template <unsigned G, unsigned M, unsigned N, bool SA, bool SB, bool TA = false,
           bool Saturate = false, bool Mask = false, unsigned Init = 0x11223344,
-          bool Accumulate = false, unsigned Swizzle = 0, bool Sparse = false>
+          bool Accumulate = false, unsigned Swizzle = 0, bool Sparse = false, bool Upper = false>
 void check_integer() {
   constexpr unsigned LM = M / G, LN = N / G;
-  constexpr bool Fold = G == 2 && M == 128;
+  constexpr bool Fold = G == 2 && M == 128 && !Sparse;
+  constexpr unsigned Origin = Upper ? 16 : 0;
+  static_assert(!Upper || (Sparse && LM == 64));
   unsigned *dst;
   ASSERT_EQ(cudaMalloc(&dst, 2 * M * N * 4), cudaSuccess);
   cudaLaunchConfig_t cfg{};
@@ -231,7 +235,7 @@ void check_integer() {
   cfg.numAttrs = 1;
   ASSERT_EQ(cudaLaunchKernelEx(&cfg,
                                integer_mma<G, M, N, SA, SB, TA, Saturate, Mask,
-                                           Init, Accumulate, Swizzle, Sparse>,
+                                           Init, Accumulate, Swizzle, Sparse, Upper>,
                                dst),
             cudaSuccess);
   ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
@@ -243,7 +247,7 @@ void check_integer() {
     for (unsigned col = 0; col < N; ++col) {
       const unsigned rank = row / LM % G, cluster = row / M, local = row % LM;
       const unsigned physical = Fold       ? local + (col / (N / 2)) * 64
-                                : LM == 64 ? local / 16 * 32 + local % 16
+                                : LM == 64 ? local / 16 * 32 + local % 16 + Origin
                                            : local;
       int64_t expected =
           Accumulate
@@ -309,7 +313,7 @@ TEST(Tcgen05SparseByteMma, IntegerMasksAndSaturation) {
   check_integer<1, 64, 16, true, true, true, true, true, 0x7fffff00, true, 4, true>();
   check_integer<1, 128, 32, true, false, false, false, true, 0x80000100, true, 2, true>();
 }
-TEST(Tcgen05SparseByteMma, PairedIntegerFoldedAndFull) {
+TEST(Tcgen05SparseByteMma, PairedIntegerHalfDatapathsAndFull) {
   check_integer<2, 128, 32, true, true, false, false, false, 7, true, 0, true>();
   check_integer<2, 128, 64, true, false, true, false, false, 7, true, 0, true>();
   check_integer<2, 256, 64, false, true, false, false, false, 7, true, 4, true>();
@@ -320,3 +324,8 @@ TEST(Tcgen05SparseByteMma, PairedIntegerMasksAndSaturation) {
   check_integer<2, 256, 32, true, true, false, false, true, 0x7fffff00, true, 4, true>();
 }
 }  // namespace
+
+TEST(Tcgen05SparseByteMma, PairedIntegerUpperHalfDatapaths) {
+  check_integer<2, 128, 32, true, false, true, true, true, 0x80000100, true, 4, true, true>();
+  check_integer<2, 128, 64, false, true, false, false, true, 7, true, 0, true, true>();
+}

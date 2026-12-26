@@ -59,8 +59,8 @@ inline bool tcgen05_sparse_pair_valid(unsigned nibble) {
 }
 
 // Convert shared logical A or TMEM physical A into expanded physical images.
-// The existing common TMEM assembler then handles CTA2 folded N partitions.
-// Metadata may differ between the two folded images even for shared A.
+// The common TMEM assembler then selects full or half datapaths. Sparse
+// CTA2/M128 uses Layout C, unlike the folded Layout B of dense CTA2/M128.
 template <typename T>
 bool tcgen05_expand_sparse_a(const tcgen05_mma_descriptor_t &d,
                              const std::vector<T> &shared_a,
@@ -80,6 +80,8 @@ bool tcgen05_expand_sparse_a(const tcgen05_mma_descriptor_t &d,
   assert(d.sparse && (group == 1 || group == 2));
   assert(d.k == (compact_fp4 ? 128u : bytes ? 64u : tf32 ? 16u : 32u));
   const unsigned local_m = d.m / group;
+  assert(!(group == 2 && local_m == 64 && folded) &&
+         "Sparse M128/CTA2 requires half-datapath Layout C, not Layout B");
   assert((tmem_a.empty() && shared_a.size() == d.m * packed_k) ||
          tmem_a.size() == group);
   assert(origin == 0 || (!folded && local_m == 64 && origin == 16));

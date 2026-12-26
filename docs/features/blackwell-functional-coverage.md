@@ -1,6 +1,9 @@
 # Blackwell functional review — 2026-12-25
 
-This is the current functional boundary of draft #71. The extraction documents
+This records the resource/synchronization checkpoint of draft #71. The later
+[ISA completion follow-up](blackwell-isa-completion.md) supersedes the arithmetic
+coverage rows and exclusions below; it distinguishes local execution from
+native qualification. The extraction documents
 retain earlier branch checkpoints; their historical "private" or "not yet
 implemented" statements are not a current support matrix. See the
 [integration review](blackwell-integration-review.md) for dependency heads and

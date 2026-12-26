@@ -28,26 +28,31 @@ TEST(Tcgen05SparseByte, DescriptorAndInvalidMetadata) {
   EXPECT_FALSE(tcgen05_expand_sparse_a(d, std::vector<uint8_t>(128 * 32, 3), {},
                                        metadata, false, 0, expanded));
 }
-TEST(Tcgen05SparseByte, FoldedSharedAUsesEachMetadataImage) {
+TEST(Tcgen05SparseByte, PairedLayoutCUsesHalfDatapaths) {
   const auto d = tcgen05_decode_sparse_byte_descriptor(
       (8u << 24) | (4u << 17) | (2u << 4) | 4, 2, true);
-  std::vector<std::vector<uint32_t>> meta(
-      2, std::vector<uint32_t>(256, 0x44444444));
-  for (auto &peer : meta)
-    for (unsigned row = 64; row < 128; ++row)
-      peer[row * 2] = peer[row * 2 + 1] = 0xeeeeeeee;
-  std::vector<std::vector<uint8_t>> a;
-  ASSERT_TRUE(tcgen05_expand_sparse_a(d, std::vector<uint8_t>(128 * 32, 1), {},
-                                      meta, true, 0, a));
-  std::vector<uint8_t> b(32 * 64);
-  for (unsigned c = 0; c < 32; ++c)
-    for (unsigned k = 0; k < 64; ++k) b[c * 64 + k] = k % 4 + 1;
-  const auto out =
-      tcgen05_dense_unscaled_tmem_compute(d, a, b, {}, false, true, 0, 0);
-  for (unsigned r = 0; r < 128; ++r)
+  std::vector<std::vector<uint32_t>> meta(2, std::vector<uint32_t>(256));
+  for (unsigned origin : {0u, 16u}) {
+    for (unsigned rank = 0; rank < 2; ++rank)
+      for (unsigned r = 0; r < 64; ++r) {
+        const unsigned physical = r / 16 * 32 + r % 16 + origin;
+        meta[rank][physical * 2] = meta[rank][physical * 2 + 1] = rank ? 0xeeeeeeee : 0x44444444;
+      }
+    std::vector<std::vector<uint8_t>> a;
+    ASSERT_TRUE(tcgen05_expand_sparse_a(d, std::vector<uint8_t>(128 * 32, 1), {}, meta, false, origin, a));
+    std::vector<uint8_t> b(32 * 64);
     for (unsigned c = 0; c < 32; ++c)
-      EXPECT_EQ(out[r * 32 + c], c < 16 ? 48u : 112u);
+      for (unsigned k = 0; k < 64; ++k) b[c * 64 + k] = k % 4 + 1;
+    const auto out = tcgen05_dense_unscaled_tmem_compute(d, a, b, {}, false, false, origin, 0);
+    for (unsigned r = 0; r < 128; ++r)
+      for (unsigned c = 0; c < 32; ++c) EXPECT_EQ(out[r * 32 + c], r < 64 ? 48u : 112u);
+    for (const auto &part : a)
+      for (unsigned physical = 0; physical < 128; ++physical)
+        if ((physical % 32 < 16) != (origin == 0))
+          for (unsigned k = 0; k < 64; ++k) EXPECT_EQ(part[physical * 64 + k], 0u);
+  }
 }
+
 TEST(Tcgen05SparseByte, HalfDatapathsAndTransposedSharedRows) {
   auto d = tcgen05_decode_sparse_byte_descriptor(
       (4u << 24) | (2u << 17) | (1u << 15) | (1u << 4) | 4, 1, false);

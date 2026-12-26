@@ -43,7 +43,7 @@ The new block16 forms have no measured recurrence profile and must not use
 the existing block32 calibration as evidence of timing accuracy.
 
 `Tcgen05SparseByteMma.*` covers SM100 ordinary K64 sparse I8 and
-f8f6f4, including nonuniform 2:4 indices, shared/TMEM A, folded/full CTA2,
+f8f6f4, including nonuniform 2:4 indices, shared/TMEM A, half-datapath/full CTA2,
 transpose, packed FP6/FP4, output masks and integer saturation. Both frontends
 use the common expansion and MMA backends. Sparse work counts actual nonzero
 multiply-adds, with the logical K retained in metadata; no dense recurrence
@@ -55,3 +55,15 @@ transpose, F16 output and scale-input-d. These metadata layouts exchange a row
 bit with the upper K half; they do not use the byte-format row layout. The
 same generic expansion feeds the existing half/TF32 arithmetic backends.
 This is simulator qualification and compiler acceptance, not B200 measurement.
+
+`Tcgen05SparseScaledMma.*` covers mixed K64 and compact K128 sparse forms,
+including FP4 v0 pair sparsity, single/paired CTA, shared/TMEM A, block16/block32,
+non-unit UE8M0/UE4M3 scales and equivalent spellings. Each sparse scale factor
+covers twice its encoded block size along expanded K. Paired scaled sparse is
+M256 only. The suite includes nonuniform metadata, per-row/K values and scale
+selectors; these are local numerical tests, not measured B200 timing.
+
+Sparse M128/CTA2 uses **Layout C**, not the folded dense Layout B. The paired
+fixtures now read all N columns from sixteen datapaths in each warp partition,
+with the same0/16 alignment in A, D and metadata. Tests cover both alignments;
+the old folded model fails the corrected numerical oracle.

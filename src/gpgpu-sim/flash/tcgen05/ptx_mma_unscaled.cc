@@ -27,7 +27,9 @@ static void dense_unscaled_mma_ptx(const ptx_instruction *inst,
       : tf32    ? tcgen05_decode_tf32_mma_descriptor(raw, group)
                 : tcgen05_decode_fp8_mma_descriptor(raw, group);
   const auto m = desc.m, n = desc.n, local_m = m / group;
-  const bool folded = group == 2 && m == 128;
+  // PTX Layout C: sparse M128/CTA2 uses half of each datapath,
+  // whereas dense M128/CTA2 folds the N halves (Layout B).
+  const bool folded = group == 2 && m == 128 && !sparse;
   unsigned enable = descriptor_operand + 1;
   std::vector<uint32_t> disable_lanes(4 * group, 0);
   if (inst->operand_lookup(enable).is_vector()) {
