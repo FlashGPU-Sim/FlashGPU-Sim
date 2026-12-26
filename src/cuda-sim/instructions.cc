@@ -1183,6 +1183,33 @@ void addp_impl(const ptx_instruction *pI, ptx_thread_info *thread) {
   thread->set_operand_value(dst, data, i_type, thread, pI, overflow, carry);
 }
 
+namespace {
+// Packed .u16x2/.s16x2 arithmetic operates on the two 16-bit lanes of a
+// .b32 register independently: no carry, borrow, or comparison crosses
+// the lane boundary.
+unsigned packed16x2_add(unsigned a, unsigned b) {
+  unsigned lo = ((a & 0xFFFFu) + (b & 0xFFFFu)) & 0xFFFFu;
+  unsigned hi = (((a >> 16) & 0xFFFFu) + ((b >> 16) & 0xFFFFu)) & 0xFFFFu;
+  return (hi << 16) | lo;
+}
+unsigned packed16x2_minmax(unsigned a, unsigned b, bool is_signed,
+                           bool is_max, bool relu) {
+  unsigned result = 0;
+  for (unsigned lane = 0; lane < 2; lane++) {
+    int av = static_cast<int>((a >> (16 * lane)) & 0xFFFFu);
+    int bv = static_cast<int>((b >> (16 * lane)) & 0xFFFFu);
+    if (is_signed) {
+      if (av & 0x8000) av -= 0x10000;
+      if (bv & 0x8000) bv -= 0x10000;
+    }
+    int r = is_max ? (av > bv ? av : bv) : (av < bv ? av : bv);
+    if (relu && r < 0) r = 0;
+    result |= (static_cast<unsigned>(r) & 0xFFFFu) << (16 * lane);
+  }
+  return result;
+}
+}  // namespace
+
 void add_impl(const ptx_instruction *pI, ptx_thread_info *thread) {
   ptx_reg_t src1_data, src2_data, data;
   int overflow = 0;
@@ -1249,6 +1276,10 @@ void add_impl(const ptx_instruction *pI, ptx_thread_info *thread) {
     case F16_TYPE:
       data.f16 = src1_data.f16 + src2_data.f16;
       break;  // assert(0); break;
+    case U16X2_TYPE:
+    case S16X2_TYPE:
+      data.u32 = packed16x2_add(src1_data.u32, src2_data.u32);
+      break;
     case F16X2_TYPE: {
       uint16_t s1lo = static_cast<uint16_t>(src1_data.u32 & 0xFFFFu);
       uint16_t s1hi = static_cast<uint16_t>((src1_data.u32 >> 16) & 0xFFFFu);
@@ -4803,6 +4834,12 @@ void max_impl(const ptx_instruction *pI, ptx_thread_info *thread) {
     case U16_TYPE:
       d.u16 = MY_MAX_I(a.u16, b.u16);
       break;
+    case U16X2_TYPE:
+      d.u32 = packed16x2_minmax(a.u32, b.u32, false, true, false);
+      break;
+    case S16X2_TYPE:
+      d.u32 = packed16x2_minmax(a.u32, b.u32, true, true, pI->relu_mode());
+      break;
     case U32_TYPE:
       d.u32 = MY_MAX_I(a.u32, b.u32);
       break;
@@ -4856,6 +4893,12 @@ void min_impl(const ptx_instruction *pI, ptx_thread_info *thread) {
   switch (i_type) {
     case U16_TYPE:
       d.u16 = MY_MIN_I(a.u16, b.u16);
+      break;
+    case U16X2_TYPE:
+      d.u32 = packed16x2_minmax(a.u32, b.u32, false, false, false);
+      break;
+    case S16X2_TYPE:
+      d.u32 = packed16x2_minmax(a.u32, b.u32, true, false, pI->relu_mode());
       break;
     case U32_TYPE:
       d.u32 = MY_MIN_I(a.u32, b.u32);

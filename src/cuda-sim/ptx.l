@@ -389,6 +389,8 @@ breakaddr  TC; yylval->int_value = BREAKADDR_OP; return OPCODE;
 \.s64  TC;  return S64_TYPE;
 \.u8   TC;  return U8_TYPE;
 \.u16  TC;  return U16_TYPE;
+\.u16x2  TC;  return U16X2_TYPE;
+\.s16x2  TC;  return S16X2_TYPE;
 \.u32  TC;  return U32_TYPE;
 \.u64  TC;  return U64_TYPE;
 \.f16  TC;  return F16_TYPE;
@@ -433,6 +435,7 @@ breakaddr  TC; yylval->int_value = BREAKADDR_OP; return OPCODE;
 
 \.satfinite	TC; return SATFINITE_OPTION;
 \.sat	TC; return SAT_OPTION;
+\.relu	TC; return RELU_OPTION;
 
 \.l		TC; return LEFT_OPTION;
 \.r		TC; return RIGHT_OPTION;
