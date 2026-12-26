@@ -55,6 +55,8 @@ def main():
 
     env = {k: v for k, v in os.environ.items()
            if not k.startswith(('FLASHGPU_', 'PTX_SIM_')) and k not in ('LD_PRELOAD', 'LD_LIBRARY_PATH')}
+    # Keep interpreter caches out of the versioned package on the remote host.
+    env['PYTHONDONTWRITEBYTECODE'] = '1'
     save()
     for index, command in enumerate(commands):
         # A failed experimental family must not discard the rest of the rented
