@@ -13,7 +13,8 @@ flags=(-std=c++17 -O2 -lineinfo -gencode arch=compute_100a,code=sm_100a -gencode
 mkdir "$out/source" "$out/objects" "$out/cubins" "$out/ptx"
 cp "$root/tests/src/tcgen05/"*.h "$out/source/"
 cp "$root/tests/arch/sm100.toml" "$out/source/"
-cp "$root/tests/native/tcgen05_isa/"{build_correctness.sh,README.md} "$out/source/"
+cp "$root/tests/native/tcgen05_isa/"{build_correctness.sh,collect_correctness.py,README.md} "$out/source/"
+cp "$root/tests/native/tcgen05_isa/collect_correctness.py" "$out/collect_correctness.py"
 # Keep the native matrix synchronized with the actual architecture manifest.
 python3 - "$out/source/sm100.toml" > "$out/source-list.txt" <<'PY'
 import re, sys

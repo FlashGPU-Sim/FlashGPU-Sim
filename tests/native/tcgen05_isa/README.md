@@ -20,3 +20,15 @@ that the simulator implements the form, or replace a numerical/native test.
 `scale-input-d` uses an immediate in [0,15] for F16/TF32. Negative controls
 require rejection of a register shift, out-of-range shift and FP8 shift.
 Rubin-only ordinary B collectors, TI16 and LUT decompression are excluded.
+
+`collect_correctness.py NEW_RESULT_DIRECTORY` in a built package verifies all
+package hashes, then runs each GoogleTest case in a fresh native process and
+profiles each passing case with NCU full/base clocks and cold-cache replay.
+Failures are recorded per case and do not discard the rest of the session.
+A timeout terminates the profiler and its workload process group. Numerical
+pass requires a nonempty, passing GoogleTest XML result; zero matching tests
+cannot count as a pass. Reports, raw outputs, clocks and hashes stay separate.
+`--plan-only` checks the package and lists cases without GPU access. This
+collector covers correctness and full counters; the final isolated timing and
+competition probes remain separate work. No application-clock change or
+shutdown command is issued.
