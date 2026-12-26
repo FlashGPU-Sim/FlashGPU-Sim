@@ -242,6 +242,41 @@ std::vector<uint16_t> tcgen05_tmem_manager_t::read_matrix_packed_u16(
   return result;
 }
 
+std::vector<uint8_t> tcgen05_tmem_manager_t::read_scale_matrix(
+    const tcgen05_tmem_scope_t &scope, uint32_t address, uint32_t rows,
+    uint32_t scale_vec, uint32_t scale_factor_id) const {
+  std::lock_guard<tcgen05_tmem_spinlock_t> lock(m_mutex);
+  assert(rows > 0 && "TCGen05 TMEM scale read must be non-empty");
+  assert(scale_vec == 1 || scale_vec == 2 || scale_vec == 4);
+  assert(scale_factor_id + scale_vec <= 4 &&
+         "TCGen05 scale-factor ID is out of range for scale_vec");
+
+  const uint32_t columns = (rows + 31) / 32;
+  const scope_state_t *state = find_scope(scope);
+  assert(state && "TCGen05 TMEM scale read from unknown scope");
+  const uint32_t base_address = address & 0x00ffffffu;
+  assert(find_accessible_allocation_containing(*state, base_address,
+                                               columns) != nullptr &&
+         "TCGen05 TMEM scale read outside allocation");
+
+  tcgen05_tmem_address_t decoded = tcgen05_decode_tmem_address(base_address);
+  std::vector<uint8_t> result(rows * scale_vec, 0);
+  for (uint32_t row = 0; row < rows; ++row) {
+    const uint32_t lane = decoded.lane + (row % 32);
+    const uint32_t column = decoded.column + (row / 32);
+    uint32_t word = 0;
+    auto it = state->words.find(tcgen05_encode_tmem_address(lane, column));
+    if (it != state->words.end())
+      word = it->second;
+    for (uint32_t i = 0; i < scale_vec; ++i) {
+      result[row * scale_vec + i] = static_cast<uint8_t>(
+          (word >> (8 * (scale_factor_id + i))) & 0xff);
+    }
+  }
+  return result;
+}
+
+
 void tcgen05_tmem_manager_t::clear_cta(unsigned sm_id, unsigned cta_id) {
   std::lock_guard<tcgen05_tmem_spinlock_t> lock(m_mutex);
   for (auto it = m_scopes.begin(); it != m_scopes.end();) {
