@@ -140,10 +140,11 @@ static void tcgen05_mma_mxf4_ptx(const ptx_instruction *inst,
   tcgen05_shared_reads shared_reads;
   tcgen05_assert_cta_group1(inst);
   assert(inst->get_num_operands() == 7 &&
-         tcgen05_has_option(inst, TCGEN05_BLOCK_SCALE_OPTION) &&
-         tcgen05_has_option(inst, TCGEN05_BLOCK32_OPTION));
+         tcgen05_has_option(inst, TCGEN05_BLOCK_SCALE_OPTION));
+  // On Blackwell compact MXFP4, omitted scale size, block32 and
+  // scale_vec::2X select the same two scales per K64 instruction.
   assert(!tcgen05_has_option(inst, TCGEN05_BLOCK16_OPTION) &&
-         !tcgen05_has_option(inst, TCGEN05_SCALE_VEC_2X_OPTION) &&
+         !tcgen05_has_option(inst, TCGEN05_SCALE_VEC_1X_OPTION) &&
          !tcgen05_has_option(inst, TCGEN05_SCALE_VEC_4X_OPTION));
   assert(!inst->operand_lookup(1).is_memory_operand());
   const auto desc = tcgen05_decode_mxf4_mma_descriptor(

@@ -6,7 +6,8 @@
 #include <vector>
 
 namespace {
-template <bool Mixed, unsigned Compact = 0, unsigned Issuer = 0>
+template <bool Mixed, unsigned Compact = 0, unsigned Issuer = 0,
+          unsigned ScaleSyntax = 0>
 __global__ void mma_commit(float *out) {
   __shared__ __align__(16) unsigned short a[128 * 16], b[8 * 16];
   __shared__ __align__(8) unsigned long long barrier;
@@ -51,23 +52,40 @@ __global__ void mma_commit(float *out) {
       const unsigned id = Compact == 2 ? 2 : 0;
       const unsigned desc = (1u << 27) | (1u << 23) | (1u << 17) | (1u << 7) |
                             (1u << 10) | (id << 29) | (id << 4);
-      asm volatile(
-          "{ .reg .pred p; mov.pred p,0; "
-          "tcgen05.mma.cta_group::1.kind::mxf4.block_scale.block32 "
-          "[%0],%1,%2,%3,[%4],[%5],p; "
-          "mov.pred p,1; "
-          "tcgen05.mma.cta_group::1.kind::mxf4.block_scale.block32 "
-          "[%0],%1,%2,%3,[%4],[%5],p; }" ::"r"(tmem),
-          "l"(ad), "l"(bd), "r"(desc), "r"(tmem + 16), "r"(tmem + 20)
-          : "memory");
+#define COMPACT_MMA(SUFFIX)                                                 \
+      asm volatile(                                                        \
+          "{ .reg .pred p; mov.pred p,0; "                                  \
+          "tcgen05.mma.cta_group::1.kind::mxf4.block_scale" SUFFIX          \
+          " [%0],%1,%2,%3,[%4],[%5],p; mov.pred p,1; "                      \
+          "tcgen05.mma.cta_group::1.kind::mxf4.block_scale" SUFFIX          \
+          " [%0],%1,%2,%3,[%4],[%5],p; }" ::"r"(tmem),                     \
+          "l"(ad), "l"(bd), "r"(desc), "r"(tmem + 16), "r"(tmem + 20)    \
+          : "memory")
+      if constexpr (ScaleSyntax == 1) {
+        COMPACT_MMA("");
+      } else if constexpr (ScaleSyntax == 2) {
+        COMPACT_MMA(".scale_vec::2X");
+      } else {
+        COMPACT_MMA(".block32");
+      }
+#undef COMPACT_MMA
     } else if constexpr (Mixed) {
       const unsigned desc = (1u << 27) | (1u << 23) | (1u << 17) | (5u << 7);
-      asm volatile(
-          "{ .reg .pred p; mov.pred p,0; "
-          "tcgen05.mma.cta_group::1.kind::mxf8f6f4.block_scale "
-          "[%0],%1,%2,%3,[%4],[%5],p; }" ::"r"(tmem),
-          "l"(ad), "l"(bd), "r"(desc), "r"(tmem + 16), "r"(tmem + 20)
-          : "memory");
+#define MIXED_MMA(SUFFIX)                                                   \
+      asm volatile(                                                        \
+          "{ .reg .pred p; mov.pred p,0; "                                  \
+          "tcgen05.mma.cta_group::1.kind::mxf8f6f4.block_scale" SUFFIX      \
+          " [%0],%1,%2,%3,[%4],[%5],p; }" ::"r"(tmem),                     \
+          "l"(ad), "l"(bd), "r"(desc), "r"(tmem + 16), "r"(tmem + 20)    \
+          : "memory")
+      if constexpr (ScaleSyntax == 1) {
+        MIXED_MMA(".block32");
+      } else if constexpr (ScaleSyntax == 2) {
+        MIXED_MMA(".scale_vec::1X");
+      } else {
+        MIXED_MMA("");
+      }
+#undef MIXED_MMA
     } else {
       const unsigned desc = (8u << 24) | (1u << 17) | 0x10;
       asm volatile(
@@ -166,6 +184,36 @@ TEST(Tcgen05Mma, CompactFp4Block32ScaleSelectorsAndAccumulate) {
   }
   ASSERT_EQ(cudaFree(device), cudaSuccess);
 }
+
+namespace {
+template <unsigned Compact, unsigned Syntax>
+void check_scale_alias(float *device) {
+  mma_commit<true, Compact, 0, Syntax><<<1, 128>>>(device);
+  ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
+  std::vector<float> out(128 * 8);
+  ASSERT_EQ(cudaMemcpy(out.data(), device, out.size() * 4, cudaMemcpyDeviceToHost),
+            cudaSuccess);
+  const float expected = Compact == 2 ? 640.0f : Compact == 1 ? 136.0f : 32.0f;
+  for (unsigned i = 0; i < out.size(); ++i)
+    EXPECT_EQ(out[i], expected) << Compact << ':' << Syntax << ':' << i;
+}
+TEST(Tcgen05Mma, CompactFp4ScaleSyntaxAliases) {
+  float *device;
+  ASSERT_EQ(cudaMalloc(&device, 128 * 8 * 4), cudaSuccess);
+  check_scale_alias<1, 1>(device);
+  check_scale_alias<1, 2>(device);
+  check_scale_alias<2, 1>(device);
+  check_scale_alias<2, 2>(device);
+  EXPECT_EQ(cudaFree(device), cudaSuccess);
+}
+TEST(Tcgen05Mma, MixedScaleSyntaxAliases) {
+  float *device;
+  ASSERT_EQ(cudaMalloc(&device, 128 * 8 * 4), cudaSuccess);
+  check_scale_alias<0, 1>(device);
+  check_scale_alias<0, 2>(device);
+  EXPECT_EQ(cudaFree(device), cudaSuccess);
+}
+}  // namespace
 
 namespace {
 template <unsigned M>
