@@ -31,7 +31,10 @@
 
 #include <pthread.h>
 #include <time.h>
+#include <functional>
 #include <list>
+#include <memory>
+#include <mutex>
 #include "abstract_hardware_model.h"
 
 // class stream_barrier {
@@ -46,38 +49,71 @@
 
 struct CUevent_st {
  public:
-  CUevent_st(bool blocking) {
-    m_uid = ++m_next_event_uid;
-    m_blocking = blocking;
-    m_updates = 0;
-    m_wallclock = 0;
-    m_gpu_tot_sim_cycle = 0;
-    m_issued = 0;
-    m_done = false;
-  }
+  // Flag values match CUevent_flags / cudaEvent* in the CUDA headers.
+  static constexpr unsigned kBlockingSync = 0x1;
+  static constexpr unsigned kDisableTiming = 0x2;
+  static constexpr unsigned kInterprocess = 0x4;
+
+  explicit CUevent_st(unsigned flags)
+      : m_uid(++m_next_event_uid),
+        m_flags(flags),
+        m_state(std::make_shared<State>()) {}
+  explicit CUevent_st(bool blocking)
+      : CUevent_st(blocking ? kBlockingSync : 0u) {}
+  // An imported IPC event is a distinct handle (own uid and flags) that
+  // shares the exported event's completion state, so recording or waiting
+  // through either handle is observed through the other.
+  CUevent_st(CUevent_st *shared_with, unsigned flags)
+      : m_uid(++m_next_event_uid),
+        m_flags(flags),
+        m_state(shared_with->m_state) {}
+
   void update(double cycle, time_t clk) {
-    m_updates++;
-    m_wallclock = clk;
-    m_gpu_tot_sim_cycle = cycle;
-    m_done = true;
+    std::lock_guard<std::mutex> lock(m_state->mutex);
+    m_state->updates++;
+    m_state->wallclock = clk;
+    m_state->gpu_tot_sim_cycle = cycle;
   }
-  // void set_done() { assert(!m_done); m_done=true; }
   int get_uid() const { return m_uid; }
-  unsigned num_updates() const { return m_updates; }
-  bool done() const { return m_updates == m_issued; }
-  time_t clock() const { return m_wallclock; }
-  double sim_cycle() const { return m_gpu_tot_sim_cycle; }
-  void issue() { m_issued++; }
-  unsigned int num_issued() const { return m_issued; }
+  unsigned flags() const { return m_flags; }
+  bool disable_timing() const { return (m_flags & kDisableTiming) != 0; }
+  bool interprocess() const { return (m_flags & kInterprocess) != 0; }
+  unsigned num_updates() const {
+    std::lock_guard<std::mutex> lock(m_state->mutex);
+    return m_state->updates;
+  }
+  bool done() const {
+    std::lock_guard<std::mutex> lock(m_state->mutex);
+    return m_state->updates == m_state->issued;
+  }
+  time_t clock() const {
+    std::lock_guard<std::mutex> lock(m_state->mutex);
+    return m_state->wallclock;
+  }
+  double sim_cycle() const {
+    std::lock_guard<std::mutex> lock(m_state->mutex);
+    return m_state->gpu_tot_sim_cycle;
+  }
+  void issue() {
+    std::lock_guard<std::mutex> lock(m_state->mutex);
+    m_state->issued++;
+  }
+  unsigned int num_issued() const {
+    std::lock_guard<std::mutex> lock(m_state->mutex);
+    return m_state->issued;
+  }
 
  private:
+  struct State {
+    std::mutex mutex;
+    unsigned int updates = 0;
+    unsigned int issued = 0;
+    time_t wallclock = 0;
+    double gpu_tot_sim_cycle = 0;
+  };
   int m_uid;
-  bool m_blocking;
-  bool m_done;
-  unsigned int m_updates;
-  unsigned int m_issued;
-  time_t m_wallclock;
-  double m_gpu_tot_sim_cycle;
+  unsigned m_flags;
+  std::shared_ptr<State> m_state;
 
   static int m_next_event_uid;
 };
@@ -91,7 +127,8 @@ enum stream_operation_type {
   stream_memcpy_from_symbol,
   stream_kernel_launch,
   stream_event,
-  stream_wait_event
+  stream_wait_event,
+  stream_attach_mem
 };
 
 class stream_operation {
@@ -146,6 +183,19 @@ class stream_operation {
     m_event = e;
     m_cnt = m_event->num_issued();
     m_stream = stream;
+    m_done = false;
+  }
+  // Stream-ordered host-side state change (cudaStreamAttachMemAsync /
+  // cuStreamAttachMemAsync). The callback runs on the simulation thread
+  // when the operation reaches the front of its stream, so the association
+  // change is ordered against kernels and copies in the same stream.
+  stream_operation(struct CUstream_st *stream,
+                   std::function<void()> attach_callback) {
+    m_kernel = NULL;
+    m_type = stream_attach_mem;
+    m_event = NULL;
+    m_stream = stream;
+    m_attach_callback = std::move(attach_callback);
     m_done = false;
   }
   stream_operation(const void *host_address_src, size_t device_address_dst,
@@ -220,6 +270,12 @@ class stream_operation {
   bool m_sim_mode;
   kernel_info_t *m_kernel;
   struct CUevent_st *m_event;
+  std::function<void()> m_attach_callback;
+
+ public:
+  const std::function<void()> &attach_callback() const {
+    return m_attach_callback;
+  }
 };
 struct CUstream_st {
  public:
