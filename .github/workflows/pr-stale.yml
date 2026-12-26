@@ -1,0 +1,83 @@
+name: PR Stale
+
+on:
+  schedule:
+    - cron: '32 3 * * *'
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: Preview reminders and closures without applying changes
+        type: boolean
+        default: true
+
+permissions: {}
+
+jobs:
+  stale:
+    if: github.repository == 'FlashGPU-Sim/FlashGPU-Sim' && github.ref == 'refs/heads/flash'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    concurrency:
+      group: pr-stale
+      cancel-in-progress: false
+    permissions:
+      actions: write # actions/stale saves progress in the Actions cache.
+      issues: write
+      pull-requests: write
+    env:
+      DRY_RUN: ${{ github.event_name == 'workflow_dispatch' && github.event.inputs.dry_run != 'false' }}
+    steps:
+      - name: Check the author queue and prepare the warning label
+        uses: actions/github-script@ed597411d8f924073f98dfc5c65a23a2325f34cd # v8.0.0
+        with:
+          script: |
+            // actions/stale filters by label across the repository, without a base branch filter.
+            const prs = await github.paginate(github.rest.pulls.list, {
+              ...context.repo, state: 'open', per_page: 100,
+            });
+            const outside = prs.filter(pr => {
+              if (pr.base.ref === 'flash' || pr.draft || pr.locked) return false;
+              const labels = pr.labels.map(label => label.name.toLowerCase());
+              return labels.includes('needs-author') && !labels.includes('needs-review');
+            });
+            if (outside.length) {
+              throw new Error('Check needs-author on the following PRs outside flash ' +
+                outside.map(pr => '#' + pr.number).join(', '));
+            }
+            if (process.env.DRY_RUN !== 'false') return;
+            const label = { ...context.repo, name: 'stale' };
+            try {
+              await github.rest.issues.getLabel(label);
+            } catch (error) {
+              if (error.status !== 404) throw error;
+              await github.rest.issues.createLabel({
+                ...label, color: 'b60205', description: 'Awaiting activity before automatic closure.',
+              });
+            }
+
+      - name: Remind authors and close inactive PRs
+        uses: actions/stale@4391f3da665fdf50b6810c1a66712fb9ba21aa93 # v11.0.0
+        with:
+          debug-only: ${{ env.DRY_RUN }}
+          only-pr-labels: needs-author
+          exempt-pr-labels: needs-review
+          exempt-draft-pr: true
+          days-before-issue-stale: -1
+          days-before-issue-close: -1
+          remove-issue-stale-when-updated: false
+          days-before-pr-stale: 14
+          days-before-pr-close: 14
+          stale-pr-label: stale
+          remove-pr-stale-when-updated: true
+          delete-branch: false
+          operations-per-run: 500
+          ascending: true
+          stale-pr-message: >
+            This PR is waiting for an author response and has had no activity
+            for 14 days. Please check the review feedback and CI results.
+            If you need more time, leave a comment here. We'll close the PR
+            after another 14 days without activity.
+          close-pr-message: >
+            We're closing this PR because there has been no activity for
+            14 days since the reminder. When you're ready to continue,
+            please reopen it or ask a maintainer to reopen it for you.

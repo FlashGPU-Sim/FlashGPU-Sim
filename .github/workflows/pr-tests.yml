@@ -6,6 +6,14 @@ on:
     branches: [flash]
     types: [opened, synchronize, ready_for_review, reopened]
 
+# Keep manual runs and re-runs of older commits out of the PR's concurrency group.
+concurrency:
+  group: >-
+    pr-tests-${{ github.event_name == 'pull_request' && github.run_attempt == '1'
+      && format('pr-{0}', github.event.pull_request.number)
+      || format('run-{0}', github.run_id) }}
+  cancel-in-progress: true
+
 env:
   CI_IMAGE: ghcr.io/flashgpu-sim/flashgpu-sim-ci@sha256:c8c03b52d4e61d0a36b1fa2bd3aecced2919c66aeff45aad4a1a8b1c62188b83
 
@@ -184,7 +192,7 @@ jobs:
 
     name: cycle-validation-report
 
-    if: always()
+    if: ${{ !cancelled() }}
     needs: perf-tests
     continue-on-error: true
     runs-on: ubuntu-latest
@@ -240,6 +248,7 @@ jobs:
   verify-status:
 
     name: verify-status
+    # A skipped required check can allow merging. Always verify the matrix result.
     if: always()
     needs: func-tests
     runs-on: ubuntu-latest
