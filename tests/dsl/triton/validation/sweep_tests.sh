@@ -801,6 +801,7 @@ do_run() {
             } >> "$aggregate_log"
             echo "  ALL PASSED - aggregate ${total_cycles} cycles, ${total_sim_time}s sim time, ${wall_time}s wall time (log: $aggregate_log)"
         else
+            SWEEP_RUN_FAILED=1
             {
                 echo "multi_launch_validation FAILED"
                 echo "multi_launch_total_cycles $total_cycles"
@@ -816,11 +817,15 @@ do_run() {
     local log_file="$SIM_LOG_DIR/${subdir}_gpgpusim.log"
     local start_wall end_wall
     start_wall="$(date +%s)"
+    set +e
     (cd "$launcher_dir" && ./${KERNEL_NAME}_launch1) > "$log_file" 2>&1
+    local status=$?
+    set -e
     end_wall="$(date +%s)"
+    echo "single_launch_process_exit_code $status" >> "$log_file"
     echo "single_launch_wall_time_sec $((end_wall - start_wall))" >> "$log_file"
 
-    if grep -q 'Validation PASSED' "$log_file"; then
+    if [[ "$status" == "0" ]] && grep -q 'Validation PASSED' "$log_file"; then
         local cycles
         cycles=$(grep -m1 '^gpu_tot_sim_cycle' "$log_file" | awk '{print $3}' || true)
         if [[ -n "$cycles" ]]; then
@@ -829,6 +834,7 @@ do_run() {
             echo "  PASSED validation, but no simulator cycle stats found (log: $log_file)"
         fi
     else
+        SWEEP_RUN_FAILED=1
         echo "  FAILED — check $log_file"
     fi
 }
@@ -1334,6 +1340,8 @@ extract_sim_metrics() {
         else
             validation="FAILED"
         fi
+    elif grep -q '^single_launch_process_exit_code [1-9]' "$log_file"; then
+        validation="FAILED"
     elif grep -q 'Validation PASSED' "$log_file"; then
         validation="PASSED"
     else
@@ -1505,6 +1513,7 @@ if [[ "$MODE" == "gem5" ]]; then
 fi
 
 # MODE == run
+SWEEP_RUN_FAILED=0
 NEED_TRACE=()
 for val in "${SWEEP_VALUES[@]}"; do
     if ! trace_exists "$val"; then
@@ -1563,3 +1572,7 @@ echo "========================================"
 echo "Summary written to $SUMMARY_FILE"
 echo "========================================"
 cat "$SUMMARY_FILE"
+if [[ "$SWEEP_RUN_FAILED" == "1" ]]; then
+    echo "One or more simulator runs failed. See the summary above." >&2
+    exit 1
+fi
