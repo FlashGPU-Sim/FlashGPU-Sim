@@ -16,15 +16,22 @@ def main():
     parser.add_argument('--case', type=int)
     parser.add_argument('--package', required=True, type=Path)
     parser.add_argument('--output', required=True, type=Path)
+    parser.add_argument('--runtime-library-dir', type=Path)
+    parser.add_argument('--short-iterations', type=int, default=4)
+    parser.add_argument('--timeout', type=int, default=900)
     args = parser.parse_args()
+    if not 1 <= args.short_iterations <= 1024 or args.timeout < 1 or (args.case is not None and not 0 <= args.case < 20):
+        parser.error('Invalid iteration, timeout or case range')
     root = Path(__file__).resolve().parents[3]
     package, output = args.package.resolve(), args.output.resolve()
     output.mkdir(exist_ok=False, parents=True)
     cuda = Path(os.environ['CUDA_INSTALL_PATH'])
-    library = root / 'lib' / os.environ['GPGPUSIM_CONFIG'] / 'libcudart.so'
+    library = ((args.runtime_library_dir.resolve() if args.runtime_library_dir else
+                root / 'lib' / os.environ['GPGPUSIM_CONFIG']) / 'libcudart.so')
     binary = package / 'timing-sim'
     sha = lambda p: hashlib.sha256(p.read_bytes()).hexdigest()
-    report = dict(binary_sha256=sha(binary), runtime_sha256=sha(library), runs={})
+    report = dict(binary_sha256=sha(binary), runtime_sha256=sha(library), runtime=str(library),
+                  short_iterations=args.short_iterations, runs={})
     aliases = output / 'runtime'
     aliases.mkdir()
     for name in ('libcudart.so', 'libcudart.so.13'):
@@ -41,6 +48,7 @@ def main():
                if not k.startswith(('FLASHGPU_SASS_', 'PTX_SIM_'))}
         env['LD_LIBRARY_PATH'] = str(aliases) + ':' + env.get('LD_LIBRARY_PATH', '')
         env['OMP_NUM_THREADS'] = '4'
+        env.pop('TCGEN05_PROBE_CASE', None)
         if args.case is not None: env['TCGEN05_PROBE_CASE'] = str(args.case)
         if frontend == 'ptx':
             subprocess.run([str(cuda / 'bin/cuobjdump'), '-xptx', 'all', str(binary)],
@@ -56,14 +64,16 @@ def main():
         start = time.monotonic()
         log = output / f'{frontend}.log'
         with log.open('w') as f:
-            run = subprocess.run(['timeout', '240', str(binary), '1', '4'], cwd=work,
+            run = subprocess.run(['timeout', str(args.timeout), str(binary), '1', str(args.short_iterations)], cwd=work,
                                  env=env, stdout=f, stderr=subprocess.STDOUT)
         content = log.read_text()
         rows = [list(map(int, line.split(','))) for line in content.splitlines()
                 if re.fullmatch(r'\d+(?:,\d+){9}', line)]
         cycles = re.findall(r'^gpu_sim_cycle = (\d+)', content, re.M)
         launches = 1 if args.case is not None else 20
-        passed = run.returncode == 0 and len(rows) == 2 * launches and len(cycles) == launches and all(r[-1] == 0 for r in rows)
+        mode = ('mode=execution-driven SASS timing simulation' in content if frontend == 'sass-timing'
+                else 'GPGPU-Sim PTX: Parsing' in content)
+        passed = mode and run.returncode == 0 and len(rows) == 2 * launches and len(cycles) == launches and all(r[-1] == 0 for r in rows)
         report['runs'][frontend] = dict(passed=passed, returncode=run.returncode,
             rows=rows, cycles=cycles, seconds=time.monotonic() - start)
         assert sha(binary) == report['binary_sha256'] and sha(library) == report['runtime_sha256']
