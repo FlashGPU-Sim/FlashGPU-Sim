@@ -66,6 +66,7 @@ TEST_GROUP_EXTRA_OBJECTS_sm120_unit := \
 	$(OBJ_DIR)/sm120/support/dsm_endpoint.cc.o \
 	$(OBJ_DIR)/sm120/support/sass_frontend.cc.o \
 	$(OBJ_DIR)/sm120/support/sass_functional.cc.o \
+	$(OBJ_DIR)/sm120/support/sass_functional_cluster_launch_control.cc.o \
 	$(OBJ_DIR)/sm120/support/sass_functional_common.cc.o \
 	$(OBJ_DIR)/sm120/support/sass_functional_control.cc.o \
 	$(OBJ_DIR)/sm120/support/sass_functional_data_movement.cc.o \

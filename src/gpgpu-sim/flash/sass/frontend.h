@@ -6,6 +6,8 @@
 #include <cstddef>
 #include <cstdint>
 #include <functional>
+#include <memory>
+#include <mutex>
 #include <string>
 #include <unordered_map>
 #include <vector>
@@ -206,6 +208,21 @@ struct functional_mbarrier_effect {
   uint32_t target_cta_rank = UINT32_MAX;
 };
 
+// Cluster Launch Control (UGETNEXTWORKID) effect: one claim attempt, its
+// outcome, and the shared response/mbarrier it completed.
+struct functional_clc_effect {
+  bool valid = false;
+  bool broadcast = false;
+  bool canceled = false;
+  uint32_t response_address = UINT32_MAX;
+  uint32_t mbarrier_address = UINT32_MAX;
+  std::array<uint32_t, 3> first_ctaid{};
+  // .BROADCAST only: peers that received (or will receive on residency)
+  // the replicated response/completion, out of the cluster peer count.
+  uint32_t peer_deliveries = 0;
+  uint32_t peers_expected = 0;
+};
+
 struct functional_named_barrier_effect {
   bool valid = false;
   uint32_t id = UINT32_MAX;
@@ -234,6 +251,16 @@ public:
   bool complete_mbarrier_transaction(uint64_t address,
                                      uint64_t transaction_bytes,
                                      bool allow_early_completion = false);
+  // Complete transaction bytes that may arrive before this CTA has
+  // executed its mbarrier initialization (cluster peer delivery: the
+  // issuing CTA can broadcast before a peer warp runs its init, even
+  // though the program initialized before cluster synchronization in
+  // program order on hardware).  Bytes for an uninitialized mbarrier
+  // are retained and folded into its early-completion count when it is
+  // initialized, so the matching arrive.expect_tx still matches them.
+  bool complete_mbarrier_transaction_early(uint64_t address,
+                                           uint64_t transaction_bytes);
+  uint64_t mbarrier_retained_early_bytes(uint64_t address) const;
   bool invalidate_mbarrier(uint64_t address);
   uint32_t mbarrier_pending_arrivals(uint64_t address) const;
   uint64_t mbarrier_pending_transaction_bytes(uint64_t address) const;
@@ -266,6 +293,12 @@ private:
   uint32_t expected_warps_ = 0;
   std::array<barrier_state, kCtaBarrierSlots> barriers_{};
   std::unordered_map<uint64_t, mbarrier_state> mbarriers_;
+  std::unordered_map<uint64_t, uint64_t> retained_early_mbarrier_bytes_;
+  // Cluster peer delivery completes this CTA's mbarrier from the
+  // issuing CTA's execution, which may run on another simulator
+  // thread; guard the mbarrier maps (recursive: early completion
+  // composes the initialized/complete operations).
+  mutable std::recursive_mutex mbarrier_mutex_;
   std::unordered_map<uint64_t, functional_tensor_map_2d> tensor_maps_2d_;
 };
 
@@ -290,6 +323,77 @@ bool deferred_cta_barriers_released(warp_state &warp,
 struct functional_cluster_state {
   std::vector<cta_execution_state *> ctas;
   std::vector<functional_memory *> memories;
+};
+
+// Shared state for one thread-block cluster, used to replicate a
+// UGETNEXTWORKID.BROADCAST (PTX clusterlaunchcontrol.try_cancel
+// .multicast::cluster::all) response to every CTA in the cluster.
+// Adapters register each CTA as it becomes resident (functional
+// runtime: when the CTA starts executing; timing runtime: when the
+// CTA is allocated on an SM) and unregister it when it departs.
+// Delivery to a resident peer writes the 16-byte response at the same
+// shared offset and completes 16 transaction bytes on the peer's
+// mbarrier at the same offset (retained early if the peer has not
+// initialized it yet).  Delivery to a peer that has not become
+// resident yet is queued and applied at registration, which covers
+// adapters that execute cluster CTAs sequentially.  Delivery to a
+// peer that already departed is an error: on hardware cluster CTAs
+// are co-resident and a conforming program cannot let a peer exit
+// before the broadcast it must observe, so callers fail closed
+// instead of silently dropping the copy.
+class cluster_broadcast_state {
+public:
+  explicit cluster_broadcast_state(uint32_t cluster_size);
+
+  uint32_t cluster_size() const { return cluster_size_; }
+  // True once every expected CTA has registered and departed; the
+  // owning registry may then drop the state.
+  bool complete() const;
+
+  // Register a resident CTA.  Applies any queued broadcast deliveries
+  // for this rank before returning.  Fails on an out-of-range rank, a
+  // duplicate registration, or a queued delivery that cannot be
+  // applied to the peer memory/mbarrier.
+  bool register_peer(uint32_t rank, functional_memory *memory,
+                     cta_execution_state *cta);
+  // Mark a CTA departed.  Identity-checked: only the registered
+  // memory/cta pair may unregister its rank.
+  bool unregister_peer(uint32_t rank, functional_memory *memory,
+                       cta_execution_state *cta);
+
+  // Preflight for a broadcast from issuer_rank: the issuer must be
+  // the registered resident CTA and no peer may have departed.
+  bool can_broadcast(uint32_t issuer_rank, functional_memory *memory,
+                     cta_execution_state *cta) const;
+  // Replicate one response to every peer except the issuer.
+  // Resident peers are written immediately; absent peers are queued.
+  // On success *delivered counts both.  Fails (delivering nothing
+  // further; earlier peers in rank order may already hold the copy)
+  // if a peer departed or a peer write/completion fails.
+  bool broadcast(uint32_t issuer_rank, uint64_t response_address,
+                 uint64_t mbarrier_address,
+                 const std::array<uint32_t, 4> &response,
+                 uint32_t *delivered);
+
+private:
+  struct pending_delivery {
+    uint64_t response_address = 0;
+    uint64_t mbarrier_address = 0;
+    std::array<uint32_t, 4> response{};
+  };
+  enum class peer_state : uint8_t { kAbsent, kResident, kDeparted };
+  struct peer_slot {
+    peer_state state = peer_state::kAbsent;
+    functional_memory *memory = nullptr;
+    cta_execution_state *cta = nullptr;
+    std::vector<pending_delivery> pending;
+  };
+
+  bool apply_delivery(peer_slot &slot, const pending_delivery &delivery);
+
+  uint32_t cluster_size_ = 0;
+  std::vector<peer_slot> peers_;
+  mutable std::mutex mutex_;
 };
 
 struct execution_context {
@@ -329,6 +433,22 @@ struct execution_context {
   std::array<functional_mbarrier_effect, kWarpLanes> mbarrier_effects{};
   std::vector<functional_mbarrier_effect> imported_mbarriers;
   functional_named_barrier_effect named_barrier_effect;
+  functional_clc_effect clc_effect;
+  // Launch-cursor claim for UGETNEXTWORKID, installed by the runtime
+  // adapter that owns the launch.  Returns true and the canceled
+  // cluster's first CTA id when a cluster was claimed; false when the
+  // grid is exhausted or the next cluster is partially issued.  The
+  // broadcast flag distinguishes .BROADCAST from .SELFCAST for adapters
+  // that can replicate the response to cluster peers.  Absent callback
+  // means CLC is unsupported in this execution context (fail closed).
+  std::function<bool(bool broadcast, std::array<uint32_t, 3> &first_ctaid)>
+      cluster_launch_control;
+  // Cluster peer set for UGETNEXTWORKID.BROADCAST replication,
+  // installed (with this CTA's rank) by the runtime adapter.  Absent
+  // state means the peer set is unknown in this context and
+  // .BROADCAST fails closed; .SELFCAST does not need it.
+  std::shared_ptr<cluster_broadcast_state> clc_cluster;
+  uint32_t clc_cluster_rank = 0;
 
   void clear_instruction_effects();
   bool decode_local_memory_offset(unsigned lane, uint64_t address,
