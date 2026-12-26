@@ -1543,12 +1543,18 @@ ptx_instruction::ptx_instruction(
       case INIT_OPTION:
       case INVAL_OPTION:
       case TRY_WAIT_OPTION:
+      case TEST_WAIT_OPTION:
       case EXPECT_TX_OPTION:
       case COMPLETE_TX_OPTION:
         m_barrier_op = last_ptx_inst_option;
         break;
       case WAIT_OPTION:
         if (opcode == BAR_OP) m_barrier_op = WAIT_OPTION;
+        break;
+      case ARRIVE_DROP_OPTION:
+        m_barrier_op = ARRIVE_OPTION;
+        break;
+      case NOCOMPLETE_OPTION:
         break;
       case PARITY_OPTION:
         m_parity_op = true;

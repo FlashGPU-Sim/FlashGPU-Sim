@@ -2109,7 +2109,8 @@ void ptx_instruction::pre_decode() {
   bool mbarrier_arrive = false;
   bool mbarrier_expect_tx = false;
   for (int option : m_options) {
-    mbarrier_arrive |= option == ARRIVE_OPTION;
+    mbarrier_arrive |= option == ARRIVE_OPTION ||
+                       option == ARRIVE_DROP_OPTION;
     mbarrier_expect_tx |= option == EXPECT_TX_OPTION;
   }
   if (mbarrier_arrive || mbarrier_expect_tx) {
@@ -2126,6 +2127,10 @@ void ptx_instruction::pre_decode() {
       case TRY_WAIT_OPTION:
         mbarrier_static_info.operation =
             inst_t::mbarrier_static_info_t::MBARRIER_TRY_WAIT;
+        break;
+      case TEST_WAIT_OPTION:
+        mbarrier_static_info.operation =
+            inst_t::mbarrier_static_info_t::MBARRIER_TEST_WAIT;
         break;
       case COMPLETE_TX_OPTION:
         mbarrier_static_info.operation =

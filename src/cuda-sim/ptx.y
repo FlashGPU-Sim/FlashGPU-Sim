@@ -288,6 +288,9 @@ class ptx_recognizer;
 %token	MULTICAST_CLUSTER_OPTION;
 %token	INVAL_OPTION;
 %token	MBARRIER_INIT_OPTION;
+%token	TEST_WAIT_OPTION;
+%token	NOCOMPLETE_OPTION;
+%token	ARRIVE_DROP_OPTION;
 %token	M8N8_OPTION;
 %token	TRANS_OPTION;
 %token	X1_OPTION;
@@ -649,6 +652,9 @@ option: type_spec
 	| prmt_spec 
 	| SYNC_OPTION { recognizer->add_option(SYNC_OPTION); }
 	| ARRIVE_OPTION { recognizer->add_option(ARRIVE_OPTION); }
+	| ARRIVE_DROP_OPTION { recognizer->add_option(ARRIVE_DROP_OPTION); }
+	| NOCOMPLETE_OPTION { recognizer->add_option(NOCOMPLETE_OPTION); }
+	| TEST_WAIT_OPTION { recognizer->add_option(TEST_WAIT_OPTION); }
 	| NOINC_OPTION { recognizer->add_option(NOINC_OPTION); }
 	| EXPECT_TX_OPTION { recognizer->add_option(EXPECT_TX_OPTION); }
 	| COMPLETE_TX_OPTION { recognizer->add_option(COMPLETE_TX_OPTION); }

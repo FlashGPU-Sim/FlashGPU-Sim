@@ -221,6 +221,17 @@ static void tcgen05_set_commit_mbarrier_info(const ptx_instruction *pI,
   if (tcgen05_is_warp_leader(thread)) {
     info.bar_id = addr;
     info.bar_count = 1;
+    if (tcgen05_has_option(pI, MULTICAST_CLUSTER_OPTION) &&
+        pI->get_num_operands() >= 2) {
+      // tcgen05.commit...multicast::cluster.b64 [mbar], ctaMask
+      info.has_cta_mask = true;
+      info.cta_mask = static_cast<uint16_t>(
+          thread
+              ->get_operand_value(pI->operand_lookup(1),
+                                  pI->operand_lookup(1), U32_TYPE, thread, 1)
+              .u32 &
+          0xffff);
+    }
   }
   const_cast<ptx_instruction *>(pI)->set_mbarrier_info(thread->get_laneid(),
                                                        info);
