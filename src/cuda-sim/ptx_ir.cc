@@ -1330,7 +1330,10 @@ static std::list<operand_info> check_operands(
       (opcode == FMA_OP) ||
       (opcode == WGMMA_MMA_ASYNC_OP) ||
       (opcode == WGMMA_MMA_ASYNC_SP_OP) ||
-      (opcode == DP4A_OP) || (opcode == VMIN_OP) || (opcode == VMAX_OP)) {
+      (opcode == DP4A_OP) || (opcode == VMIN_OP) || (opcode == VMAX_OP) ||
+      (opcode == VADD_OP) || (opcode == VSUB_OP) ||
+      (opcode == VABSDIFF_OP) || (opcode == VMAD_OP) ||
+      (opcode == VSET_OP) || (opcode == VSHL_OP) || (opcode == VSHR_OP)) {
     // just make sure these do not have have const operands...
     if (!g_warn_literal_operands_two_type_inst) {
       std::list<operand_info>::const_iterator o;
@@ -1631,8 +1634,8 @@ ptx_instruction::ptx_instruction(
         assert(!m_hi);
         break;
       case UNI_OPTION:
-        m_uni = true;  // don't care... < now we DO care when constructing
-                       // flowgraph>
+        m_uni = true;
+        if (opcode == VOTE_OP) m_vote_mode = vote_uni;
         break;
       case GEOM_MODIFIER_1D:
       case GEOM_MODIFIER_2D:

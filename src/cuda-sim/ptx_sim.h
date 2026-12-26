@@ -421,7 +421,14 @@ class ptx_thread_info {
     m_hw_wid = wid;
     m_hw_tid = tid;
     m_functionalSimulationMode = fsim;
+    m_carry_flag = false;
   }
+
+  // PTX condition-code carry (.cc / addc / subc / madc). Only .cc forms
+  // write it; addc/subc/madc read it. It persists across other
+  // instructions, matching the PTX condition-code register.
+  bool get_carry_flag() const { return m_carry_flag; }
+  void set_carry_flag(bool carry) { m_carry_flag = carry; }
 
   void ptx_fetch_inst(inst_t &inst) const;
   std::pair<unsigned, unsigned> cta_barrier_operands(const ptx_instruction &inst);
@@ -613,6 +620,7 @@ class ptx_thread_info {
 
   // Intra-cluster DSM (set by decode_space for remote shared accesses).
   // Remote ld/st/atom require -gpgpu_dsm_enable 1 (intra-GPC fabric).
+  bool m_carry_flag = false;
   bool m_dsm_remote = false;
   unsigned m_dsm_owner_smid = 0;
   unsigned m_dsm_dst_cid = 0;
