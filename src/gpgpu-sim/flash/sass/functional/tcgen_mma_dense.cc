@@ -85,7 +85,7 @@ static step_result half_mma_scaled(const instruction &inst, warp_state &state,
                          context, desc.transpose_b))
     return unsupported(inst, "unqualified half MMA shared descriptor");
   const unsigned local_m = m / group, local_n = n / group;
-  const bool folded = (group == 2 && m == 128) || ws;
+  const bool folded = (group == 2 && m == 128) || (ws && m < 128);
   if (!tcgen05_mma_tmem_alignment_supported(local_m, folded, destination,
                                             tmem_a, a_address) ||
       (tmem_a && (desc.transpose_a || (folded && n % 32))))
@@ -111,7 +111,7 @@ static step_result half_mma_scaled(const instruction &inst, warp_state &state,
       const unsigned physical_row =
           !folded && local_m == 64 ? (row / 16) * 32 + row % 16 : row;
       if (!tmem[rank]->contains(destination + (physical_row << 16),
-                                folded ? n / 2 : n))
+                                folded ? n / (128 / local_m) : n))
         return unsupported(inst, "half MMA destination exceeds allocation");
     }
   }

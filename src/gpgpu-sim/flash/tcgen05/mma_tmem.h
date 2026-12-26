@@ -17,16 +17,17 @@ tcgen05_mma_from_tmem(const tcgen05_mma_descriptor_t &desc,
   const unsigned m = desc.m, n = desc.n, width = desc.k;
   assert((group == 1 || group == 2) && width > 0 && !desc.transpose_a);
   const unsigned local_m = m / group;
-  assert(folded ? local_m == 64 : (local_m == 64 || local_m == 128));
+  assert(folded ? (local_m == 32 || local_m == 64)
+                : (local_m == 64 || local_m == 128));
   assert(lane_origin == 0 || (!folded && local_m == 64 && lane_origin == 16));
-  assert(n && n % (folded ? 2u : 1u) == 0);
+  assert(n && n % (folded ? 128 / local_m : 1u) == 0);
   assert(b.size() == n * width && (!accumulate || input.size() == m * n));
   for (const auto &image : physical_a)
     assert(image.size() == 128 * width);
-  // PTX ISA Layout B (M128/CTA2) and Layout E (M64/WS) map the
-  // N halves to lower/upper datapaths. Do not assume the A images equal:
-  // retained FlashMLA uses different physical images for its dual GEMM.
-  const unsigned parts = folded ? 2 : 1, part_n = n / parts;
+  // Layout B (dense M128/CTA2), E (M64/WS) and G (M32/WS) map
+  // N halves/quarters to distinct datapath groups. A images need not equal:
+  // retained FlashMLA uses different images for its dual GEMM.
+  const unsigned parts = folded ? 128 / local_m : 1, part_n = n / parts;
   std::vector<T> a(m * width);
   std::vector<uint32_t> output(m * n);
   for (unsigned part = 0; part < parts; ++part) {
@@ -34,7 +35,7 @@ tcgen05_mma_from_tmem(const tcgen05_mma_descriptor_t &desc,
       for (unsigned row = 0; row < local_m; ++row)
         for (unsigned k = 0; k < width; ++k)
           a[(rank * local_m + row) * width + k] =
-              physical_a[rank][(folded ? row + part * 64
+              physical_a[rank][(folded ? row + part * local_m
                                 : local_m == 64
                                     ? (row / 16) * 32 + row % 16 + lane_origin
                                     : row) *

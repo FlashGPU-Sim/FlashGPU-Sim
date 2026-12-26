@@ -309,7 +309,8 @@ void handle_tcgen05_mma_inst(const ptx_instruction *pI,
   bool enable_input_d = tcgen05_read_enable_input_d(enable_input_d_op, thread);
 
   const unsigned local_m = mma_desc.m / group;
-  const bool folded = (group == 2 && mma_desc.m == 128) || ws;
+  const bool folded =
+      (group == 2 && mma_desc.m == 128) || (ws && mma_desc.m < 128);
   assert(tcgen05_mma_tmem_alignment_supported(local_m, folded, d_address,
                                               a_desc_op.is_memory_operand(),
                                               a_tmem_address));

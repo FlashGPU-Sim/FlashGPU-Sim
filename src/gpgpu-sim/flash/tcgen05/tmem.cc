@@ -258,12 +258,14 @@ tcgen05_tmem_manager_t::read_accumulator(const tcgen05_tmem_scope_t &scope,
   }
   if (!folded)
     return read_matrix_words(scope, base, rows, n);
-  const auto physical = read_matrix_words(scope, base, 128, n / 2);
+  assert((rows == 32 || rows == 64) && n % (128 / rows) == 0);
+  const unsigned columns = n / (128 / rows);
+  const auto physical = read_matrix_words(scope, base, 128, columns);
   std::vector<uint32_t> logical(rows * n);
   for (unsigned r = 0; r < rows; ++r)
     for (unsigned c = 0; c < n; ++c)
       logical[r * n + c] =
-          physical[(r + (c / (n / 2)) * 64) * (n / 2) + c % (n / 2)];
+          physical[(r + (c / columns) * rows) * columns + c % columns];
   return logical;
 }
 
@@ -276,7 +278,8 @@ void tcgen05_tmem_manager_t::write_accumulator(
   // sixteen datapaths in each partition. Suppressed writes preserve D even
   // when enable-input-d is false.
   assert(logical.size() == rows * n);
-  const unsigned columns = folded ? n / 2 : n;
+  assert(!folded || ((rows == 32 || rows == 64) && n % (128 / rows) == 0));
+  const unsigned columns = folded ? n / (128 / rows) : n;
   const unsigned physical_rows = folded ? 128 : rows;
   for (unsigned r = 0; r < physical_rows; ++r) {
     const unsigned lane = !folded && rows == 64 ? (r / 16) * 32 + r % 16 : r;
@@ -285,7 +288,8 @@ void tcgen05_tmem_manager_t::write_accumulator(
     if (disable_lanes &&
         (disable_lanes[absolute_lane / 32] & (1u << (absolute_lane % 32))))
       continue;
-    const unsigned offset = folded ? (r % 64) * n + (r / 64) * columns : r * n;
+    const unsigned offset =
+        folded ? (r % rows) * n + (r / rows) * columns : r * n;
     write_words(scope, base + (lane << 16),
                 std::vector<uint32_t>(logical.begin() + offset,
                                       logical.begin() + offset + columns));

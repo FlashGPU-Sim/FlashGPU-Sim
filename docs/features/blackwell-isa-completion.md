@@ -46,13 +46,21 @@ Rubin-only forms remain outside this change.
 - Unscaled sparse I8/FP8/FP6/FP4 K64, F16/BF16 K32 and TF32 K16. One common
   metadata expansion feeds the existing arithmetic. Half/TF32 metadata selectors
   and row/K permutation differ from the byte formats. The Layout C correction
-  for sparse M128/CTA2 is undergoing requalification; earlier folded-layout
-  fixture passes are not evidence for that layout.
+  for sparse M128/CTA2 passes21 tests/57 launches per frontend, including both
+  alignments. Earlier folded-layout fixture passes are not evidence for it.
 - Block-scaled sparse mixed K64 and compact FP4 K128 with Blackwell v0 pair
   sparsity. Shared/TMEM A, single/paired CTA (paired scaled sparse is M256 only),
   block16/block32 and scale-vector aliases pass 8 tests/22 launches per frontend.
   Scale spans double along expanded K; tests vary both metadata and factors.
   No dense recurrence profile is assigned to these sparse forms.
+
+- F16/BF16 WS M32/M64/M128 use Layout G/E/D respectively. The common TMEM
+  assembler and accumulator storage handle four, two or one N partitions.
+  New M32/M128 launches exercise shared/TMEM A, F16/F32 D, transposes and
+  swizzles:4 tests/10 launches per frontend, with independent physical A images.
+  Retained BF16/TF32/E4M3 WS recurrence rows already include these M shapes;
+  lookup still requires an exact type/shape/storage match. New modifiers and
+  contention combinations are not thereby hardware-qualified.
 
 Both frontends share arithmetic and layout code. Timed launches test the
 functional and resource-metadata paths together. Acceptance gates use the same
@@ -62,8 +70,7 @@ its cycle totals are not B200 calibration data.
 
 ## Work still in progress
 
-Layout C requalification, WS shapes/types beyond the existing M64 half subset,
-WS sparse MMA, A collectors/fused ashift, descriptor modes and transfer
+WS TF32/small-float/integer execution and WS sparse MMA, A collectors/fused ashift, descriptor modes and transfer
 cross-products are
 tracked separately. A form accepted by `ptxas` is not necessarily executed by
 the simulator. `tests/native/tcgen05_isa/compile_forms.py` makes this distinction

@@ -341,7 +341,8 @@ bool tcgen05_f16_descriptor_supported(uint32_t idesc, unsigned group, bool ws) {
       (d == 0 && (a != 0 || b != 0)))
     return false;
   if (ws)
-    return group == 1 && m == 64 && (n == 64 || n == 128 || n == 256);
+    return group == 1 && (m == 32 || m == 64 || m == 128) &&
+           (n == 64 || n == 128 || n == 256) && (m != 32 || (idesc >> 30) != 3);
   return (group == 1 ? (m == 64 || m == 128) : (m == 128 || m == 256)) &&
          n >= 8 * group && n <= 256 && n % (8 * group) == 0;
 }

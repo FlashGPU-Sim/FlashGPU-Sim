@@ -617,7 +617,7 @@ TEST(Tcgen05Mma, DenseDescriptorValidationIsSharedAcrossFrontends) {
   }
   EXPECT_FALSE(
       tcgen05_f16_descriptor_supported(make_f16_idesc(64, 32), 1, true));
-  EXPECT_FALSE(
+  EXPECT_TRUE(
       tcgen05_f16_descriptor_supported(make_f16_idesc(128, 64), 1, true));
   EXPECT_TRUE(tcgen05_f16_descriptor_supported(make_f16_idesc(128, 16), 1));
   EXPECT_FALSE(tcgen05_f16_descriptor_supported(make_f16_idesc(128, 16), 0));
@@ -961,4 +961,35 @@ TEST(Tcgen05Mma, Nvfp4FourIndependentScaleBlocksAndAccumulate) {
   const auto out =
       tcgen05_mma_mxf4_compute_words(d, a, b, sa, sb, 16, input, true);
   for (auto value : out) EXPECT_EQ(tcgen05_bits_to_f32(value), 139.0f);
+}
+
+TEST(Tcgen05TmemTest, WsM32QuarterLayoutHasIndependentPhysicalImages) {
+  const unsigned n = 64;
+  auto d = tcgen05_decode_f16_mma_descriptor(make_f16_idesc(32, n), 1, true);
+  std::vector<std::vector<uint16_t>> a(1, std::vector<uint16_t>(128 * 16));
+  for (unsigned r = 0; r < 128; ++r)
+    for (unsigned k = 0; k < 16; ++k) a[0][r * 16 + k] = tcgen05_f32_to_f16(float(r / 32 + 1));
+  const auto out = tcgen05_mma_f16_tmem_a_compute_words(d, a, std::vector<uint16_t>(n * 16, tcgen05_f32_to_f16(1)), {}, false, true);
+  for (unsigned r = 0; r < 32; ++r)
+    for (unsigned c = 0; c < n; ++c) EXPECT_EQ(tcgen05_bits_to_f32(out[r * n + c]), float(16 * (c / 16 + 1)));
+  tcgen05_tmem_manager_t manager;
+  const tcgen05_tmem_scope_t scope{3, 7};
+  const unsigned base = manager.alloc(scope, 32);
+  manager.write_matrix_words(scope, base, std::vector<uint32_t>(128 * 32, 0xfeed), 128, 32);
+  uint32_t masks[] = {0, 1, 0, 0};
+  manager.write_accumulator(scope, base, out, 32, n, true, masks);
+  for (unsigned r = 0; r < 128; ++r) {
+    EXPECT_EQ(manager.read_words(scope, base + (r << 16), 1)[0], r == 32 ? 0xfeedu : tcgen05_f32_to_bits(float(16 * (r / 32 + 1))));
+    EXPECT_EQ(manager.read_words(scope, base + (r << 16) + 16, 1)[0], 0xfeedu);
+  }
+  auto expected = out;
+  for (unsigned c = 16; c < 32; ++c) expected[c] = 0xfeed;
+  EXPECT_EQ(manager.read_accumulator(scope, base, 32, n, true), expected);
+  for (unsigned m : {32u, 128u})
+    for (unsigned n : {64u, 128u, 256u}) {
+      const auto raw = make_f16_idesc(m, n);
+      EXPECT_TRUE(tcgen05_f16_descriptor_supported(raw, 1, true));
+      EXPECT_FALSE(tcgen05_f16_descriptor_supported(raw, 2, true));
+    }
+  EXPECT_FALSE(tcgen05_f16_descriptor_supported(make_f16_idesc(32, 64) | (3u << 30), 1, true));
 }
