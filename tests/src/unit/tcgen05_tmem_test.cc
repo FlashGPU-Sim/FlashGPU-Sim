@@ -416,9 +416,8 @@ TEST(Tcgen05TmemTest, ShiftValidatesBeforeChangingStorage) {
   const auto actual = manager.read_matrix_words(kScope0, base, 128, 32);
   for (unsigned row = 0; row < 128; ++row)
     for (unsigned col = 0; col < 32; ++col) {
-      if (row == 32 && col >= 8 && col < 16) continue;
-      const unsigned src = row > 32 && row < 64 && col >= 8 && col < 16
-                               ? row - 1 : row;
+      const unsigned src = row % 32 < 31 && col >= 8 && col < 16
+                               ? row + 1 : row;
       EXPECT_EQ(actual[row * 32 + col], image[src * 32 + col]);
     }
 }

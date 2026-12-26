@@ -120,7 +120,7 @@ TEST(Tcgen05PairAdapter, RemoteUnicastSignalsOnlyTargetAndPreservesTimingRoute) 
     EXPECT_EQ(f.context.mbarrier_effects[0].multicast_mask, 1u << target);
   }
 }
-TEST(Tcgen05PairAdapter, ShiftTouchesOnlyItsPairedCtasAndQuarter) {
+TEST(Tcgen05PairAdapter, ShiftTouchesOnlyItsPairedCtasAndKeepsRegionBoundaries) {
   PairFixture f("UTCSHIFT.2CTA.DOWN", "tmem[UR0]", 3);
   f.state.write_uniform_register(0, 64u << 16);
   for (unsigned cta = 0; cta < 4; ++cta) {
@@ -134,8 +134,7 @@ TEST(Tcgen05PairAdapter, ShiftTouchesOnlyItsPairedCtasAndQuarter) {
     const auto values = f.cta[cta].tcgen->memory.read_matrix_words({0,0},0,128,8);
     for (unsigned row = 0; row < 128; ++row)
       for (unsigned col = 0; col < 8; ++col) {
-        if (cta >= 2 && row == 64) continue; // ISA does not define incoming row.
-        const unsigned src = cta >= 2 && row > 64 && row < 96 ? row - 1 : row;
+        const unsigned src = cta >= 2 && row % 32 < 31 ? row + 1 : row;
         EXPECT_EQ(values[row * 8 + col], cta * 10000 + src * 8 + col);
       }
   }

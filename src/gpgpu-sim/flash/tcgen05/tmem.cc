@@ -88,14 +88,18 @@ bool tcgen05_tmem_manager_t::shift_down(const tcgen05_tmem_scope_t &scope,
       !find_accessible_allocation_containing(it->second, address, 8))
     return false;
   auto &words = it->second.words;
-  // Descending traversal preserves the source image without a second buffer.
-  for (unsigned row = 31; row > 0; --row)
-    for (unsigned col = 0; col < 8; ++col) {
-      const auto src = words.find(
-          tcgen05_encode_tmem_address(a.lane + row - 1, a.column + col));
-      const uint32_t value = src == words.end() ? 0 : src->second;
-      words[tcgen05_encode_tmem_address(a.lane + row, a.column + col)] = value;
-    }
+  // B200 observes four independent 32-row regions, regardless of the aligned
+  // row address bits. DOWN reads the next numbered row; no cross-region wrap.
+  // Ascending traversal preserves the source image without another buffer.
+  for (unsigned region = 0; region < 128; region += 32)
+    for (unsigned row = 0; row < 31; ++row)
+      for (unsigned col = 0; col < 8; ++col) {
+        const auto src = words.find(
+            tcgen05_encode_tmem_address(region + row + 1, a.column + col));
+        const uint32_t value = src == words.end() ? 0 : src->second;
+        words[tcgen05_encode_tmem_address(region + row, a.column + col)] =
+            value;
+      }
   return true;
 }
 

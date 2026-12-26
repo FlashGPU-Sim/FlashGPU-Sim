@@ -3,8 +3,13 @@
 `tests/src/tcgen05/tmem_shift_commit_test.cu` is the common numerical launch
 fixture for PTX, SASS, and native SM100. It checks single/paired SHIFT, nonzero
 issuer lanes, row/column guards, and remote commit with encoded/generic addresses
-in both directions in two independent clusters. It deliberately does not assert
-the incoming row of a SHIFT. Native qualification is pending.
+in both directions in two independent clusters. The 2026-12-26 B200 run found
+that DOWN reads row i+1 into i across all four independent 32-row regions;
+aligned row bits do not select just one quarter. Raw matrices additionally
+confirm each region's last row is retained. The fixture can save every output
+word under `TCGEN05_RAW_DIR` for independent comparison, including rows excluded
+from the ISA-level assertion. The corrected eight-case suite passes natively and
+under NCU full/base-clock profiling.
 
 `allocation_pressure.cu` records allocation/free timestamps and returned TMEM
 addresses for 128/256/512 columns at 1x/4x SM-count CTAs, with three rounds. All

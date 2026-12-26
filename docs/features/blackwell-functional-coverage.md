@@ -15,10 +15,13 @@ single/paired SHIFT in the shared TMEM backend and cluster unicast commit throug
 the existing asynchronous target-mask delivery (one destination bit). Both PTX
 and SASS use these paths. Invalid/nonresident targets still fail explicitly.
 
-SHIFT moves eight words down within an addressed 32-row region; row/column
-neighbors and other clusters are checked. The incoming row is not asserted by
-the numerical fixture. A paired operation validates both targets before changing
-either. Native `UTCSHIFT.DOWN` and `UTCSHIFT.2CTA.DOWN` come from CUDA 13.3
+B200 qualification on 2026-12-26 invalidated the initial SHIFT interpretation
+in `12ec3233`: DOWN reads row i+1 into row i in **all four** 32-row regions,
+independently, rather than writing row i into i+1 in one addressed quarter.
+Aligned row-address bits do not select a single quarter on the measured B200.
+Each region's last row remains unchanged in the captured raw matrices. The
+common backend and reference tests are corrected accordingly. A paired
+operation validates both targets before changing either. Native `UTCSHIFT.DOWN` and `UTCSHIFT.2CTA.DOWN` come from CUDA 13.3
 SM100 disassembly, not inferred spellings. No new timing parameter is fitted.
 
 Remote commit preserves the issuing thread's asynchronous cutoff and only
@@ -27,9 +30,10 @@ notifies the selected target after completion. Encoded shared addresses and
 The shared timing unit also checks that an unrelated lane's empty commit cannot
 prematurely release the SHIFT issuer's remote commit.
 
-These are simulator functional qualifications. The corresponding real-B200
-fixtures are compiled and packaged; native execution and NCU qualification are
-pending. The WS B-column selection window is a separate operation from TMEM
+The corrected-reference eight-case suite passes on B200 both natively and under
+NCU full/base-clock profiling. The original failure logs and raw output matrices
+are retained alongside successful results, so the pre-hardware local pass is not
+mistaken for native qualification. The WS B-column selection window is a separate operation from TMEM
 row movement.
 
 ## Implemented and qualified subsets
@@ -85,6 +89,5 @@ No current-head full DeepInfer sweep is implied.
 
 Final local completion-patch checks pass **18 host checks, 418 SM100 unit
 tests, and 29 numerical tests / 44 launches per frontend** (extended TMEM and
-paired CTA gates). Eight of those numerical tests are the newly compiled
-SHIFT/remote-commit/fence-handoff native fixtures, whose B200 execution remains
-pending. Physical allocator behavior and broad ISA coverage remain open.
+paired CTA gates). Eight of those numerical tests are the SHIFT/remote-commit/fence-handoff
+fixtures, now also exercised on B200 after the SHIFT semantic correction. Physical allocator behavior and broad ISA coverage remain open.

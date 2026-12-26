@@ -1,5 +1,7 @@
 #include <cuda_runtime.h>
 #include <gtest/gtest.h>
+#include <cstdio>
+#include <cstdlib>
 #include <vector>
 
 namespace {
@@ -151,13 +153,23 @@ void check_shift() {
                        cudaMemcpyDeviceToHost),
             cudaSuccess);
   EXPECT_EQ(cudaFree(device), cudaSuccess);
+  if (const char *dir = std::getenv("TCGEN05_RAW_DIR")) {
+    char path[4096];
+    std::snprintf(path, sizeof(path), "%s/shift-g%u-q%u-c%u-r%u.bin", dir,
+                  Group, Quarter, Column, Remote);
+    FILE *f = std::fopen(path, "wb");
+    ASSERT_NE(f, nullptr);
+    ASSERT_EQ(std::fwrite(result.data(), sizeof(unsigned), result.size(), f),
+              result.size());
+    ASSERT_EQ(std::fclose(f), 0);
+  }
   for (unsigned cta = 0; cta < ctas; ++cta)
     for (unsigned row = 0; row < 128; ++row)
       for (unsigned col = 0; col < 16; ++col) {
-        const bool selected =
-            row / 32 == Quarter && col >= Column && col < Column + 8;
-        if (selected && row % 32 == 0) continue;  // Incoming row unspecified.
-        const unsigned src = selected ? row - 1 : row;
+        const bool selected = col >= Column && col < Column + 8;
+        if (selected && row % 32 == 31)
+          continue;  // Last row is retained on measured B200.
+        const unsigned src = selected ? row + 1 : row;
         EXPECT_EQ(result[(cta * 128 + row) * 16 + col],
                   cta * 100000 + src * 16 + col + 17)
             << "cta=" << cta << " row=" << row << " col=" << col;
