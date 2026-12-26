@@ -86,6 +86,14 @@ void tensor_mma_f16_m8n8k4_impl(const ptx_instruction *pI, core_t *core,
                                 warp_inst_t inst, bool is_bf16, unsigned tid,
                                 const operand_info &dst);
 
+// tensor_mma_fp8_impl: FP8 (E4M3/E5M2) floating-point MMA implementation
+// Implements functional simulation for M16N8K16/K32 with E4M3/E5M2 inputs
+// (independently per operand) and F16 or F32 accumulator
+void tensor_mma_fp8_impl(const ptx_instruction *pI, core_t *core,
+                         warp_inst_t inst, int M, int N, int K, bool a_is_e4m3,
+                         bool b_is_e4m3, bool acc_is_f16, unsigned tid,
+                         const operand_info &dst);
+
 // tensor_mma_tf32_impl: TF32 floating-point MMA implementation
 // Implements functional simulation for M16N8K8 tensor cores with TF32 inputs
 void tensor_mma_tf32_impl(const ptx_instruction *pI, core_t *core,
@@ -133,6 +141,12 @@ uint16_t mma_f32_to_bf16(float f32);
 // Round float32 to TensorFloat-32 precision
 // TF32: 1 sign bit, 8 exponent bits, 10 mantissa bits (19 bits total)
 float mma_tf32_round(float f32);
+
+// Convert FP8 E4M3 to float32
+float mma_e4m3_to_f32(uint8_t bits);
+
+// Convert FP8 E5M2 to float32
+float mma_e5m2_to_f32(uint8_t bits);
 
 // Saturation functions for integer types
 
