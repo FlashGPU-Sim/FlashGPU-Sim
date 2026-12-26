@@ -146,7 +146,9 @@ public:
       // Decode can prefetch one of them before EXIT executes, so retire that
       // buffered instruction just as the PTX thread-completion path does.
       core_.m_warp[inst.warp_id()]->ibuffer_flush();
-      core_.m_barriers.warp_exit(inst.warp_id());
+      // Share PTX retirement: pending arrivals retain participation, and
+      // cluster phases must be cleared before this warp slot is reused.
+      core_.warp_exit(inst.warp_id());
     }
     if (inst.space.is_local() && (inst.is_load() || inst.is_store())) {
       const unsigned num_shader = core_.m_config->num_shader();

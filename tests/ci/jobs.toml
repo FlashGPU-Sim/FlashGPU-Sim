@@ -76,7 +76,7 @@ tests = [
   { name = "unit", group = "unit" },
   { name = "host-checks", group = "host_checks" },
   { name = "integration", group = "integration" },
-  { name = "barrier", group = "barrier" },
+  { name = "barrier", group = "barrier", gtest_filter = "*-ClusterLifecycle.*", post_check = "tests/ci/check_cluster_reuse_dual.py" },
   { name = "tma", group = "tma", post_check = "tests/ci/check_gather4_sass.py" },
 ]
 
