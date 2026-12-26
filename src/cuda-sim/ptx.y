@@ -106,6 +106,7 @@ class ptx_recognizer;
 %token  F16_TYPE
 %token  F16X2_TYPE
 %token  BF16_TYPE
+%token  BF16X2_TYPE
 %token  TF32_TYPE
 %token  E4M3_TYPE
 %token  E5M2_TYPE
@@ -285,6 +286,9 @@ class ptx_recognizer;
 %token	READ_OPTION;
 %token	BULK_GROUP_OPTION;
 %token	CLUSTER_OPTION;
+%token	SHARED_CTA_OPTION;
+%token	SHARED_CLUSTER_OPTION;
+%token	NOFTZ_OPTION;
 %token	MULTICAST_CLUSTER_OPTION;
 %token	INVAL_OPTION;
 %token	MBARRIER_INIT_OPTION;
@@ -551,6 +555,7 @@ scalar_type: S8_TYPE { recognizer->add_scalar_type_spec( S8_TYPE ); }
 	| F16_TYPE   { recognizer->add_scalar_type_spec( F16_TYPE ); }
 	| F16X2_TYPE { recognizer->add_scalar_type_spec( F16X2_TYPE ); }
 	| BF16_TYPE  { recognizer->add_scalar_type_spec( BF16_TYPE ); }
+	| BF16X2_TYPE { recognizer->add_scalar_type_spec( BF16X2_TYPE ); }
 	| TF32_TYPE  { recognizer->add_scalar_type_spec( TF32_TYPE ); }
 	| E4M3_TYPE  { recognizer->add_scalar_type_spec( E4M3_TYPE ); }
 	| E5M2_TYPE  { recognizer->add_scalar_type_spec( E5M2_TYPE ); }
@@ -629,16 +634,19 @@ option_list: option
 option: type_spec
 	// Special rules for TMA to recognize .global as option, not directive.
 	// TODO: Find clever way to do this.
-	| CTA_OPTION GLOBAL_DIRECTIVE {
+	| SHARED_CTA_OPTION GLOBAL_DIRECTIVE {
+		recognizer->add_option(SHARED_CTA_OPTION);
 		recognizer->add_option(CTA_OPTION);
 		recognizer->add_option(GLOBAL_OPTION);
 	}
-	| CLUSTER_OPTION GLOBAL_DIRECTIVE {
+	| SHARED_CLUSTER_OPTION GLOBAL_DIRECTIVE {
+		recognizer->add_option(SHARED_CLUSTER_OPTION);
 		recognizer->add_option(CLUSTER_OPTION);
 		recognizer->add_option(GLOBAL_OPTION);
 	}
-	| GLOBAL_DIRECTIVE CTA_OPTION {
+	| GLOBAL_DIRECTIVE SHARED_CTA_OPTION {
 		recognizer->add_option(GLOBAL_OPTION);
+		recognizer->add_option(SHARED_CTA_OPTION);
 		recognizer->add_option(CTA_OPTION);
 	}
 	| compare_spec
@@ -738,6 +746,9 @@ option: type_spec
 	| READ_OPTION { recognizer->add_option(READ_OPTION); }
 	| BULK_GROUP_OPTION { recognizer->add_option(BULK_GROUP_OPTION); }
 	| CLUSTER_OPTION { recognizer->add_option(CLUSTER_OPTION); }
+	| SHARED_CTA_OPTION { recognizer->add_option(SHARED_CTA_OPTION); recognizer->add_option(CTA_OPTION); }
+	| SHARED_CLUSTER_OPTION { recognizer->add_option(SHARED_CLUSTER_OPTION); recognizer->add_option(CLUSTER_OPTION); }
+	| NOFTZ_OPTION { recognizer->add_option(NOFTZ_OPTION); }
 	| MULTICAST_CLUSTER_OPTION { recognizer->add_option(MULTICAST_CLUSTER_OPTION); }
 	| INVAL_OPTION { recognizer->add_option(INVAL_OPTION); }
 	| MBARRIER_INIT_OPTION { recognizer->add_option(MBARRIER_INIT_OPTION); }

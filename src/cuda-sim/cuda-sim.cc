@@ -1295,6 +1295,12 @@ void ptx_instruction::set_opcode_and_latency() {
     case ATOM_OP:
       op = LOAD_OP;
       break;
+    case RED_OP:
+      // Read-modify-write with no returned value. Classified like atom so
+      // the memory response returns and releases the warp atomic stall;
+      // as a store no response would ever decrement the atomic count.
+      op = LOAD_OP;
+      break;
     case BAR_OP:
       op = BARRIER_OP;
       break;
@@ -1745,12 +1751,15 @@ static unsigned datatype2size(unsigned data_type) {
     case S16_TYPE:
     case U16_TYPE:
     case F16_TYPE:
+    case BF16_TYPE:
       data_size = 2;
       break;
     case B32_TYPE:
     case S32_TYPE:
     case U32_TYPE:
     case F32_TYPE:
+    case F16X2_TYPE:
+    case BF16X2_TYPE:
       data_size = 4;
       break;
     case B64_TYPE:
@@ -1904,7 +1913,7 @@ void ptx_instruction::pre_decode() {
       // else if( m_opcode == ST_OP )
       else if (m_opcode == MMA_ST_OP || m_opcode == ST_OP)
         cache_op = CACHE_WRITE_BACK;
-      else if (m_opcode == ATOM_OP)
+      else if (m_opcode == ATOM_OP || m_opcode == RED_OP)
         cache_op = CACHE_GLOBAL;
       break;
   }
@@ -2001,7 +2010,8 @@ void ptx_instruction::pre_decode() {
   // Assuming only one memory operand per instruction,
   //  and maximum of two address registers for one memory operand.
   if (has_memory_read() || has_memory_write() ||
-      m_opcode == CP_ASYNC_MBARRIER_ARRIVE_OP) {
+      m_opcode == CP_ASYNC_MBARRIER_ARRIVE_OP || m_opcode == RED_OP ||
+      m_opcode == ATOM_OP) {
     // Keep the legacy address slots for short operands. Wider vector stores
     // already occupy those slots with data sources.
     const unsigned address_input = std::max(m, 4);
@@ -2841,7 +2851,7 @@ using flash_gpgpu_sim::wgmma_wait_group_impl;
                         false /*not atomic*/);
     }
 
-    if (pI->get_opcode() == ATOM_OP) {
+    if (pI->get_opcode() == ATOM_OP || pI->get_opcode() == RED_OP) {
       insn_memaddr = last_eaddr();
       insn_space = last_space();
       inst.add_callback(lane_id, last_callback().function,

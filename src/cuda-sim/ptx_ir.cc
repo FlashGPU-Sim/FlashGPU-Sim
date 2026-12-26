@@ -1170,6 +1170,10 @@ unsigned type_info_key::type_decode(int type, size_t &size, int &basic_type) {
       size = 32;  // Two f16 values packed in 32 bits
       basic_type = -1;
       return 17;  // Use 17 to avoid conflict with PRED_TYPE (11) and other types
+    case BF16X2_TYPE:
+      size = 32;  // Two bf16 values packed in 32 bits
+      basic_type = -1;
+      return 24;
     case F32X2_TYPE:
       size = 64;  // two f32 values packed in 64 bits
       basic_type = -1;
@@ -1763,6 +1767,9 @@ ptx_instruction::ptx_instruction(
       case READ_OPTION:
       case BULK_GROUP_OPTION:
       case CLUSTER_OPTION:
+      case SHARED_CTA_OPTION:
+      case SHARED_CLUSTER_OPTION:
+      case NOFTZ_OPTION:
       case MULTICAST_CLUSTER_OPTION:
       case M8N8_OPTION:
       case MBARRIER_INIT_OPTION:
