@@ -317,30 +317,74 @@ TEST_F(PtxSchedulerGuidedTest,
   EXPECT_EQ(first->source_line(), 6u);
 }
 
-TEST_F(PtxSchedulerGuidedTest, AmbiguousCompilerLocalFunctionsRemainFatal) {
-  std::ofstream("input.ptx") <<
-      ".version 8.0\n.target sm_90\n.address_size 64\n"
-      ".func helper() {\n.reg .b32 %a, %b;\n"
-      "add.u32 %a, %b, 1;\nret;\n}\n";
-  std::ofstream("guide.sass") <<
-      ".section .text.first,\"ax\",@progbits\n"
-      ".type $first$helper,@function\n"
-      "//## File \"input.ptx\", line 6\n/*0*/ IADD3 R0, R1, 1;\n"
-      ".section .text.second,\"ax\",@progbits\n"
-      ".type $second$helper,@function\n"
-      "//## File \"input.ptx\", line 6\n/*10*/ IADD3 R0, R1, 1;\n";
+namespace {
+// Body lines: 8 add, 9 mbarrier.arrive, 10 add. A guide ordering the
+// lines 10, 9, 8 moves line 10 across the anchor (see
+// MovesIndependentWorkOnlyForwardAcrossAnchor); plain reorder keeps
+// 8, 9, 10.
+const char *kHelperPtx =
+    ".version 8.0\n.target sm_90\n.address_size 64\n"
+    ".shared .align 8 .b64 mb;\n"
+    ".func helper() {\n.reg .b32 %a, %b, %c;\n.reg .b64 %state;\n"
+    "add.u32 %a, %b, 1;\n"
+    "mbarrier.arrive.release.cta.shared::cta.b64 %state, [mb];\n"
+    "add.u32 %c, %b, 2;\nret;\n}\n";
 
-  EXPECT_DEATH(
-      {
-        auto *symbols =
-            ctx->gpgpu_ptx_sim_load_ptx_from_filename("input.ptx");
-        if (symbols != nullptr) {
-          auto *helper = symbols->lookup_function("helper");
-          if (helper != nullptr)
-            helper->do_pdom();
-        }
-      },
-      "multiple local SASS functions");
+std::string local_copy_guide(const char *caller,
+                             const std::vector<unsigned> &order,
+                             unsigned base_offset) {
+  std::string guide = std::string(".section .text.") + caller +
+                      ",\"ax\",@progbits\n.type $" + caller +
+                      "$helper,@function\n";
+  unsigned offset = base_offset;
+  for (unsigned line : order) {
+    guide += "//## File \"input.ptx\", line " + std::to_string(line) +
+             "\n/*" + std::to_string(offset) + "*/ " +
+             (line == 9 ? "SYNCS.ARRIVE;" : "IADD3 R0, R1, R2;") + "\n";
+    offset += 16;
+  }
+  return guide;
+}
+}  // namespace
+
+TEST_F(PtxSchedulerGuidedTest, IdenticalCompilerLocalCopiesGuideReorder) {
+  std::ofstream("input.ptx") << kHelperPtx;
+  std::ofstream("guide.sass") << local_copy_guide("first", {10, 9, 8}, 0)
+                              << local_copy_guide("second", {10, 9, 8}, 0x100);
+
+  auto *symbols = ctx->gpgpu_ptx_sim_load_ptx_from_filename("input.ptx");
+  ASSERT_NE(symbols, nullptr);
+  auto *helper = symbols->lookup_function("helper");
+  ASSERT_NE(helper, nullptr);
+  helper->do_pdom();
+  std::vector<unsigned> lines;
+  for (unsigned pc = helper->get_start_PC(); lines.size() < 16;) {
+    const auto *inst = helper->get_dyn_inst(pc);
+    if (!inst || inst->get_opcode() == RET_OP) break;
+    lines.push_back(inst->source_line());
+    pc += inst->inst_size();
+  }
+  EXPECT_EQ(lines, (std::vector<unsigned>{9, 10, 8}));
+}
+
+TEST_F(PtxSchedulerGuidedTest, DifferingCompilerLocalCopiesUsePlainReorder) {
+  std::ofstream("input.ptx") << kHelperPtx;
+  std::ofstream("guide.sass") << local_copy_guide("first", {10, 9, 8}, 0)
+                              << local_copy_guide("second", {8, 9, 10}, 0x100);
+
+  auto *symbols = ctx->gpgpu_ptx_sim_load_ptx_from_filename("input.ptx");
+  ASSERT_NE(symbols, nullptr);
+  auto *helper = symbols->lookup_function("helper");
+  ASSERT_NE(helper, nullptr);
+  helper->do_pdom();
+  std::vector<unsigned> lines;
+  for (unsigned pc = helper->get_start_PC(); lines.size() < 16;) {
+    const auto *inst = helper->get_dyn_inst(pc);
+    if (!inst || inst->get_opcode() == RET_OP) break;
+    lines.push_back(inst->source_line());
+    pc += inst->inst_size();
+  }
+  EXPECT_EQ(lines, (std::vector<unsigned>{8, 9, 10}));
 }
 
 TEST_F(PtxSchedulerGuidedTest, PlainFallbackWhenFunctionHasNoCoveredAnchor) {
