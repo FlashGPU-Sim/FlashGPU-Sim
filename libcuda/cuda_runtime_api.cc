@@ -318,7 +318,17 @@ void ptxinfo_data::ptxinfo_addinfo() {
   clear_ptxinfo();
 }
 
+extern "C" void flash_logs_append(int level, const char *message);
+
 void cuda_not_implemented(const char *func, unsigned line) {
+  {
+    char log_message[512];
+    snprintf(log_message, sizeof(log_message),
+             "CUDA API function \"%s()\" has not been implemented yet "
+             "[%s around line %u]",
+             func, __FILE__, line);
+    flash_logs_append(0, log_message);
+  }
   fflush(stdout);
   fflush(stderr);
   printf(
@@ -8938,3 +8948,5 @@ __host__ cudaError_t CUDARTAPI cudaLaunchHostFunc(cudaStream_t stream, cudaHostF
 #undef cuda_error_not_impl
 
 }
+
+#include "cuda_logs.inc"
