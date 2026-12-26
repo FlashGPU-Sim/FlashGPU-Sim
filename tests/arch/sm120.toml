@@ -18,6 +18,7 @@ sources = [
   "core/packed_fma_rounding_test.cc",
 
   "core/ptx_mad_test.cc",
+  "core/ptx_ldmatrix_wide_test.cc",
   # Host-side simulator component tests.
   "unit/bulk_group_test.cc",
   "unit/issue_interval_timing_test.cc",

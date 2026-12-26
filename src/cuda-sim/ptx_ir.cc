@@ -1330,7 +1330,8 @@ static std::list<operand_info> check_operands(
       (opcode == FMA_OP) ||
       (opcode == WGMMA_MMA_ASYNC_OP) ||
       (opcode == WGMMA_MMA_ASYNC_SP_OP) ||
-      (opcode == DP4A_OP) || (opcode == VMIN_OP) || (opcode == VMAX_OP)) {
+      (opcode == DP4A_OP) || (opcode == LDMATRIX_OP) ||
+      (opcode == VMIN_OP) || (opcode == VMAX_OP)) {
     // just make sure these do not have have const operands...
     if (!g_warn_literal_operands_two_type_inst) {
       std::list<operand_info>::const_iterator o;
@@ -1765,6 +1766,11 @@ ptx_instruction::ptx_instruction(
       case CLUSTER_OPTION:
       case MULTICAST_CLUSTER_OPTION:
       case M8N8_OPTION:
+      case M8N16_OPTION:
+      case M16N16_OPTION:
+      case TCGEN05_B8X16_OPTION:
+      case TCGEN05_B6X16_P32_OPTION:
+      case TCGEN05_B4X16_P64_OPTION:
       case MBARRIER_INIT_OPTION:
       case TRANS_OPTION:
       case X1_OPTION:

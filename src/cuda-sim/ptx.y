@@ -96,6 +96,7 @@ class ptx_recognizer;
 %token  <float_value> FLOAT_OPERAND
 %token  <double_value> DOUBLE_OPERAND
 %token  S8_TYPE
+%token  S4_TYPE
 %token  S16_TYPE
 %token  S32_TYPE
 %token  S64_TYPE
@@ -289,6 +290,11 @@ class ptx_recognizer;
 %token	INVAL_OPTION;
 %token	MBARRIER_INIT_OPTION;
 %token	M8N8_OPTION;
+%token	M8N16_OPTION;
+%token	TCGEN05_B8X16_OPTION;
+%token	TCGEN05_B6X16_P32_OPTION;
+%token	TCGEN05_B4X16_P64_OPTION;
+%token	M16N16_OPTION;
 %token	TRANS_OPTION;
 %token	X1_OPTION;
 %token	X2_OPTION;
@@ -541,6 +547,7 @@ vector_spec:  V2_TYPE {  recognizer->add_option(V2_TYPE); recognizer->func_heade
 	;
 
 scalar_type: S8_TYPE { recognizer->add_scalar_type_spec( S8_TYPE ); }
+	| S4_TYPE { recognizer->add_scalar_type_spec( S4_TYPE ); }
 	| S16_TYPE   { recognizer->add_scalar_type_spec( S16_TYPE ); }
 	| S32_TYPE   { recognizer->add_scalar_type_spec( S32_TYPE ); }
 	| S64_TYPE   { recognizer->add_scalar_type_spec( S64_TYPE ); }
@@ -742,6 +749,11 @@ option: type_spec
 	| INVAL_OPTION { recognizer->add_option(INVAL_OPTION); }
 	| MBARRIER_INIT_OPTION { recognizer->add_option(MBARRIER_INIT_OPTION); }
 	| M8N8_OPTION { recognizer->add_option(M8N8_OPTION); }
+	| M8N16_OPTION { recognizer->add_option(M8N16_OPTION); }
+	| TCGEN05_B8X16_OPTION { recognizer->add_option(TCGEN05_B8X16_OPTION); }
+	| TCGEN05_B6X16_P32_OPTION { recognizer->add_option(TCGEN05_B6X16_P32_OPTION); }
+	| TCGEN05_B4X16_P64_OPTION { recognizer->add_option(TCGEN05_B4X16_P64_OPTION); }
+	| M16N16_OPTION { recognizer->add_option(M16N16_OPTION); }
 	| TRANS_OPTION { recognizer->add_option(TRANS_OPTION); }
 	| X1_OPTION { recognizer->add_option(X1_OPTION); }
 	| X2_OPTION { recognizer->add_option(X2_OPTION); }

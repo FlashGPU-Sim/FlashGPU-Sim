@@ -383,6 +383,7 @@ breakaddr  TC; yylval->int_value = BREAKADDR_OP; return OPCODE;
 0[fF][0-9a-fA-F]{8}  TC; sscanf(yytext+2,"%x", (unsigned*)(void*)&yylval->float_value); return FLOAT_OPERAND;
 0[dD][0-9a-fA-F]{16}  TC; sscanf(yytext+2,"%Lx", (unsigned long long*)(void*)&yylval->double_value); return DOUBLE_OPERAND;
 
+\.s4   TC;  return S4_TYPE;
 \.s8   TC;  return S8_TYPE;
 \.s16  TC;  return S16_TYPE;
 \.s32  TC;  return S32_TYPE;
@@ -497,6 +498,11 @@ breakaddr  TC; yylval->int_value = BREAKADDR_OP; return OPCODE;
 
 \.init  TC; return INIT_OPTION;
 \.inval TC; return INVAL_OPTION;
+\.b8x16 TC; return TCGEN05_B8X16_OPTION;
+\.b6x16_p32 TC; return TCGEN05_B6X16_P32_OPTION;
+\.b4x16_p64 TC; return TCGEN05_B4X16_P64_OPTION;
+\.m8n16 TC; return M8N16_OPTION;
+\.m16n16 TC; return M16N16_OPTION;
 \.m8n8 TC; return M8N8_OPTION;
 \.trans TC; return TRANS_OPTION;
 \.x1 TC; return X1_OPTION;
