@@ -8614,7 +8614,11 @@ extern "C" {
   if (g_debug_execution >= 3) { \
     announce_call(__my_func__); \
   } \
-  printf("ERROR: %s is not implemented yet.", __my_func__); \
+  /* stderr, not buffered stdout: abort() discards unflushed stdout, which \
+     made these stubs fail silently (rc=134 with no message). */ \
+  fprintf(stderr, "ERROR: %s is not implemented yet.\n", __my_func__); \
+  fflush(stderr); \
+  fflush(stdout); \
   abort(); \
   return cudaSuccess;
 
@@ -8646,16 +8650,57 @@ __host__ cudaError_t CUDARTAPI cudaStreamIsCapturing(cudaStream_t stream, enum c
   cuda_error_not_impl;
 }
 
-__host__ cudaError_t CUDARTAPI cudaMallocAsync(void **devPtr, size_t size, cudaStream_t hStream) {
-  cuda_error_not_impl;
+// Stream-ordered allocation (CUDA 11.2+). The simulator's device allocator
+// is a bump allocator whose allocations are never reused (cudaFree is a
+// no-op), so an allocation is valid immediately and stays valid for every
+// stream: stream ordering is trivially satisfied without modeling the
+// memory pool. Reuse-after-free timing effects of a real pool are not
+// modeled, matching cudaMalloc/cudaFree.
+__host__ cudaError_t CUDARTAPI cudaMallocAsync(void **devPtr, size_t size,
+                                               cudaStream_t hStream) {
+  (void)hStream;
+  if (devPtr == NULL) {
+    if (g_debug_execution >= 3) {
+      announce_call(__my_func__);
+    }
+    return g_last_cudaError = cudaErrorInvalidValue;
+  }
+  if (size == 0) {
+    if (g_debug_execution >= 3) {
+      announce_call(__my_func__);
+    }
+    *devPtr = NULL;
+    return g_last_cudaError = cudaSuccess;
+  }
+  return cudaMallocInternal(devPtr, size);
+}
+
+// Per-thread default stream variants (nvcc --default-stream per-thread
+// remaps the plain names to these via __CUDART_API_PTSZ).
+__host__ cudaError_t CUDARTAPI cudaMallocAsync_ptsz(void **devPtr, size_t size,
+                                                    cudaStream_t hStream) {
+  return cudaMallocAsync(devPtr, size, hStream);
 }
 
 __host__ cudaError_t CUDARTAPI cudaMemcpyPeerAsync(void *dst, int dstDevice, const void *src, int srcDevice, size_t count, cudaStream_t stream __dv(0)) {
   cuda_error_not_impl;
 }
 
-__host__ cudaError_t CUDARTAPI cudaFreeAsync(void *devPtr, cudaStream_t hStream) {
-  cuda_error_not_impl;
+__host__ cudaError_t CUDARTAPI cudaFreeAsync(void *devPtr,
+                                             cudaStream_t hStream) {
+  (void)hStream;
+  if (g_debug_execution >= 3) {
+    announce_call(__my_func__);
+  }
+  // Like cudaFree: the allocation is never reused, so there is nothing to
+  // release and no stream ordering to enforce. Freeing NULL is a no-op.
+  (void)devPtr;
+  return g_last_cudaError = cudaSuccess;
+}
+
+__host__ cudaError_t CUDARTAPI cudaFreeAsync_ptsz(void *devPtr,
+                                                  cudaStream_t hStream) {
+  return cudaFreeAsync(devPtr, hStream);
 }
 
 __host__ cudaError_t CUDARTAPI cudaIpcOpenEventHandle(cudaEvent_t *event, cudaIpcEventHandle_t handle) {
