@@ -481,10 +481,12 @@ def execute(arguments: Arguments, program: str) -> int:
     )
     if (settings.sass_auto or settings.sassir) and architecture.name not in {
         "sm90",
+        "sm100",
+        "sm103",
         "sm120",
     }:
         raise RunnerError(
-            "strict SASS supports only the SM90 and SM120 frontends"
+            "strict SASS supports only the SM90, SM100, SM103 and SM120 frontends"
         )
     builder.configure_architecture(architecture)
 

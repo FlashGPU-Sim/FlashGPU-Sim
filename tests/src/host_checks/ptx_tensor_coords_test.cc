@@ -1,16 +1,13 @@
-// Keep parser rejection tests before positive tests initialize the parent GPU
-// context. The separate host_checks binary has no CUDA registration objects.
+// Exercise production parsing/predecode without allocating a timing GPU.
 #include <gtest/gtest.h>
 #include <cstdio>
 #include <fstream>
 #include <unistd.h>
-#include "../../../libcuda/gpgpu_context.h"
+#include "parser_context.h"
 #include "cuda-sim/ptx_ir.h"
-CUctx_st *GPGPUSim_Context(gpgpu_context *ctx);
 namespace {
 function_info *parse_coords(const char *name, const std::string &body) {
-  auto *ctx = GPGPU_Context();
-  GPGPUSim_Context(ctx);
+  auto *ctx = host_parser_test::context();
   // Test the simulator parser directly, without ptxas rejecting inputs first.
   const bool reorder = ctx->ptx_reorder_enabled;
   const bool guided = ctx->ptx_reorder_sass_guided;
@@ -30,6 +27,17 @@ function_info *parse_coords(const char *name, const std::string &body) {
   ctx->ptx_reorder_enabled = reorder;
   ctx->ptx_reorder_sass_guided = guided;
   return f;
+}
+TEST(PtxTensorCoordinates, ReviewGather4HasFiveCoordinatesDespiteRankTwo) {
+  ASSERT_EXIT({
+    auto *f = parse_coords("gather4_literal_coords",
+      "cp.async.bulk.tensor.2d.shared::cta.global.tile::gather4.mbarrier::complete_tx::bytes "
+      "[x],[a,{x,1,-2,0,4294967295}],[b];");
+    const auto &v = f->get_dyn_inst(f->get_start_PC())->get_operands()[2];
+    EXPECT_EQ(v.get_vect_nelem(), 5u);
+    EXPECT_EQ(v.vec_literal_value(2).s32, -2);
+    std::exit(testing::Test::HasFailure() ? 1 : 0);
+  }, testing::ExitedWithCode(0), "");
 }
 TEST(PtxTensorCoordinates, OrdinaryLoadAndStoreRanksOneThroughFive) {
   const char *coordinates[] = {"0", "x,1", "x,1,-2", "x,1,-2,0", "x,1,-2,0,4294967295"};

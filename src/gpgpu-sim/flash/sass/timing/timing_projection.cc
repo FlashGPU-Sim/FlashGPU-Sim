@@ -1,6 +1,9 @@
 #include "timing_projection.h"
 #include "../../panic.h"
+#include "../decode/fp32x2_operand.h"
 #include "../decode/operand_parser.h"
+#include "../decode/scaled_unpack_operand.h"
+#include "../decode/tma_load_operand.h"
 #include "../decode/wgmma_instruction.h"
 
 #include <algorithm>
@@ -213,6 +216,8 @@ size_t leading_destination_count(const instruction &source) {
         base == "ELECT") &&
        size == 3) ||
       ((source.opcode == "LEA" || source.opcode == "ULEA") && size == 5) ||
+      ((source.opcode == "LEA.HI" || source.opcode == "ULEA.HI") &&
+       size == 6) ||
       (base == "ATOMG" && size >= 4))
     return 2;
   if (base == "IADD3" || base == "UIADD3") {
@@ -250,6 +255,8 @@ unsigned destination_width(const instruction &source) {
   if (base == "LD" || base == "LDG" || base == "LDS" || base == "LDL" ||
       base == "LDC" || base == "LDCU" || base == "ULDC")
     return std::max(1u, memory_width(source.opcode) / 4);
+  if (!source.operands.empty() && source.operands.front().wide)
+    return 2;
   return 1;
 }
 
@@ -277,7 +284,7 @@ unsigned tensor_dimension(const std::string &opcode) {
 }
 
 unsigned integer_profile_index(const std::string &base) {
-  if (base == "SHFL" || base == "MATCH" || base == "REDUX")
+  if (base == "SHFL" || base == "MATCH" || base == "REDUX" || base == "CREDUX")
     return 5;
   if (base == "IMAD" || base == "UIMAD")
     return 3;
@@ -285,11 +292,13 @@ unsigned integer_profile_index(const std::string &base) {
 }
 
 unsigned fp32_profile_index(const std::string &base) {
-  if (base == "FMNMX")
+  if (base == "FMNMX" || base == "FMNMX3" || base == "HMNMX2" ||
+      base == "VHMNMX")
     return 1;
-  if (base == "FMUL" || base == "UFMUL")
+  if (base == "FMUL" || base == "UFMUL" || base == "FMUL2" || base == "HMUL2")
     return 2;
-  if (base == "FFMA" || base == "UFFMA" || base == "HFMA2")
+  if (base == "FFMA" || base == "UFFMA" || base == "HFMA2" || base == "FFMA2" ||
+      base == "FHFMA")
     return 3;
   return 0;
 }
@@ -465,7 +474,7 @@ void classify(const instruction &source, const timing_profile &profile,
       base == "UISETP" || base == "UFSETP" || base == "UFSEL" ||
       base == "ULEA" || base == "ULOP3" || base == "UPLOP3" || base == "UMOV" ||
       base == "UPRMT" || base == "USEL" || base == "USGXT" || base == "USHF" ||
-      base == "UVIMNMX";
+      base == "UVIMNMX" || base == "UFLO" || base == "UBREV";
   const bool uniform_data_movement = base == "UP2UR";
   target.op = ALU_OP;
   target.oprnd_type = INT_OP;
@@ -595,15 +604,24 @@ void classify(const instruction &source, const timing_profile &profile,
     info.bulk_wait_num = target.m_depbar_group_no;
     target.set_tma_static_info(info);
   } else if (base == "FADD" || base == "FMUL" || base == "FFMA" ||
-             base == "FMNMX" || base == "FSET" || base == "FSETP" ||
-             base == "UFSETP" || base == "FSEL" || base == "UFSEL" ||
-             base == "F2F" || base == "F2FP" || base == "F2I" ||
-             base == "I2F" || base == "I2FP" || base == "UF2I" ||
-             base == "UI2F" || base == "UFADD" || base == "UFMUL" ||
-             base == "UFFMA" || base == "HADD2" || base == "HFMA2") {
+             base == "FADD2" || base == "FMUL2" || base == "FFMA2" ||
+             base == "FMNMX" || base == "FMNMX3" || base == "FSET" ||
+             base == "FSETP" || base == "FCHK" || base == "UFSETP" ||
+             base == "FSEL" || base == "UFSEL" || base == "F2F" ||
+             base == "F2FP" || base == "F2I" || base == "I2F" ||
+             base == "I2FP" || base == "UF2I" || base == "UI2F" ||
+             base == "UFADD" || base == "UFMUL" || base == "UFFMA" ||
+             base == "HADD2" || base == "HFMA2" ||
+             source.opcode == "HMUL2.BF16_V2" ||
+             source.opcode == "HMNMX2.BF16_V2" ||
+             source.opcode == "VHMNMX.BF16_V2" ||
+             source.opcode == "FHFMA.BF16" || source.opcode == "FHADD.BF16") {
     target.op = SP_OP;
     target.oprnd_type = FP_OP;
-    target.sp_op = (base == "FMUL" || base == "UFMUL") ? FP_MUL_OP : FP__OP;
+    target.sp_op = (base == "FMUL" || base == "UFMUL" || base == "FMUL2" ||
+                    base == "HMUL2")
+                       ? FP_MUL_OP
+                       : FP__OP;
     target.op_pipe = SP__OP;
     const unsigned fp32_index = fp32_profile_index(base);
     target.latency = profile.fp32_latency[fp32_index];
@@ -689,6 +707,10 @@ void classify(const instruction &source, const timing_profile &profile,
     target.op = CALL_OPS;
   } else if (base == "EXIT") {
     target.op = EXIT_OPS;
+  } else if (base == "UCGABAR_ARV" || base == "UCGABAR_WAIT") {
+    target.op = BARRIER_OP;
+    target.cluster_barrier = true;
+    target.bar_type = base == "UCGABAR_ARV" ? ARRIVE : SYNC;
   } else if (base == "BAR") {
     target.op = BARRIER_OP;
     target.bar_type =
@@ -776,6 +798,8 @@ void classify(const instruction &source, const timing_profile &profile,
     inst_t::tma_static_info_t info;
     info.tma_type = inst_t::tma_static_info_t::TMA_TENSOR;
     info.tensor_dim = dimension;
+    info.tensor_gather4 = has_modifier(source.opcode, "GATHER4");
+    info.multicast_cluster = has_modifier(source.opcode, "MULTICAST");
     info.dst_space = base == "UTMALDG"
                          ? inst_t::tma_static_info_t::TMA_SHARED_CTA
                          : inst_t::tma_static_info_t::TMA_GLOBAL;
@@ -783,26 +807,28 @@ void classify(const instruction &source, const timing_profile &profile,
                          ? inst_t::tma_static_info_t::TMA_GLOBAL
                          : inst_t::tma_static_info_t::TMA_SHARED_CTA;
     target.set_tma_static_info(info);
-  } else if (base == "NOP" || base == "NANOSLEEP" || base == "S2R" ||
-             base == "S2UR" || base == "CS2R" || base == "CS2UR" ||
-             base == "MOV" || base == "MOVM" || base == "IMAD" ||
-             base == "IADD3" || base == "ISETP" || base == "LOP3" ||
-             base == "SHF" || base == "PRMT" || base == "SEL" ||
-             base == "PLOP3" || base == "VOTE" || base == "LEA" ||
-             base == "IABS" || base == "FLO" || base == "POPC" ||
-             base == "UIADD3" || base == "UIMAD" || base == "UISETP" ||
-             base == "UFSETP" || base == "UFSEL" || base == "ULEA" ||
-             base == "ULOP3" || base == "UPLOP3" || base == "UMOV" ||
-             base == "UPRMT" || base == "USEL" || base == "USHF" ||
-             base == "R2UR" || base == "UP2UR" || base == "R2P" ||
-             base == "P2R" || base == "LEPC" || base == "ELECT" ||
-             base == "VOTEU" || base == "VIMNMX" || base == "UVIMNMX" ||
+  } else if (base == "ERRBAR" || base == "CGAERRBAR" || base == "NOP" ||
+             base == "NANOSLEEP" || base == "S2R" || base == "S2UR" ||
+             base == "CS2R" || base == "CS2UR" || base == "MOV" ||
+             base == "MOVM" || base == "IMAD" || base == "IADD3" ||
+             base == "ISETP" || base == "LOP3" || base == "SHF" ||
+             base == "PRMT" || base == "SEL" || base == "PLOP3" ||
+             base == "VOTE" || base == "LEA" || base == "IABS" ||
+             base == "FLO" || base == "POPC" || base == "BREV" ||
+             base == "UBREV" || base == "UFLO" || base == "UIADD3" ||
+             base == "UIMAD" || base == "UISETP" || base == "UFSETP" ||
+             base == "UFSEL" || base == "ULEA" || base == "ULOP3" ||
+             base == "UPLOP3" || base == "UMOV" || base == "UPRMT" ||
+             base == "USEL" || base == "USHF" || base == "R2UR" ||
+             base == "UP2UR" || base == "R2P" || base == "P2R" ||
+             base == "LEPC" || base == "ELECT" || base == "VOTEU" ||
+             base == "VIMNMX" || base == "VIMNMX3" || base == "UVIMNMX" ||
              base == "IADD" || base == "VIADD" || base == "VIADDMNMX" ||
              base == "SGXT" || base == "USGXT" || base == "SHFL" ||
              source.opcode == "MATCH.ANY" || source.opcode == "REDUX.OR" ||
-             base == "DEPBAR" || base == "CCTL" || base == "UTMACCTL" ||
-             base == "USETMAXREG" || source.opcode == "WARPGROUP.ARRIVE" ||
-             base == "YIELD") {
+             source.opcode == "CREDUX.MAX.F32" || base == "DEPBAR" ||
+             base == "CCTL" || base == "UTMACCTL" || base == "USETMAXREG" ||
+             source.opcode == "WARPGROUP.ARRIVE" || base == "YIELD") {
     // Default integer/ALU classification above is intentional.
   } else {
     panic("unsupported SASS timing projection for opcode " + source.opcode);
@@ -908,6 +934,30 @@ void populate_registers(const instruction &source, timing_instruction &target) {
     }
   }
 
+  if ((base == "UTMALDG" || base == "UTMAPF") &&
+      has_modifier(source.opcode, "GATHER4")) {
+    const bool prefetch = base == "UTMAPF";
+    const unsigned words = prefetch ? 5 : 7;
+    tma_load_operands decoded;
+    if (!decode_tma_load_operands(source, words,
+                                  has_modifier(source.opcode, "MULTICAST"),
+                                  !prefetch, decoded))
+      panic("Invalid gather4 register spans for " + source.opcode);
+    for (unsigned word = 0; word < words; ++word)
+      append_register(sources, operand_kind::kUniformRegister,
+                      decoded.state_base + word, false);
+    append_register(sources, operand_kind::kUniformRegister, decoded.map_base,
+                    true);
+    source_begin = decoded.extra_begin;
+    logical_source_operands += 2;
+    logical_register_operands += 2;
+    if (decoded.cache_descriptor) {
+      // Tensor-map address qualifiers are also 64-bit UR pairs.
+      append_register(sources, operand_kind::kUniformRegister,
+                      decoded.cache_descriptor->descriptor_register, true);
+    }
+  }
+
   for (size_t index = source_begin; index < source.operands.size(); ++index) {
     append_instruction_source(sources, source, index);
     ++logical_source_operands;
@@ -915,7 +965,7 @@ void populate_registers(const instruction &source, timing_instruction &target) {
       ++logical_register_operands;
   }
   // P2R's predicate file is implicit in the supported three-operand form.
-  if (source.opcode == "P2R" && source.operands.size() == 3) {
+  if (base == "P2R" && source.operands.size() == 3) {
     append_predicate_mask(sources, operand_kind::kPredicate,
                           source.operands[2].immediate);
     if (source.operands[2].immediate != 0)
@@ -935,8 +985,8 @@ void populate_registers(const instruction &source, timing_instruction &target) {
       ++logical_register_operands;
   }
   if (source.has_auxiliary_predicate &&
-      !(source.opcode == "P2R" && source.auxiliary_predicate.kind ==
-                                      operand_kind::kPredicateRegisterFile)) {
+      !(base == "P2R" && source.auxiliary_predicate.kind ==
+                             operand_kind::kPredicateRegisterFile)) {
     append_source_registers(sources, source.auxiliary_predicate);
     ++logical_source_operands;
     if (reads_register_file(source.auxiliary_predicate))
@@ -1042,10 +1092,11 @@ void project_mbarrier_effects(const execution_context &context,
   target.reset_mbarrier_info();
   target.native_mbarrier_initializations.clear();
   for (const auto &initial : context.imported_mbarriers) {
-    inst_t::mbarrier_info_t info;
+    warp_inst_t::native_mbarrier_initialization_t info;
     info.bar_id = initial.address;
     info.bar_count = initial.count;
     info.bar_parity = initial.parity;
+    info.target_cta_rank = initial.target_cta_rank;
     target.native_mbarrier_initializations.push_back(info);
   }
   const bool try_wait = target.get_mbarrier_static_info().operation ==
@@ -1179,6 +1230,72 @@ void timing_instruction::initialize(const instruction &native,
        !normalize_r2p_operands(source, byte_selector)))
     panic("Invalid SASS operand normalization at PC " +
           std::to_string(source.pc));
+  if (source.opcode == "F2FP.BF16.E4M3.UNPACK_B" ||
+      source.opcode == "F2FP.BF16.E2M1.UNPACK_B") {
+    scaled_unpack_operands decoded;
+    if (!decode_scaled_unpack(source, decoded))
+      panic("Invalid scaled unpack operands at PC " +
+            std::to_string(source.pc));
+    source.operands = {source.operands[0], decoded.payload, decoded.scale};
+    source.operands_structured = true;
+  }
+  // Wide comparisons omit pair-width suffixes in nvdisasm operands.
+  // Both words must participate in scoreboard and register-file dependencies.
+  const auto base = base_opcode(source.opcode);
+  if (source.opcode == "FHFMA.BF16" || source.opcode == "FHADD.BF16" ||
+      source.opcode == "F2FP.BF16.E8.UNPACK_B" ||
+      source.opcode == "F2FP.F16.E4M3.UNPACK_B") {
+    const unsigned count = source.opcode == "FHFMA.BF16"   ? 4
+                           : source.opcode == "FHADD.BF16" ? 3
+                                                           : 2;
+    if (source.operands.size() != count)
+      panic("Invalid halfword instruction operand count");
+    for (unsigned i = 1; i <= (count == 4 ? 2u : 1u); ++i) {
+      operand value;
+      unsigned shift;
+      if (!decode_halfword_source(source.operands[i], value, shift))
+        panic("Invalid halfword instruction source");
+      source.operands[i] = value;
+    }
+    source.operands_structured = std::all_of(
+        source.operands.begin(), source.operands.end(),
+        [](const operand &o) { return o.kind != operand_kind::kOpaque; });
+  }
+  if (source.opcode == "FFMA2" || source.opcode == "FADD2" ||
+      source.opcode == "FMUL2" || source.opcode == "FFMA2.FTZ" ||
+      source.opcode == "FADD2.FTZ" || source.opcode == "FMUL2.FTZ") {
+    const unsigned expected = base == "FFMA2" ? 4 : 3;
+    if (source.operands.size() != expected ||
+        source.operands[0].kind != operand_kind::kRegister ||
+        source.operands[0].index >= kZeroRegister - 1)
+      panic("invalid FP32x2 timing operands");
+    source.operands[0].wide = true;
+    for (unsigned i = 1; i < expected; ++i) {
+      fp32x2_source decoded;
+      if (!decode_fp32x2_source(source.operands[i].text, decoded))
+        panic("invalid FP32x2 timing source");
+      decoded.value.wide = decoded.paired;
+      source.operands[i] = decoded.value;
+    }
+    source.operands_structured = true;
+  }
+
+  if ((base == "ISETP" || base == "UISETP") &&
+      (source.opcode.find(".U64.") != std::string::npos ||
+       source.opcode.find(".S64.") != std::string::npos) &&
+      source.operands.size() >= 4) {
+    for (unsigned i : {2u, 3u}) {
+      auto &value = source.operands[i];
+      if ((value.kind == operand_kind::kRegister ||
+           value.kind == operand_kind::kUniformRegister) &&
+          canonical_register(value.kind, value.index) != 0)
+        value.wide = true;
+    }
+  }
+  if (source.opcode == "F2I.U64.TRUNC" && !source.operands.empty() &&
+      canonical_register(source.operands[0].kind, source.operands[0].index) !=
+          0)
+    source.operands[0].wide = true;
   const bool resolved_symbol_call =
       source.opcode == "CALL.REL.NOINC" && source.operands.size() == 1 &&
       std::any_of(source.attributes.begin(), source.attributes.end(),
