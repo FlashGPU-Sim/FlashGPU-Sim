@@ -471,6 +471,7 @@ breakaddr  TC; yylval->int_value = BREAKADDR_OP; return OPCODE;
 \.uni	TC; return UNI_OPTION;
 
 \.sync TC; return SYNC_OPTION;
+\.shiftamt TC; return SHIFTAMT_OPTION;
 \.arrive TC; return ARRIVE_OPTION;
 \.noinc TC; return NOINC_OPTION;
 \.expect_tx TC; return EXPECT_TX_OPTION;

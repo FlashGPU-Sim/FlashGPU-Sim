@@ -187,6 +187,7 @@ class ptx_recognizer;
 %token FTZ_OPTION
 %token NEG_OPTION
 %token SYNC_OPTION
+%token SHIFTAMT_OPTION
 %token RED_OPTION
 %token ARRIVE_OPTION
 %token NOINC_OPTION
@@ -648,6 +649,7 @@ option: type_spec
 	| mma_spec
 	| prmt_spec 
 	| SYNC_OPTION { recognizer->add_option(SYNC_OPTION); }
+	| SHIFTAMT_OPTION { recognizer->add_option(SHIFTAMT_OPTION); }
 	| ARRIVE_OPTION { recognizer->add_option(ARRIVE_OPTION); }
 	| NOINC_OPTION { recognizer->add_option(NOINC_OPTION); }
 	| EXPECT_TX_OPTION { recognizer->add_option(EXPECT_TX_OPTION); }
