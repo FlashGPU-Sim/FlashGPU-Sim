@@ -20,6 +20,7 @@ sources = [
   "tma/tma_ordinary_tensor_test.cu",
   "integration/leading_bit_test.cu",
   "integration/address_operand_test.cu",
+  "integration/cuda_device_runtime_remainder_test.cu",
   "integration/vector_operand_test.cu",
   "integration/call_ownership_test.cu",
   "integration/dynamic_shared_alignment_test.cu",
