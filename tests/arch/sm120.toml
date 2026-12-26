@@ -81,6 +81,7 @@ sources = [
   "integration/dynamic_shared_alignment_test.cu",
   "integration/vector_modifier_order_test.cu",
   "integration/funnel_shift_test.cu",
+  "integration/cvt_float_to_int_test.cu",
   "integration/ptx_fma_test.cu",
   "integration/ptx_mad_test.cu",
   "integration/integer_multiply_test.cu",

@@ -2811,195 +2811,135 @@ ptx_reg_t zext(ptx_reg_t x, unsigned from_width, unsigned to_width, int to_sign,
   return chop(x, 0, from_width, 0, rounding_mode, saturation_mode);
 }
 
-int saturatei(int a, int max, int min) {
-  if (a > max)
-    a = max;
-  else if (a < min)
-    a = min;
-  return a;
-}
-
-unsigned int saturatei(unsigned int a, unsigned int max) {
-  if (a > max) a = max;
-  return a;
-}
-
-ptx_reg_t f2x(ptx_reg_t x, unsigned from_width, unsigned to_width, int to_sign,
-              int rounding_mode, int saturation_mode) {
-  half mytemp;
-  half_float::half tmp_h;
-
-  enum cudaRoundMode mode = cudaRoundZero;
+// Float-to-integer cvt (PTX ISA, cvt instruction): the result is clamped
+// to the destination range by default (.sat is redundant). NaN converts
+// to zero when the source is not .f64 and the destination is not
+// .s64/.u64, otherwise to 1 << (BitWidth(dst) - 1) (MININT for signed,
+// (MAXINT >> 1) + 1 for unsigned). Bounds are powers of two so the
+// 64-bit maxima are never materialized as doubles ((double)INT64_MAX
+// rounds to 2^63, and casting that back is undefined behavior).
+static ptx_reg_t float_to_int(double value, unsigned from_width,
+                              unsigned to_width, int to_sign,
+                              int rounding_mode) {
+  double tmp;
   switch (rounding_mode) {
-    case RZI_OPTION:
-      mode = cudaRoundZero;
-      break;
     case RNI_OPTION:
-      mode = cudaRoundNearest;
+      tmp = std::nearbyint(value);
       break;
     case RMI_OPTION:
-      mode = cudaRoundMinInf;
+      tmp = std::floor(value);
       break;
     case RPI_OPTION:
-      mode = cudaRoundPosInf;
+      tmp = std::ceil(value);
       break;
+    case RZI_OPTION:
     default:
+      tmp = std::trunc(value);
       break;
   }
 
   ptx_reg_t y;
-  if (to_sign == 1) {  // convert to 64-bit number first?
-    int tmp = cuda_math::float2int(x.f32, mode);
-    if ((x.u32 & 0x7f800000) == 0) tmp = 0;  // round denorm. FP to 0
-    if (saturation_mode && to_width < 32) {
-      tmp = saturatei(tmp, (1 << to_width) - 1, -(1 << to_width));
+  y.u64 = 0;
+  if (std::isnan(tmp)) {
+    if (from_width == 64 || to_width == 64) {
+      y.u64 = 1ULL << (to_width - 1);
+    }
+    return y;
+  }
+  if (to_sign == 1) {
+    const double bound = std::ldexp(1.0, static_cast<int>(to_width) - 1);
+    long long result;
+    if (tmp >= bound) {
+      result = (to_width == 64) ? INT64_MAX
+                                : static_cast<long long>(bound) - 1;
+    } else if (tmp < -bound) {
+      result = (to_width == 64) ? INT64_MIN
+                                : -static_cast<long long>(bound);
+    } else {
+      result = static_cast<long long>(tmp);
     }
     switch (to_width) {
-      case 8:
-        y.s8 = (char)tmp;
-        break;
-      case 16:
-        y.s16 = (short)tmp;
-        break;
-      case 32:
-        y.s32 = (int)tmp;
-        break;
-      case 64:
-        y.s64 = (long long)tmp;
-        break;
-      default:
-        assert(0);
-        break;
-    }
-  } else if (to_sign == 0) {
-    unsigned int tmp = cuda_math::float2uint(x.f32, mode);
-    if ((x.u32 & 0x7f800000) == 0) tmp = 0;  // round denorm. FP to 0
-    if (saturation_mode && to_width < 32) {
-      tmp = saturatei(tmp, (1 << to_width) - 1);
-    }
-    switch (to_width) {
-      case 8:
-        y.u8 = (unsigned char)tmp;
-        break;
-      case 16:
-        y.u16 = (unsigned short)tmp;
-        break;
-      case 32:
-        y.u32 = (unsigned int)tmp;
-        break;
-      case 64:
-        y.u64 = (unsigned long long)tmp;
-        break;
-      default:
-        assert(0);
-        break;
+      case 8: y.s8 = static_cast<int8_t>(result); break;
+      case 16: y.s16 = static_cast<short>(result); break;
+      case 32: y.s32 = static_cast<int>(result); break;
+      case 64: y.s64 = result; break;
+      default: assert(0); break;
     }
   } else {
+    const double bound = std::ldexp(1.0, static_cast<int>(to_width));
+    unsigned long long result;
+    if (tmp >= bound) {
+      result = (to_width == 64)
+                   ? UINT64_MAX
+                   : static_cast<unsigned long long>(bound) - 1;
+    } else if (tmp < 0) {
+      result = 0;
+    } else {
+      result = static_cast<unsigned long long>(tmp);
+    }
     switch (to_width) {
-      case 16:
-        y.f16 = half_float::half_cast<half,
-                                      std::numeric_limits<float>::round_style>(
-            x.f32);  // mytemp;
-        break;
-      case 32:
-        y.f32 = float(x.f16);
-        break;  // handled by f2f
-      case 64:
-        y.f64 = x.f32;
-        break;
-      default:
-        assert(0);
-        break;
+      case 8: y.u8 = static_cast<unsigned char>(result); break;
+      case 16: y.u16 = static_cast<unsigned short>(result); break;
+      case 32: y.u32 = static_cast<unsigned int>(result); break;
+      case 64: y.u64 = result; break;
+      default: assert(0); break;
     }
   }
   return y;
 }
 
-double saturated2i(double a, double max, double min) {
-  if (a > max)
-    a = max;
-  else if (a < min)
-    a = min;
-  return a;
+ptx_reg_t f2x(ptx_reg_t x, unsigned from_width, unsigned to_width, int to_sign,
+              int rounding_mode, int saturation_mode) {
+  (void)saturation_mode;  // .sat is redundant for float-to-int
+  if (to_sign == 0 || to_sign == 1) {
+    const double value = (from_width == 16)
+                             ? static_cast<double>(float(x.f16))
+                             : static_cast<double>(x.f32);
+    return float_to_int(value, from_width, to_width, to_sign,
+                        rounding_mode);
+  }
+  ptx_reg_t y;
+  switch (to_width) {
+    case 16:
+      y.f16 = half_float::half_cast<half,
+                                    std::numeric_limits<float>::round_style>(
+          x.f32);
+      break;
+    case 32:
+      y.f32 = float(x.f16);
+      break;  // handled by f2f
+    case 64:
+      y.f64 = x.f32;
+      break;
+    default:
+      assert(0);
+      break;
+  }
+  return y;
 }
 
 ptx_reg_t d2x(ptx_reg_t x, unsigned from_width, unsigned to_width, int to_sign,
               int rounding_mode, int saturation_mode) {
   assert(from_width == 64);
-
-  double tmp;
-  switch (rounding_mode) {
-    case RZI_OPTION:
-      tmp = trunc(x.f64);
+  (void)saturation_mode;  // .sat is redundant for float-to-int
+  if (to_sign == 0 || to_sign == 1) {
+    return float_to_int(x.f64, from_width, to_width, to_sign,
+                        rounding_mode);
+  }
+  ptx_reg_t y;
+  switch (to_width) {
+    case 16:
+      assert(0);
       break;
-    case RNI_OPTION:
-      tmp = nearbyint(x.f64);
+    case 32:
+      y.f32 = x.f64;
       break;
-    case RMI_OPTION:
-      tmp = floor(x.f64);
-      break;
-    case RPI_OPTION:
-      tmp = ceil(x.f64);
+    case 64:
+      y.f64 = x.f64;  // should be handled by d2d
       break;
     default:
-      tmp = x.f64;
+      assert(0);
       break;
-  }
-
-  ptx_reg_t y;
-  if (to_sign == 1) {
-    tmp = saturated2i(tmp, ((1 << (to_width - 1)) - 1), (1 << (to_width - 1)));
-    switch (to_width) {
-      case 8:
-        y.s8 = (char)tmp;
-        break;
-      case 16:
-        y.s16 = (short)tmp;
-        break;
-      case 32:
-        y.s32 = (int)tmp;
-        break;
-      case 64:
-        y.s64 = (long long)tmp;
-        break;
-      default:
-        assert(0);
-        break;
-    }
-  } else if (to_sign == 0) {
-    tmp = saturated2i(tmp, ((1 << (to_width - 1)) - 1), 0);
-    switch (to_width) {
-      case 8:
-        y.u8 = (unsigned char)tmp;
-        break;
-      case 16:
-        y.u16 = (unsigned short)tmp;
-        break;
-      case 32:
-        y.u32 = (unsigned int)tmp;
-        break;
-      case 64:
-        y.u64 = (unsigned long long)tmp;
-        break;
-      default:
-        assert(0);
-        break;
-    }
-  } else {
-    switch (to_width) {
-      case 16:
-        assert(0);
-        break;
-      case 32:
-        y.f32 = x.f64;
-        break;
-      case 64:
-        y.f64 = x.f64;  // should be handled by d2d
-        break;
-      default:
-        assert(0);
-        break;
-    }
   }
   return y;
 }
@@ -3544,13 +3484,21 @@ void cvt_impl(const ptx_instruction *pI, ptx_thread_info *thread) {
     }
   }
 
+  if (from_type == F32_TYPE) {
+    bool ftz = false;
+    for (int option : pI->get_options()) ftz |= option == FTZ_OPTION;
+    if (ftz && (data.u32 & 0x7f800000u) == 0) {
+      data.u32 &= 0x80000000u;  // flush subnormal input to signed zero
+    }
+  }
+
   if (g_cvt_fn[src_fmt][dst_fmt] != NULL) {
     ptx_reg_t result = g_cvt_fn[src_fmt][dst_fmt](
         data, from_width, to_width, to_sign, rounding_mode, saturation_mode);
     data = result;
   }
 
-
+  if (to_sign == 1) sign_extend(data, to_width, dst);
   thread->set_operand_value(dst, data, to_type, thread, pI);
 }
 
