@@ -760,7 +760,8 @@ void ptx_instruction::set_fp_or_int_archop() {
   oprnd_type = UN_OP;
   if ((m_opcode == TRAP_OP) || (m_opcode == BRKPT_OP) ||
       (m_opcode == MEMBAR_OP) || (m_opcode == SSY_OP) || (m_opcode == BRA_OP) ||
-      (m_opcode == BAR_OP) || (m_opcode == RET_OP) || (m_opcode == RETP_OP) ||
+      (m_opcode == BAR_OP) || (m_opcode == BAR_WARP_OP) ||
+      (m_opcode == RET_OP) || (m_opcode == RETP_OP) ||
       (m_opcode == NOP_OP) || (m_opcode == EXIT_OP) || (m_opcode == CALLP_OP) ||
       (m_opcode == CALL_OP) || (m_opcode == TENSORMAP_OP) || (m_opcode == FENCE_OP) ||
       (m_opcode == GRIDDEPCONTROL_OP) || (m_opcode == ELECT_OP) ||
@@ -802,7 +803,8 @@ void ptx_instruction::set_mul_div_or_other_archop() {
   sp_op = OTHER_OP;
   if ((m_opcode != TRAP_OP) && (m_opcode != BRKPT_OP) &&
       (m_opcode != MEMBAR_OP) && (m_opcode != SSY_OP) && (m_opcode != BRA_OP) &&
-      (m_opcode != BAR_OP) && (m_opcode != EXIT_OP) && (m_opcode != NOP_OP) &&
+      (m_opcode != BAR_OP) && (m_opcode != BAR_WARP_OP) &&
+      (m_opcode != EXIT_OP) && (m_opcode != NOP_OP) &&
       (m_opcode != RETP_OP) && (m_opcode != RET_OP) && (m_opcode != CALLP_OP) &&
       (m_opcode != CALL_OP) && (m_opcode != TENSORMAP_OP) && (m_opcode != FENCE_OP) &&
       (m_opcode != GRIDDEPCONTROL_OP) && (m_opcode != ELECT_OP) &&
@@ -974,6 +976,11 @@ void ptx_instruction::set_bar_type() {
       default:
         abort();
     }
+  } else if (m_opcode == BAR_WARP_OP) {
+    // Only bar.warp.sync exists; anything else fails closed here rather
+    // than being treated as a collective by the SIMT stack.
+    if (m_barrier_op != SYNC_OPTION) abort();
+    bar_type = SYNC;
   } else if (m_opcode == SST_OP) {
     bar_type = SYNC;
   }
@@ -1297,6 +1304,12 @@ void ptx_instruction::set_opcode_and_latency() {
       break;
     case BAR_OP:
       op = BARRIER_OP;
+      break;
+    case BAR_WARP_OP:
+      // Warp-local synchronization is enforced by SIMT-stack
+      // reconvergence, not by the CTA barrier unit, so it keeps the
+      // default lightweight control classification instead of
+      // BARRIER_OP (which would park the warp at a named CTA barrier).
       break;
     case MBAR_OP:
       op = MBARRIER_OP;
