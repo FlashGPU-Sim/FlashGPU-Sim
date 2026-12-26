@@ -5,6 +5,7 @@ config = "SM100_B200"
 [workloads]
 sources = [
   "host_checks/tcgen05_boundary_test.cc",
+  "host_checks/ptx_shared_alignment_test.cc",
   "unit/instruction_classification_test.cc",
   "host_checks/tensormap_diagnostic_test.cc",
   "host_checks/ptx_tensor_coords_test.cc",
