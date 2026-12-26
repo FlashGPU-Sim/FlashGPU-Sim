@@ -171,6 +171,11 @@ class ptx_recognizer;
 %token <int_value> DIMENSION_MODIFIER
 %token <int_value> WGMMA_SHAPE
 %token RN_OPTION
+%token RNA_OPTION
+%token TWO_PI_OPTION
+%token PROXY_READONLY_OPTION
+%token VALID_ADDR_OPTION
+%token L1_32B_OPTION
 %token RZ_OPTION
 %token RM_OPTION
 %token RP_OPTION
@@ -775,6 +780,10 @@ option: type_spec
 	| TCGEN05_UNPACK_16B_OPTION { recognizer->add_option(TCGEN05_UNPACK_16B_OPTION); }
 	| TCGEN05_BEFORE_THREAD_SYNC_OPTION { recognizer->add_option(TCGEN05_BEFORE_THREAD_SYNC_OPTION); }
 	| TCGEN05_AFTER_THREAD_SYNC_OPTION { recognizer->add_option(TCGEN05_AFTER_THREAD_SYNC_OPTION); }
+	| TWO_PI_OPTION { recognizer->add_option(TWO_PI_OPTION); }
+	| PROXY_READONLY_OPTION { recognizer->add_option(PROXY_READONLY_OPTION); }
+	| VALID_ADDR_OPTION { recognizer->add_option(VALID_ADDR_OPTION); }
+	| L1_32B_OPTION { recognizer->add_option(L1_32B_OPTION); }
 	;
 
 atomic_operation_spec: ATOMIC_AND { recognizer->add_option(ATOMIC_AND); }
@@ -795,6 +804,7 @@ rounding_mode: floating_point_rounding_mode
 
 
 floating_point_rounding_mode: RN_OPTION { recognizer->add_option(RN_OPTION); }
+	| RNA_OPTION { recognizer->add_option(RNA_OPTION); }
 	| RZ_OPTION { recognizer->add_option(RZ_OPTION); }
 	| RM_OPTION { recognizer->add_option(RM_OPTION); }
 	| RP_OPTION { recognizer->add_option(RP_OPTION); }

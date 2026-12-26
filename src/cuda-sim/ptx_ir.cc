@@ -1608,6 +1608,7 @@ ptx_instruction::ptx_instruction(
       case RMI_OPTION:
       case RPI_OPTION:
       case RN_OPTION:
+      case RNA_OPTION:
       case RZ_OPTION:
       case RM_OPTION:
       case RP_OPTION:
@@ -1801,6 +1802,10 @@ ptx_instruction::ptx_instruction(
       case TCGEN05_AFTER_THREAD_SYNC_OPTION:
       case TCGEN05_WAIT_LD_OPTION:
       case TCGEN05_WAIT_ST_OPTION:
+      case TWO_PI_OPTION:
+      case PROXY_READONLY_OPTION:
+      case VALID_ADDR_OPTION:
+      case L1_32B_OPTION:
         break;
       default:
         printf("Error: Unsupported PTX instruction option (0x%x) for opcode %s\n",
@@ -1810,6 +1815,44 @@ ptx_instruction::ptx_instruction(
     }
   }
   m_scalar_type = scalar_type;
+
+  // Fail closed on misuse of the new qualifiers.
+  {
+    auto reject = [&](const char *what) {
+      printf("GPGPU-Sim PTX: ERROR ** unsupported %s\n", what);
+      fflush(stdout);
+      exit(1);
+    };
+    const int scalar = m_scalar_type.empty() ? -1 : m_scalar_type.front();
+    const auto has_option = [this](int option) {
+      return std::find(m_options.begin(), m_options.end(), option) !=
+             m_options.end();
+    };
+    if (has_option(TWO_PI_OPTION) &&
+        !((opcode == SIN_OP || opcode == COS_OP) &&
+          has_option(APPROX_OPTION) && has_option(FTZ_OPTION) &&
+          scalar == F32_TYPE)) {
+      reject(".2pi form (only sin/cos.approx.2pi.ftz.f32)");
+    }
+    if (has_option(RNA_OPTION) &&
+        !(opcode == CVT_OP && m_scalar_type.size() == 2 &&
+          m_scalar_type.front() == TF32_TYPE &&
+          m_scalar_type.back() == F32_TYPE)) {
+      reject(".rna form (only cvt.rna{.satfinite}.tf32.f32)");
+    }
+    if (has_option(PROXY_READONLY_OPTION) &&
+        !(opcode == LD_OP &&
+          (space_spec == global_space || space_spec == const_space ||
+           space_spec == undefined_space))) {
+      reject(".proxy::readonly form (only ld from global/const/generic)");
+    }
+    if ((has_option(VALID_ADDR_OPTION) || has_option(L1_32B_OPTION)) &&
+        !(opcode == PREFETCH_OP && has_option(VALID_ADDR_OPTION) &&
+          has_option(L1_32B_OPTION) &&
+          (space_spec == global_space || space_spec == undefined_space))) {
+      reject(".valid_addr form (only prefetch{.global}.L1::32B.valid_addr)");
+    }
+  }
 
   /**
    * TMA instructions has no scalar type. Make it b64 by default.

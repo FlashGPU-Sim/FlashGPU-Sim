@@ -234,6 +234,12 @@ static inline float f32_from_bits(uint32_t bits) {
   return value;
 }
 
+static bool ptx_has_option(const ptx_instruction *pI, int option) {
+  for (int candidate : pI->get_options())
+    if (candidate == option) return true;
+  return false;
+}
+
 static inline uint32_t bits_from_f32(float value) {
   uint32_t bits;
   memcpy(&bits, &value, sizeof(bits));
@@ -2721,6 +2727,22 @@ void cnot_impl(const ptx_instruction *pI, ptx_thread_info *thread) {
   thread->set_operand_value(dst, d, i_type, thread, pI);
 }
 
+namespace {
+// sin/cos.approx.2pi.ftz.f32: the input is in cycles, so the argument is
+// 2*pi*a.  .ftz flushes subnormal inputs and results to signed zero.
+// The double evaluation keeps the approx result correctly rounded for
+// the reduced arguments the form is meant for; large arguments lose
+// phase precision exactly as an approximate SFU form may.
+float sin_cos_2pi_ftz(float a, bool is_sin) {
+  if ((bits_from_f32(a) & 0x7f800000u) == 0) a = std::copysign(0.0f, a);
+  const double angle = 6.283185307179586476925286766559 * (double)a;
+  float r = (float)(is_sin ? std::sin(angle) : std::cos(angle));
+  if ((bits_from_f32(r) & 0x7f800000u) == 0 && r != 0)
+    r = std::copysign(0.0f, r);
+  return r;
+}
+}  // namespace
+
 void cos_impl(const ptx_instruction *pI, ptx_thread_info *thread) {
   ptx_reg_t a, d;
   const operand_info &dst = pI->dst();
@@ -2731,7 +2753,9 @@ void cos_impl(const ptx_instruction *pI, ptx_thread_info *thread) {
 
   switch (i_type) {
     case F32_TYPE:
-      d.f32 = cos(a.f32);
+      d.f32 = ptx_has_option(pI, TWO_PI_OPTION)
+                  ? sin_cos_2pi_ftz(a.f32, false)
+                  : cos(a.f32);
       break;
     default:
       printf("Execution error: type mismatch with instruction\n");
@@ -3441,6 +3465,33 @@ void cvt_impl(const ptx_instruction *pI, ptx_thread_info *thread) {
   unsigned from_type = pI->get_type2();
   unsigned rounding_mode = pI->rounding_mode();
   unsigned saturation_mode = pI->saturation_mode();
+
+  // cvt.rna{.satfinite}.tf32.f32: round to nearest, ties away from
+  // zero, keeping the top 10 mantissa bits.  A discarded field of
+  // exactly half an ulp (0x1000) rounds the magnitude up, unlike .rn.
+  if (rounding_mode == RNA_OPTION) {
+    ptx_reg_t src = thread->get_operand_value(src1, dst, F32_TYPE, thread, 1);
+    const uint32_t bits = src.u32;
+    const uint32_t sign = bits & 0x80000000u;
+    const uint32_t magnitude = bits & 0x7fffffffu;
+    const bool satfinite = ptx_has_option(pI, SATFINITE_OPTION);
+    uint32_t result;
+    if (magnitude > 0x7f800000u) {
+      result = 0x7fc00000u;  // NaN stays a quiet NaN
+    } else if (magnitude == 0x7f800000u) {
+      result = satfinite ? (sign | 0x7f7fe000u) : bits;  // inf / max finite
+    } else {
+      uint32_t kept = magnitude >> 13;
+      if ((magnitude & 0x1fffu) >= 0x1000u) kept += 1;
+      result = sign | (kept << 13);
+      if ((result & 0x7fffffffu) >= 0x7f800000u && satfinite)
+        result = sign | 0x7f7fe000u;
+    }
+    ptx_reg_t data;
+    data.u64 = result;
+    thread->set_operand_value(dst, data, TF32_TYPE, thread, pI);
+    return;
+  }
 
 
   int to_sign, from_sign;
@@ -6429,7 +6480,9 @@ void sin_impl(const ptx_instruction *pI, ptx_thread_info *thread) {
 
   switch (i_type) {
     case F32_TYPE:
-      d.f32 = sin(a.f32);
+      d.f32 = ptx_has_option(pI, TWO_PI_OPTION)
+                  ? sin_cos_2pi_ftz(a.f32, true)
+                  : sin(a.f32);
       break;
     default:
       printf("Execution error: type mismatch with instruction\n");
