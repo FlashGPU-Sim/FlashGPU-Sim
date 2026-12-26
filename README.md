@@ -32,7 +32,7 @@ architectures and AI workloads, built upon GPGPU-Sim.
 | Simulation | Execution-driven functional simulation and cycle-level timing simulation |
 | Parallelism | OpenMP-based multi-threaded SM simulation |
 
-DSM is currently enabled only in `SM90_H200`. DSM support for other presets and H200 timing calibration for general workloads are under development.
+DSM is currently enabled only in `SM90_H200` and its derived `SM90_H200_SXM`. Derived product configs (H200 SXM, H100 NVL/PCIe, GB200) are listed in the [configuration guide](configs/README.md). DSM support for other presets and H200 timing calibration for general workloads are under development.
 
 ## Roadmap
 

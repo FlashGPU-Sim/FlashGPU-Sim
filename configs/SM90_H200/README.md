@@ -34,8 +34,10 @@ failed). Unmeasured fields use H100 same-Hopper baselines.
 
 ## Relationship
 
-This is the **only** shipped H200 product config, and the only shipped
-config with the DSM fabric on.
+This is the H200 NVL calibration config. SM90_H200_SXM derives from it
+with the SXM reported boost clock; both have the DSM fabric on.
+Driver-reported identity is 141 GiB, 6144-bit bus, 60 MiB L2; the
+6016-bit / 58.75 MiB figures above are the modeled timing geometry.
 
 Model and knobs: `docs/cluster_noc/README.md`.
 
