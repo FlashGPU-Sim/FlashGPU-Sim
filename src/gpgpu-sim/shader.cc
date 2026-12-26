@@ -8623,7 +8623,8 @@ void simt_core_cluster::dsm_commit_loads(unsigned sid, unsigned warp,
       continue;
     }
     const dsm_load_wait_t &w = it->second;
-    if (w.thread && w.pI && !w.data.empty()) {
+    if (w.thread && w.pI && w.pI->get_opcode() != RED_OP &&
+        !w.data.empty()) {
       const ptx_instruction *pI = w.pI;
       ptx_thread_info *thread = w.thread;
       const uint8_t *p = w.data.data();
@@ -8764,7 +8765,8 @@ void shader_core_ctx::dsm_issue_lane_ops(warp_inst_t &inst) {
   for (auto &op : m_dsm_lane_ops) {
     // Mark before the op is moved into the retry queue. A later do_atomic
     // must skip this lane whether the endpoint accepted it or not.
-    if (op.kind == flash_gpgpu_sim::dsm_op_kind::atom_add)
+    if (op.kind == flash_gpgpu_sim::dsm_op_kind::atom_add &&
+        op.fabric_performs_rmw)
       inst.note_dsm_atomic_lane(op.lane);
     if (!m_cluster->dsm_try_issue(src, op, m_sid, inst.warp_id(), cta))
       m_cluster->dsm_queue_retry(src, std::move(op), m_sid, inst.warp_id(),

@@ -89,9 +89,63 @@ static void normalize_scoped_shared_space(memory_space_t &space,
     space = shared_space;
 }
 
+static bool ptx_has_option(const ptx_instruction *pI, int option) {
+  const auto &options = pI->get_options();
+  return std::find(options.begin(), options.end(), option) != options.end();
+}
+
+// Reject red/atom forms this simulator does not implement instead of
+// crashing (vector operand with a NULL symbol) or silently mis-executing
+// (red.cas/exch, red.async dropping its mbarrier operand, red.acquire).
+static void reject_unsupported_atom_red(const ptx_instruction *pI,
+                                        bool is_red) {
+  const char *reason = NULL;
+  const bool v2_f32_rmw =
+      pI->get_vector() == V2_TYPE && pI->get_type() == F32_TYPE &&
+      (pI->get_atomic() == ATOMIC_ADD || pI->get_atomic() == ATOMIC_MIN ||
+       pI->get_atomic() == ATOMIC_MAX);
+  if (pI->get_vector() != 0 && !v2_f32_rmw)
+    reason = "vector form is not supported (only .v2.f32 add/min/max)";
+  else if (is_red && ptx_has_option(pI, ASYNC_OPTION) &&
+           !(ptx_has_option(pI, RELAXED_OPTION) &&
+             ptx_has_option(pI, CLUSTER_OPTION) &&
+             ptx_has_option(pI, SHARED_CLUSTER_OPTION) &&
+             ptx_has_option(pI, TMA_MBAR_COMPLETE_BYTES) &&
+             pI->get_num_operands() == 3 &&
+             (pI->get_atomic() == ATOMIC_ADD ||
+              pI->get_atomic() == ATOMIC_MIN ||
+              pI->get_atomic() == ATOMIC_MAX ||
+              pI->get_atomic() == ATOMIC_AND ||
+              pI->get_atomic() == ATOMIC_OR ||
+              pI->get_atomic() == ATOMIC_XOR ||
+              pI->get_atomic() == ATOMIC_INC ||
+              pI->get_atomic() == ATOMIC_DEC) &&
+             (pI->get_type() == U32_TYPE || pI->get_type() == S32_TYPE ||
+              pI->get_type() == B32_TYPE || pI->get_type() == U64_TYPE ||
+              pI->get_type() == S64_TYPE || pI->get_type() == B64_TYPE)))
+    reason =
+        "red.async requires .relaxed.cluster.shared::cluster."
+        "mbarrier::complete_tx::bytes with an integer operation/type and "
+        "an mbarrier operand";
+  else if (is_red && ptx_has_option(pI, ACQUIRE_OPTION))
+    reason = "red.acquire is not a valid PTX red ordering";
+  else if (is_red && (pI->get_atomic() == ATOMIC_CAS ||
+                      pI->get_atomic() == ATOMIC_EXCH ||
+                      pI->get_atomic() == ATOMIC_POPC))
+    reason = "red.cas/exch/popc are not valid PTX red operations";
+  if (reason == NULL) return;
+  fprintf(stderr, "GPGPU-Sim PTX: ERROR (%s:%u) %s: %s\n",
+          pI->source_file(), pI->source_line(),
+          is_red ? "red" : "atom", reason);
+  fflush(stderr);
+  fflush(stdout);
+  abort();
+}
+
 static bool dsm_note_fabric(ptx_thread_info *thread, const ptx_instruction *pI,
                             flash_gpgpu_sim::dsm_op_kind kind, const void *bytes,
-                            size_t nbytes) {
+                            size_t nbytes,
+                            bool fabric_performs_rmw = true) {
   auto *core = dynamic_cast<shader_core_ctx *>(thread->get_core());
   if (!thread->m_dsm_remote || !flash_gpgpu_sim::dsm_fabric_enabled(core))
     return false;
@@ -110,6 +164,7 @@ static bool dsm_note_fabric(ptx_thread_info *thread, const ptx_instruction *pI,
   const unsigned warp_size =
       core->get_config() ? core->get_config()->warp_size : 32;
   op.lane = warp_size ? thread->get_hw_tid() % warp_size : 0;
+  op.fabric_performs_rmw = fabric_performs_rmw;
   core->dsm_note_lane_op(std::move(op));
   return true;
 }
@@ -284,6 +339,182 @@ static inline void set_fenv_rounding_mode(unsigned rounding_mode) {
 
 static inline float f32_from_f16_bits(uint16_t bits) {
   return half_float::detail::half2float<float>(bits);
+}
+
+// Packed half-precision arithmetic for add/sub/mul.f16x2: the two
+// half-word lanes of each 32-bit operand are operated on in parallel
+// (low half first). .ftz flushes subnormal inputs and results to
+// sign-preserving zero; .sat clamps each lane to [0.0, 1.0] with NaN
+// and -0.0 flushed to +0.0. Lane results are rounded to f16 with
+// rounding_mode (.rn for these forms).
+enum class f16x2_op { add, sub, mul };
+static inline uint32_t f16x2_arith(uint32_t a, uint32_t b, f16x2_op op,
+                                   bool ftz, bool sat,
+                                   unsigned rounding_mode) {
+  uint32_t result = 0;
+  for (unsigned lane = 0; lane < 2; ++lane) {
+    const uint16_t a_bits = static_cast<uint16_t>(a >> (16 * lane));
+    const uint16_t b_bits = static_cast<uint16_t>(b >> (16 * lane));
+    float x = f32_from_f16_bits(a_bits);
+    float y = f32_from_f16_bits(b_bits);
+    if (ftz) {
+      // A subnormal f16 has a zero exponent and a nonzero mantissa.
+      if ((a_bits & 0x7c00u) == 0 && (a_bits & 0x03ffu) != 0)
+        x = std::copysign(0.0f, x);
+      if ((b_bits & 0x7c00u) == 0 && (b_bits & 0x03ffu) != 0)
+        y = std::copysign(0.0f, y);
+    }
+    float r = op == f16x2_op::mul ? x * y
+              : op == f16x2_op::sub ? x - y
+                                     : x + y;
+    if (ftz) {
+      // Flush tiny results before .sat/conversion. Hardware detects
+      // tininess after rounding with an unbounded exponent, so under
+      // .rn a result flushes iff |r| < 2^-14 - 2^-26 (the tie at
+      // 2^-14 - 2^-26 rounds up to the smallest normal, 2^-14).
+      // Checking the converted f16 bits instead would use the
+      // bounded-exponent threshold 2^-14 - 2^-25 and keep results in
+      // [2^-14 - 2^-25, 2^-14 - 2^-26) that hardware flushes.
+      constexpr float kFtzThreshold = 1.0f / 16384.0f - 1.0f / 67108864.0f;
+      if (std::fabs(r) < kFtzThreshold) r = std::copysign(0.0f, r);
+    }
+    if (sat) {
+      if (std::isnan(r) || r <= 0.0f)
+        r = 0.0f;
+      else if (r > 1.0f)
+        r = 1.0f;
+    }
+    uint16_t r_bits = f16_bits_from_f32(r, rounding_mode);
+    if (ftz && (r_bits & 0x7c00u) == 0 && (r_bits & 0x03ffu) != 0)
+      r_bits = static_cast<uint16_t>(r_bits & 0x8000u);
+    result |= static_cast<uint32_t>(r_bits) << (16 * lane);
+  }
+  return result;
+}
+
+// Packed f16x2 helpers shared by fma/min/max/ex2. .ftz flushes
+// subnormal f16 inputs (zero exponent, nonzero mantissa) and results
+// that would round to a subnormal f16, to sign-preserving zero.
+static inline float f16_lane_value(uint16_t bits, bool ftz) {
+  float v = f32_from_f16_bits(bits);
+  if (ftz && (bits & 0x7c00u) == 0 && (bits & 0x03ffu) != 0)
+    v = std::copysign(0.0f, v);
+  return v;
+}
+
+static inline uint16_t f16_lane_result(float v, bool ftz, bool sat, bool relu,
+                                       unsigned rounding_mode) {
+  if (sat) {
+    // .sat clamps to [0, 1]; NaN and -0 flush to +0.
+    if (std::isnan(v) || v <= 0.0f)
+      v = 0.0f;
+    else if (v > 1.0f)
+      v = 1.0f;
+  } else if (relu) {
+    if (std::isnan(v)) return 0x7e00u;  // canonical NaN
+    if (v < 0.0f) v = 0.0f;
+  }
+  uint16_t bits = f16_bits_from_f32(v, rounding_mode);
+  if (ftz && (bits & 0x7c00u) == 0 && (bits & 0x03ffu) != 0)
+    bits = static_cast<uint16_t>(bits & 0x8000u);
+  return bits;
+}
+
+static inline uint32_t f16x2_pack(uint16_t lo, uint16_t hi) {
+  return static_cast<uint32_t>(lo) | (static_cast<uint32_t>(hi) << 16);
+}
+
+// PTX min/max: the non-NaN operand wins, both NaN gives canonical NaN,
+// and -0 orders below +0.
+static inline uint16_t f16_minmax_lane(uint16_t a_bits, uint16_t b_bits,
+                                       bool is_max) {
+  const float a = f32_from_f16_bits(a_bits);
+  const float b = f32_from_f16_bits(b_bits);
+  if (std::isnan(a) && std::isnan(b)) return 0x7e00u;
+  if (std::isnan(a)) return b_bits;
+  if (std::isnan(b)) return a_bits;
+  if (a == b) {  // only +0/-0 can differ here
+    const bool a_neg = (a_bits & 0x8000u) != 0;
+    return (is_max == a_neg) ? b_bits : a_bits;
+  }
+  return ((a > b) == is_max) ? a_bits : b_bits;
+}
+
+// Scalar bf16 arithmetic: operands carry the 16-bit bf16 pattern in the low
+// half of the register.  Conversion to f32 is exact; conversion back rounds
+// per rounding_mode (rn is round-to-nearest-even), canonicalises NaN to
+// 0x7fc0, and preserves the sign of zero and infinity.
+static inline float f32_from_bf16_bits(uint16_t bits) {
+  return f32_from_bits(static_cast<uint32_t>(bits) << 16);
+}
+static inline uint16_t bf16_bits_from_f32(float value,
+                                          unsigned rounding_mode) {
+  if (std::isnan(value)) return 0x7fc0u;
+  uint32_t bits = bits_from_f32(value);
+  uint32_t hi = bits >> 16;
+  uint32_t lo = bits & 0xffffu;
+  if (lo == 0) return static_cast<uint16_t>(hi);
+  bool negative = (bits >> 31) != 0;
+  switch (rounding_mode) {
+    case RZ_OPTION:
+    case RZI_OPTION:
+      break;  // truncate toward zero
+    case RM_OPTION:
+    case RMI_OPTION:
+      if (negative) hi += 1;
+      break;
+    case RP_OPTION:
+    case RPI_OPTION:
+      if (!negative) hi += 1;
+      break;
+    case RN_OPTION:
+    case RNI_OPTION:
+    default:
+      if (lo > 0x8000u || (lo == 0x8000u && (hi & 1u))) hi += 1;
+      break;
+  }
+  return static_cast<uint16_t>(hi);
+}
+static inline uint16_t bf16_arith_result(float value, bool sat,
+                                         unsigned rounding_mode) {
+  if (sat) {
+    if (std::isnan(value) || value <= 0.0f)
+      value = 0.0f;
+    else if (value > 1.0f)
+      value = 1.0f;
+  }
+  return bf16_bits_from_f32(value, rounding_mode);
+}
+
+
+// Packed bf16x2 arithmetic: each 16-bit lane is converted exactly to
+// f32, operated on independently, and rounded back to bf16.  The fused
+// form keeps the product unrounded in f32 before the addend is applied;
+// bf16 operands make that product exact in f32.
+enum class bf16x2_op { add, sub, mul, fma };
+static inline uint32_t bf16x2_arith(uint32_t a, uint32_t b, uint32_t c,
+                                    bf16x2_op op, bool sat,
+                                    unsigned rounding_mode) {
+  uint32_t result = 0;
+  for (unsigned lane = 0; lane < 2; ++lane) {
+    const float x = f32_from_bf16_bits(
+        static_cast<uint16_t>(a >> (16 * lane)));
+    const float y = f32_from_bf16_bits(
+        static_cast<uint16_t>(b >> (16 * lane)));
+    const float z = f32_from_bf16_bits(
+        static_cast<uint16_t>(c >> (16 * lane)));
+    float r = 0.0f;
+    switch (op) {
+      case bf16x2_op::add: r = x + y; break;
+      case bf16x2_op::sub: r = x - y; break;
+      case bf16x2_op::mul: r = x * y; break;
+      case bf16x2_op::fma: r = std::fma(x, y, z); break;
+    }
+    result |= static_cast<uint32_t>(
+                  bf16_arith_result(r, sat, rounding_mode))
+              << (16 * lane);
+  }
+  return result;
 }
 
 void ptx_thread_info::set_reg(const symbol *reg, const ptx_reg_t &value) {
@@ -1075,6 +1306,9 @@ void abs_impl(const ptx_instruction *pI, ptx_thread_info *thread) {
     case U64_TYPE:
       d.s64 = my_abs(a.u64);
       break;
+    case BF16_TYPE:
+      d.u64 = static_cast<uint16_t>(a.u64) & 0x7fffu;
+      break;
     case F32_TYPE:
       d.f32 = my_abs(a.f32);
       break;
@@ -1265,6 +1499,12 @@ void add_impl(const ptx_instruction *pI, ptx_thread_info *thread) {
       data.u32 = (static_cast<uint32_t>(dhi) << 16) | static_cast<uint32_t>(dlo);
       break;
     }
+    case BF16X2_TYPE:
+      data.u64 = 0;
+      data.u32 = bf16x2_arith(src1_data.u32, src2_data.u32, 0,
+                              bf16x2_op::add,
+                              pI->saturation_mode() != 0, rounding_mode);
+      break;
     case F32X2_TYPE: {
       // packed dual-f32: lo=bits[31:0], hi=bits[63:32]
       uint32_t s1lo = (uint32_t)(src1_data.u64 & 0xFFFFFFFFu);
@@ -1374,6 +1614,9 @@ void bar_callback(const inst_t *inst, ptx_thread_info *thread) {
 
 void atom_callback(const inst_t *inst, ptx_thread_info *thread) {
   const ptx_instruction *pI = dynamic_cast<const ptx_instruction *>(inst);
+  // red has no returned old value: dst is the address operand, src1 the
+  // reduction value, and src2 (red.async only) the mbarrier operand.
+  const bool is_red = pI->get_opcode() == RED_OP;
 
   // "Decode" the output type
   unsigned to_type = pI->get_type();
@@ -1395,12 +1638,16 @@ void atom_callback(const inst_t *inst, ptx_thread_info *thread) {
   const operand_info &src2 = pI->src2();  // b
 
   // Get operand values
-  src1_data = thread->get_operand_value(src1, src1, to_type, thread, 1);  // a
-  if (dst.get_symbol()->type()) {
-    src2_data = thread->get_operand_value(src2, dst, to_type, thread, 1);  // b
+  if (is_red) {
+    src1_data = thread->get_operand_value(dst, dst, to_type, thread, 1);
+    src2_data = thread->get_operand_value(src1, src1, to_type, thread, 1);
   } else {
-    // This is the case whent he first argument (dest) is '_'
-    src2_data = thread->get_operand_value(src2, src1, to_type, thread, 1);  // b
+    src1_data = thread->get_operand_value(src1, src1, to_type, thread, 1);
+    if (dst.get_symbol()->type()) {
+      src2_data = thread->get_operand_value(src2, dst, to_type, thread, 1);
+    } else {
+      src2_data = thread->get_operand_value(src2, src1, to_type, thread, 1);
+    }
   }
 
   // Generic atom.add (CUDA atomicAdd on a mapa'd pointer) must use the
@@ -1414,14 +1661,12 @@ void atom_callback(const inst_t *inst, ptx_thread_info *thread) {
   if (space == shared_space && effective_address < SHARED_GENERIC_START)
     effective_address &= 0x00000000FFFFFFFFULL;
   memory_space *mem = NULL;
-  decode_space(space, thread, src1, mem, effective_address);
+  decode_space(space, thread, is_red ? dst : src1, mem, effective_address);
   assert(mem);
   assert(space == global_space || space == shared_space);
 
-  // Copy value pointed to in operand 'a' into register 'd'
-  // (i.e. copy src1_data to dst)
   mem->read(effective_address, size / 8, &data.s64);
-  if (dst.get_symbol()->type()) {
+  if (!is_red && dst.get_symbol()->type()) {
     thread->set_operand_value(dst, data, to_type, thread,
                               pI);  // Write value into register 'd'
   }
@@ -1433,6 +1678,12 @@ void atom_callback(const inst_t *inst, ptx_thread_info *thread) {
     // AND
     case ATOMIC_AND: {
       switch (to_type) {
+        case B64_TYPE:
+        case U64_TYPE:
+        case S64_TYPE:
+          op_result.u64 = data.u64 & src2_data.u64;
+          data_ready = true;
+          break;
         case B32_TYPE:
         case U32_TYPE:
           op_result.u32 = data.u32 & src2_data.u32;
@@ -1456,6 +1707,12 @@ void atom_callback(const inst_t *inst, ptx_thread_info *thread) {
       // OR
     case ATOMIC_OR: {
       switch (to_type) {
+        case B64_TYPE:
+        case U64_TYPE:
+        case S64_TYPE:
+          op_result.u64 = data.u64 | src2_data.u64;
+          data_ready = true;
+          break;
         case B32_TYPE:
         case U32_TYPE:
           op_result.u32 = data.u32 | src2_data.u32;
@@ -1479,6 +1736,12 @@ void atom_callback(const inst_t *inst, ptx_thread_info *thread) {
       // XOR
     case ATOMIC_XOR: {
       switch (to_type) {
+        case B64_TYPE:
+        case U64_TYPE:
+        case S64_TYPE:
+          op_result.u64 = data.u64 ^ src2_data.u64;
+          data_ready = true;
+          break;
         case B32_TYPE:
         case U32_TYPE:
           op_result.u32 = data.u32 ^ src2_data.u32;
@@ -1574,8 +1837,40 @@ void atom_callback(const inst_t *inst, ptx_thread_info *thread) {
           op_result.u64 = data.u64 + src2_data.u64;
           data_ready = true;
           break;
+        case S64_TYPE:
+          op_result.s64 = data.s64 + src2_data.s64;
+          data_ready = true;
+          break;
         case F32_TYPE:
           op_result.f32 = data.f32 + src2_data.f32;
+          data_ready = true;
+          break;
+        case F64_TYPE:
+          op_result.f64 = data.f64 + src2_data.f64;
+          data_ready = true;
+          break;
+        case F16_TYPE:
+          op_result.u64 = f16_lane_result(
+              f16_lane_value(static_cast<uint16_t>(data.u64), false) +
+                  f16_lane_value(static_cast<uint16_t>(src2_data.u64), false),
+              false, false, false, RN_OPTION);
+          data_ready = true;
+          break;
+        case BF16_TYPE:
+          op_result.u64 = bf16_arith_result(
+              f32_from_bf16_bits(static_cast<uint16_t>(data.u64)) +
+                  f32_from_bf16_bits(static_cast<uint16_t>(src2_data.u64)),
+              false, RN_OPTION);
+          data_ready = true;
+          break;
+        case F16X2_TYPE:
+          op_result.u32 = f16x2_arith(data.u32, src2_data.u32, f16x2_op::add,
+                                      false, false, RN_OPTION);
+          data_ready = true;
+          break;
+        case BF16X2_TYPE:
+          op_result.u32 = bf16x2_arith(data.u32, src2_data.u32, 0,
+                                       bf16x2_op::add, false, RN_OPTION);
           data_ready = true;
           break;
         default:
@@ -1691,10 +1986,28 @@ void atom_callback(const inst_t *inst, ptx_thread_info *thread) {
   // (i.e. copy src1_data to dst)
   if (data_ready) {
     mem->write(effective_address, size / 8, &op_result.s64, thread, pI);
+    if (is_red && ptx_has_option(pI, ASYNC_OPTION)) {
+      // The reduction is visible before the mbarrier transaction
+      // completes; byte count is the reduction type size.
+      const operand_info &mbar = pI->src2();
+      uint64_t raw =
+          thread->get_operand_value(mbar, mbar, U64_TYPE, thread, 1).u64;
+      unsigned owner = 0;
+      addr_t off = 0;
+      if (!((raw >> 32) != 0 &&
+            flash_gpgpu_sim::decode_shared_generic(raw, &owner, &off)))
+        raw = static_cast<uint32_t>(raw);
+      flash_gpgpu_sim::complete_tx_for_red_async(
+          thread, raw, static_cast<uint32_t>(size / 8));
+    }
   } else {
     printf("Execution error: data_ready not set\n");
     assert(0);
   }
+}
+
+void red_callback(const inst_t *inst, ptx_thread_info *thread) {
+  atom_callback(inst, thread);
 }
 
 // atom_impl will now result in a callback being called in mem_ctrl_pop
@@ -2228,7 +2541,7 @@ void brev_impl(const ptx_instruction *pI, ptx_thread_info *thread) {
   thread->set_operand_value(dst, data, i_type, thread, pI);
 }
 void brkpt_impl(const ptx_instruction *pI, ptx_thread_info *thread) {
-  inst_not_implemented(pI);
+  // Breakpoint with no architectural effect when no debugger is attached.
 }
 
 unsigned trunc(unsigned num, unsigned precision) {
@@ -4682,6 +4995,42 @@ void mad_def(const ptx_instruction *pI, ptx_thread_info *thread,
       fesetround(orig_rm);
       break;
     }
+    case BF16_TYPE: {
+      assert(use_carry == false);
+      float fa = f32_from_bf16_bits(static_cast<uint16_t>(a.u64));
+      float fb = f32_from_bf16_bits(static_cast<uint16_t>(b.u64));
+      float fc = f32_from_bf16_bits(static_cast<uint16_t>(c.u64));
+      float r = pI->get_opcode() == FMA_OP ? std::fma(fa, fb, fc)
+                                           : fa * fb + fc;
+      d.u64 = bf16_arith_result(r, pI->saturation_mode() != 0, rounding_mode);
+      break;
+    }
+    case BF16X2_TYPE: {
+      assert(use_carry == false);
+      d.u64 = 0;
+      if (pI->get_opcode() == FMA_OP) {
+        d.u32 = bf16x2_arith(a.u32, b.u32, c.u32, bf16x2_op::fma,
+                              pI->saturation_mode() != 0, rounding_mode);
+      } else {
+        // Unfused packed multiply-add, lane by lane, for completeness
+        // if a future PTX form reaches mad_def.
+        uint32_t result = 0;
+        for (unsigned lane = 0; lane < 2; ++lane) {
+          const float fa = f32_from_bf16_bits(
+              static_cast<uint16_t>(a.u32 >> (16 * lane)));
+          const float fb = f32_from_bf16_bits(
+              static_cast<uint16_t>(b.u32 >> (16 * lane)));
+          const float fc = f32_from_bf16_bits(
+              static_cast<uint16_t>(c.u32 >> (16 * lane)));
+          result |= static_cast<uint32_t>(bf16_arith_result(
+                        fa * fb + fc, pI->saturation_mode() != 0,
+                        rounding_mode))
+                    << (16 * lane);
+        }
+        d.u32 = result;
+      }
+      break;
+    }
     case F32_TYPE: {
       assert(use_carry == false);
       int orig_rm = fegetround();
@@ -4818,6 +5167,15 @@ void max_impl(const ptx_instruction *pI, ptx_thread_info *thread) {
     case S64_TYPE:
       d.s64 = MY_MAX_I(a.s64, b.s64);
       break;
+    case BF16_TYPE: {
+      const float fa = f32_from_bf16_bits(static_cast<uint16_t>(a.u64));
+      const float fb = f32_from_bf16_bits(static_cast<uint16_t>(b.u64));
+      d.u64 = std::isnan(fa) ? static_cast<uint16_t>(b.u64)
+              : std::isnan(fb) ? static_cast<uint16_t>(a.u64)
+              : (fa > fb) ? static_cast<uint16_t>(a.u64)
+                              : static_cast<uint16_t>(b.u64);
+      break;
+    }
     case F32_TYPE:
       d.f32 = MY_MAX_F(a.f32, b.f32);
       if (pI->get_num_operands() == 4) {
@@ -4872,6 +5230,15 @@ void min_impl(const ptx_instruction *pI, ptx_thread_info *thread) {
     case S64_TYPE:
       d.s64 = MY_MIN_I(a.s64, b.s64);
       break;
+    case BF16_TYPE: {
+      const float fa = f32_from_bf16_bits(static_cast<uint16_t>(a.u64));
+      const float fb = f32_from_bf16_bits(static_cast<uint16_t>(b.u64));
+      d.u64 = std::isnan(fa) ? static_cast<uint16_t>(b.u64)
+              : std::isnan(fb) ? static_cast<uint16_t>(a.u64)
+              : (fa < fb) ? static_cast<uint16_t>(a.u64)
+                              : static_cast<uint16_t>(b.u64);
+      break;
+    }
     case F32_TYPE:
       d.f32 = MY_MIN_F(a.f32, b.f32);
       if (pI->get_num_operands() == 4) {
@@ -5169,6 +5536,25 @@ void mul_impl(const ptx_instruction *pI, ptx_thread_info *thread) {
       fesetround(orig_rm);
       break;
     }
+    case F16X2_TYPE: {
+      bool ftz = false;
+      for (int option : pI->get_options()) ftz |= option == FTZ_OPTION;
+      d.u64 = 0;
+      d.u32 = f16x2_arith(a.u32, b.u32, f16x2_op::mul, ftz,
+                            pI->saturation_mode() != 0, rounding_mode);
+      break;
+    }
+    case BF16_TYPE:
+      d.u64 = bf16_arith_result(
+          f32_from_bf16_bits(static_cast<uint16_t>(a.u64)) *
+              f32_from_bf16_bits(static_cast<uint16_t>(b.u64)),
+          pI->saturation_mode() != 0, rounding_mode);
+      break;
+    case BF16X2_TYPE:
+      d.u64 = 0;
+      d.u32 = bf16x2_arith(a.u32, b.u32, 0, bf16x2_op::mul,
+                            pI->saturation_mode() != 0, rounding_mode);
+      break;
     case F32_TYPE: {
       const auto &options = pI->get_options();
       const bool ftz = std::find(options.begin(), options.end(), FTZ_OPTION) != options.end();
@@ -5260,6 +5646,9 @@ void neg_impl(const ptx_instruction *pI, ptx_thread_info *thread) {
     case U32_TYPE:
     case U64_TYPE:
       assert(0);
+      break;
+    case BF16_TYPE:
+      data.u64 = static_cast<uint16_t>(src1_data.u64) ^ 0x8000u;
       break;
     case F16_TYPE:
       data.f16 = 0.0f - src1_data.f16;
@@ -5556,7 +5945,52 @@ void rcp_impl(const ptx_instruction *pI, ptx_thread_info *thread) {
 }
 
 void red_impl(const ptx_instruction *pI, ptx_thread_info *thread) {
-  inst_not_implemented(pI);
+  // SYNTAX
+  // red{.sem}{.scope}.space.operation.type [a], b;
+  // Like atom without the returned old value (including the
+  // .noftz/.v2.f32 add/min/max forms); the read-modify-write runs in
+  // red_callback when the memory request completes.
+  reject_unsupported_atom_red(pI, true);
+  memory_space_t space = pI->get_space();
+  normalize_scoped_shared_space(space, pI);
+
+  const operand_info &addr = pI->dst();
+  unsigned i_type = pI->get_type();
+  ptx_reg_t addr_data;
+  addr_data = thread->get_operand_value(addr, addr, i_type, thread, 1);
+  addr_t effective_address = addr_data.u64;
+
+  if (space == undefined_space) space = generic_space;
+  if (space == shared_space && effective_address < SHARED_GENERIC_START)
+    effective_address &= 0x00000000FFFFFFFFULL;
+  memory_space *mem = NULL;
+  decode_space(space, thread, addr, mem, effective_address);
+  (void)mem;
+  assert(space == global_space || space == shared_space);
+
+  if (thread->m_dsm_remote) {
+    auto *core = dynamic_cast<shader_core_ctx *>(thread->get_core());
+    if (!flash_gpgpu_sim::dsm_fabric_enabled(core)) {
+      flash_gpgpu_sim::abort_dsm_disabled("red", thread->get_hw_sid(),
+                                          effective_address);
+    }
+    thread->m_dsm_offset = effective_address;
+    // Timing-only identity fabric op: red_callback performs the actual
+    // RMW (all ops/types, incl. red.async mbarrier completion) on the
+    // owner CTA window resolved by decode_space, so the callback must
+    // not be suppressed as it is for fabric atom.add.
+    size_t red_size;
+    int red_t;
+    type_info_key::type_decode(i_type, red_size, red_t);
+    const uint64_t zero = 0;
+    dsm_note_fabric(thread, pI, flash_gpgpu_sim::dsm_op_kind::atom_add,
+                    &zero, red_size / 8, false);
+  }
+
+  thread->m_last_effective_address = effective_address;
+  thread->m_last_memory_space = space;
+  thread->m_last_dram_callback.function = red_callback;
+  thread->m_last_dram_callback.instruction = pI;
 }
 
 void rem_impl(const ptx_instruction *pI, ptx_thread_info *thread) {
@@ -6787,6 +7221,30 @@ void sub_impl(const ptx_instruction *pI, ptx_thread_info *thread) {
     case F16_TYPE:
       data.f16 = src1_data.f16 - src2_data.f16;
       break;  // assert(0); break;
+    case F16X2_TYPE: {
+      bool ftz = false;
+      for (int option : pI->get_options()) ftz |= option == FTZ_OPTION;
+      data.u64 = 0;
+      data.u32 = f16x2_arith(src1_data.u32, src2_data.u32, f16x2_op::sub, ftz,
+                               pI->saturation_mode() != 0,
+                               pI->rounding_mode());
+      break;
+    }
+    case BF16_TYPE: {
+      unsigned rounding_mode = pI->rounding_mode();
+      data.u64 = bf16_arith_result(
+          f32_from_bf16_bits(static_cast<uint16_t>(src1_data.u64)) -
+              f32_from_bf16_bits(static_cast<uint16_t>(src2_data.u64)),
+          pI->saturation_mode() != 0, rounding_mode);
+      break;
+    }
+    case BF16X2_TYPE:
+      data.u64 = 0;
+      data.u32 = bf16x2_arith(src1_data.u32, src2_data.u32, 0,
+                              bf16x2_op::sub,
+                              pI->saturation_mode() != 0,
+                              pI->rounding_mode());
+      break;
     case F32X2_TYPE: {
       uint32_t s1lo = static_cast<uint32_t>(src1_data.u64 & 0xFFFFFFFFu);
       uint32_t s1hi = static_cast<uint32_t>(src1_data.u64 >> 32);

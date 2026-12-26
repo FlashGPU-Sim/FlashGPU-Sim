@@ -9,7 +9,13 @@
 #include <vector>
 
 class gpgpu_sim;
+class ptx_thread_info;
 namespace flash_gpgpu_sim {
+
+// red.async completion: complete_tx(bytes) on the mbarrier named by a
+// local offset, compact mapa value, or generic mapa pointer.
+void complete_tx_for_red_async(ptx_thread_info *thread, uint64_t raw_addr,
+                               uint32_t bytes);
 
 enum class mbarrier_recheck_action_t {
   KEEP_SLEEPING,
