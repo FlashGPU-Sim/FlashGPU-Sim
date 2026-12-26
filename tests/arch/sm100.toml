@@ -26,6 +26,7 @@ sources = [
   "integration/vector_modifier_order_test.cu",
   "integration/funnel_shift_test.cu",
   "integration/integer_multiply_test.cu",
+  "integration/ptx_dp4a_f16x2_test.cu",
   "integration/signed_byte_load_test.cu",
   "integration/warp_shuffle_alias_test.cu",
   "integration/cta_reduction_negation_test.cu",
