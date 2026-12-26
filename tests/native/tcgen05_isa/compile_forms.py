@@ -105,6 +105,18 @@ def a_collector_forms():
     return result
 
 
+def copy_forms():
+    result = {}
+    for group in (1, 2):
+        for shape in ("128x256b", "128x128b", "4x256b",
+                      "64x128b.warpx2::02_13", "64x128b.warpx2::01_23",
+                      "32x128b.warpx4"):
+            for packing in ("", ".b8x16.b6x16_p32", ".b8x16.b4x16_p64"):
+                name = f"g{group}_{shape}{packing}".replace("::", "_")
+                result[name] = f"tcgen05.cp.cta_group::{group}.{shape}{packing} [%r0],%rd0;"
+    return result
+
+
 def ptx(body):
     loads = "\n".join(f"ld.param.b32 %r{i},[args+{i * 4}];" for i in range(7))
     zeros = "\n".join(f"mov.b32 %r{i},0;" for i in range(7, 15))
@@ -132,7 +144,7 @@ def main():
     parser.add_argument("output", type=Path)
     parser.add_argument("--cuda", type=Path,
                         default=Path(os.environ.get("CUDA_INSTALL_PATH", "/usr/local/cuda-13.3")))
-    parser.add_argument("--subset", choices=("base", "a-collector"), default="base")
+    parser.add_argument("--subset", choices=("base", "a-collector", "copy"), default="base")
     args = parser.parse_args()
     args.output.mkdir(parents=True, exist_ok=False)
     compiler = args.cuda / "bin/ptxas"
@@ -140,7 +152,8 @@ def main():
     (args.output / "compiler.txt").write_text(version)
     report = {"purpose": "COMPILE_ONLY_NOT_RUNNABLE", "target": "sm_100a",
               "compiler": version, "forms": {}}
-    selected = forms() if args.subset == "base" else a_collector_forms()
+    selected = {"base": forms, "a-collector": a_collector_forms,
+                "copy": copy_forms}[args.subset]()
     report["subset"] = args.subset
     for name, instruction in selected.items():
         source = args.output / (name + ".ptx")
@@ -156,7 +169,7 @@ def main():
         if item["compiled"]:
             sass = subprocess.check_output([str(args.cuda / "bin/nvdisasm"), str(binary)], text=True)
             source.with_suffix(".sass").write_text(sass)
-            item["sass_mma"] = re.findall(r"^.*UTC[HQIO]MMA.*$", sass, re.M)
+            item["sass_mma"] = re.findall(r"^.*UTC(?:[HQIO]MMA|CP).*$", sass, re.M)
             item["sass_sha256"] = hashlib.sha256(sass.encode()).hexdigest()
             item["as_expected"] &= len(item["sass_mma"]) == 1
             item["cubin_sha256"] = hashlib.sha256(binary.read_bytes()).hexdigest()

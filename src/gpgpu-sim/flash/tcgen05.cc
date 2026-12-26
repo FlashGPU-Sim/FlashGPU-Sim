@@ -518,23 +518,16 @@ void handle_tcgen05_wait_inst(const ptx_instruction *pI,
 void handle_tcgen05_cp_inst(const ptx_instruction *pI,
                             ptx_thread_info *thread) {
   assert(pI->get_num_operands() == 2);
-  // Preserve the public PTX-only 4x256b path until it is qualified together
-  // with its MMA consumer. It is not part of the new dual-frontend layouts.
-  if (tcgen05_has_option(pI, TCGEN05_4X256B_OPTION)) {
-    tcgen05_assert_cta_group1(pI);
-    const auto desc = tcgen05_decode_shared_descriptor(
-        tcgen05_read_u64_operand(pI, thread, 1).u64);
-    assert(!desc.leading_dimension_absolute);
-    std::vector<uint32_t> words(32);
-    for (unsigned i = 0; i < words.size(); ++i)
-      thread->m_shared_mem->read(desc.start_address + i * 4, 4, &words[i]);
-    const auto base = tcgen05_eval_address(pI->operand_lookup(0), thread);
-    thread->get_gpu()->get_tcgen05_tmem_manager().write_matrix_words(
-        tcgen05_tmem_scope(pI, thread), base, words, 4, 8);
-    return;
-  }
+  const bool fp4 = tcgen05_has_option(pI, TCGEN05_B4X16_P64_OPTION);
+  const bool fp6 = tcgen05_has_option(pI, TCGEN05_B6X16_P32_OPTION);
+  const bool expanded = tcgen05_has_option(pI, TCGEN05_B8X16_OPTION);
+  if ((fp4 && fp6) || expanded != (fp4 || fp6))
+    panic("TCGen05 CP requires one matched decompression format pair");
+  const unsigned bits = fp4 ? 4 : fp6 ? 6 : 8;
   tcgen05_copy_shape shape;
-  if (tcgen05_has_option(pI, TCGEN05_128X256B_OPTION))
+  if (tcgen05_has_option(pI, TCGEN05_4X256B_OPTION))
+    shape = tcgen05_copy_shape::rows4_bits256;
+  else if (tcgen05_has_option(pI, TCGEN05_128X256B_OPTION))
     shape = tcgen05_copy_shape::rows128_bits256;
   else if (tcgen05_has_option(pI, TCGEN05_128X128B_OPTION))
     shape = tcgen05_copy_shape::rows128_bits128;
@@ -558,18 +551,29 @@ void handle_tcgen05_cp_inst(const ptx_instruction *pI,
     panic("unsupported TMEM copy descriptor");
   }
   const auto targets = tcgen05_ptx_targets(pI, thread);
+  const unsigned base = tcgen05_eval_address(pI->operand_lookup(0), thread);
+  if (!tcgen05_copy_destination_valid(base, shape))
+    panic("TCGen05 CP invalid destination geometry");
+  const unsigned rows = tcgen05_copy_rows(shape),
+                 width = tcgen05_copy_words(shape);
+  auto &manager = thread->get_gpu()->get_tcgen05_tmem_manager();
+  for (const auto &target : targets)
+    for (unsigned row = 0; row < rows; ++row)
+      if (!manager.contains_range({target.sm_id, target.cta_slot},
+                                  tcgen05_copy_row_address(base, shape, row),
+                                  width))
+        panic("TCGen05 CP exceeds a live allocation");
   std::vector<std::vector<uint32_t>> images(targets.size());
   for (unsigned rank = 0; rank < targets.size(); ++rank) {
     images[rank].resize(addresses.size());
     for (unsigned i = 0; i < addresses.size(); ++i)
       targets[rank].smem->read(addresses[i], 4, &images[rank][i]);
+    if (!tcgen05_copy_decompress(images[rank], bits))
+      panic("TCGen05 CP malformed decompression atom");
   }
-  const unsigned base = tcgen05_eval_address(pI->operand_lookup(0), thread);
-  assert((base >> 16) == 0 && base % (addresses.size() / 128) == 0);
   for (unsigned rank = 0; rank < targets.size(); ++rank)
-    thread->get_gpu()->get_tcgen05_tmem_manager().write_matrix_words(
-        {targets[rank].sm_id, targets[rank].cta_slot}, base, images[rank], 128,
-        addresses.size() / 128);
+    tcgen05_write_copy(manager, {targets[rank].sm_id, targets[rank].cta_slot},
+                       base, shape, images[rank]);
 }
 
 void handle_tcgen05_shift_inst(const ptx_instruction *pI,

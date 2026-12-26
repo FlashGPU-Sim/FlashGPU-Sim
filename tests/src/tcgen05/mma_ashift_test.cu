@@ -4,6 +4,7 @@
 #include <vector>
 #include "mma_a_test_format.h"
 #include "mma_test_layout.h"
+#include "raw_dump.h"
 
 namespace {
 // The fused path is an explicit native qualification probe: original-A MMA,
@@ -197,6 +198,11 @@ void check() {
   std::vector<unsigned> out(Words);
   ASSERT_EQ(cudaMemcpy(out.data(), dst, Words * 4, cudaMemcpyDeviceToHost),
             cudaSuccess);
+  ASSERT_TRUE(tcgen05_dump_raw(
+      "ashift-kind" + std::to_string(Kind) + "-g" + std::to_string(G) + "-m" +
+          std::to_string(M) + "-sparse" + std::to_string(Sparse) + "-lastuse" +
+          std::to_string(LastUse),
+      out));
   for (unsigned rank = 0; rank < G; ++rank)
     for (unsigned row = 0; row < 128; ++row) {
       unsigned next = row % 32 == 31 ? row : row + 1, packed = 0;

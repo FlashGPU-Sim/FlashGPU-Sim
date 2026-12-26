@@ -1,4 +1,3 @@
-#include "../../tcgen05/copy.h"
 #include "../decode/operand_parser.h"
 #include "../decode/tmem_instruction.h"
 #include "../tcgen_owner.h"
@@ -8,70 +7,6 @@ namespace flash_gpgpu_sim {
 namespace sass {
 namespace functional_detail {
 namespace {
-
-step_result copy_shared(const instruction &inst, warp_state &state,
-                        execution_context &context) {
-  if (!any_lane_executes(inst, state)) {
-    advance(inst, state);
-    return {step_status::kAdvanced, {}};
-  }
-  if (!context.cta || !context.memory || !has_typed_operands(inst, 2))
-    return unsupported(inst, "TMEM copy requires CTA memory and two operands");
-  uint32_t base;
-  operand source;
-  if (!tmem_address(inst.operands[0], state, base) || (base >> 16) ||
-      !wrapped_uniform(inst.operands[1], "gdesc", source) ||
-      source.index + 1 >= kUniformRegisters)
-    return unsupported(inst, "invalid TMEM copy operands");
-  auto shape = tcgen05_copy_shape::warpx4;
-  const bool paired = inst.opcode.find(".2CTA") != std::string::npos;
-  std::string opcode = inst.opcode;
-  if (paired)
-    opcode.erase(opcode.find(".2CTA"), 5);
-  if (opcode == "UTCCP.T.S")
-    shape = tcgen05_copy_shape::rows128_bits256;
-  else if (opcode == "UTCCP.T.S.128dp128bit")
-    shape = tcgen05_copy_shape::rows128_bits128;
-  else if (opcode == "UTCCP.T.S.2x64dp128bit_lw02_lw13")
-    shape = tcgen05_copy_shape::warpx2_02_13;
-  else if (opcode == "UTCCP.T.S.2x64dp128bit_lw01_lw23")
-    shape = tcgen05_copy_shape::warpx2_01_23;
-  std::vector<uint32_t> addresses;
-  if (!tcgen05_copy_addresses(read_uniform_register_pair(state, source.index),
-                              shape, addresses))
-    return unsupported(inst, "unsupported TMEM copy descriptor");
-  const unsigned width = addresses.size() / 128;
-  if (base % width)
-    return unsupported(inst, "unaligned TMEM copy");
-  const unsigned first = context.cga_cta_id & ~1u;
-  if (paired && (!context.cluster || context.cluster->ctas.size() < first + 2 ||
-                 context.cluster->memories.size() < first + 2))
-    return unsupported(inst, "paired copy requires two resident CTAs");
-  const unsigned count = paired ? 2 : 1;
-  functional_tcgen_state *targets[2] = {};
-  std::vector<uint32_t> images[2];
-  for (unsigned rank = 0; rank < count; ++rank) {
-    auto *cta = paired ? context.cluster->ctas[first + rank] : context.cta;
-    auto *mem =
-        paired ? context.cluster->memories[first + rank] : context.memory;
-    if (!cta || !cta->tcgen || !mem)
-      return unsupported(inst, "TMEM copy requires live peer storage");
-    targets[rank] = cta->tcgen.get();
-    for (unsigned row = 0; row < 128; ++row)
-      if (!targets[rank]->contains(base + (row << 16), width))
-        return unsupported(inst, "TMEM copy exceeds a live allocation");
-    images[rank].resize(addresses.size());
-    for (unsigned i = 0; i < addresses.size(); ++i)
-      if (!mem->read(memory_space::kShared, addresses[i], &images[rank][i], 4))
-        return memory_fault(inst, memory_space::kShared, addresses[i], 4);
-  }
-  // Validate and gather both halves before publishing either image.
-  for (unsigned rank = 0; rank < count; ++rank)
-    targets[rank]->memory.write_matrix_words({0, 0}, base, images[rank], 128,
-                                             width);
-  advance(inst, state);
-  return {step_status::kAdvanced, {}};
-}
 
 step_result shift(const instruction &inst, warp_state &state,
                   execution_context &context) {
@@ -358,19 +293,11 @@ void register_tmem_semantics(frontend &target) {
   target.register_semantics("UTCSHIFT.2CTA.DOWN", shift);
   target.register_semantics("UTCBAR", commit);
   target.register_semantics("UTCBAR.MULTICAST", commit);
+  register_tmem_copy_semantics(target);
   target.register_semantics("UTCBAR.2CTA", commit);
   target.register_semantics("UTCBAR.2CTA.MULTICAST", commit);
-  for (const char *op :
-       {"UTCCP.T.S.2CTA", "UTCCP.T.S.2CTA.128dp128bit",
-        "UTCCP.T.S.2CTA.2x64dp128bit_lw02_lw13",
-        "UTCCP.T.S.2CTA.2x64dp128bit_lw01_lw23", "UTCCP.T.S.2CTA.4x32dp128bit"})
-    target.register_semantics(op, copy_shared);
   target.register_semantics("UTCATOMSWS.2CTA.FIND_AND_SET.ALIGN", allocate);
   target.register_semantics("UTCATOMSWS.2CTA.FIND_AND_SET", allocate);
-  for (const char *op :
-       {"UTCCP.T.S", "UTCCP.T.S.128dp128bit", "UTCCP.T.S.4x32dp128bit",
-        "UTCCP.T.S.2x64dp128bit_lw02_lw13", "UTCCP.T.S.2x64dp128bit_lw01_lw23"})
-    target.register_semantics(op, copy_shared);
   // Register the same finite shape/width surface used by projection and
   // execution. The full matrix is compiled from PTX and exercised natively.
   for (const char *prefix : {"LDTM", "STTM"})

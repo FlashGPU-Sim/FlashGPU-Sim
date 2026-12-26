@@ -1,6 +1,7 @@
 #include <gtest/gtest.h>
 #include <set>
 #include "gpgpu-sim/flash/tcgen05/copy.h"
+#include "gpgpu-sim/flash/tcgen05/tmem.h"
 using namespace flash_gpgpu_sim;
 TEST(Tcgen05CopyLayout, BroadcastSelectorsCoverAllDatapaths) {
   for (auto shape :
@@ -87,4 +88,64 @@ TEST(Tcgen05CopyLayout, PatternPhaseKeepsTranslatedCanonicalPermutation) {
                               (((relative >> 7) & (width / 16 - 1)) << 4)));
         }
     }
+}
+
+TEST(Tcgen05CopyLayout, PaddedAtomsExpandAllValuesAndIgnorePadding) {
+  for (unsigned bits : {4u, 6u}) {
+    std::vector<uint32_t> input(16, 0);
+    for (unsigned atom = 0; atom < 4; ++atom) {
+      for (unsigned i = 0; i < 16; ++i) {
+        unsigned value = (atom * 16 + i) & ((1u << bits) - 1);
+        const unsigned offset = i * bits;
+        input[atom * 4 + offset / 32] |= value << (offset % 32);
+        if (offset % 32 + bits > 32)
+          input[atom * 4 + offset / 32 + 1] |= value >> (32 - offset % 32);
+      }
+      for (unsigned word = bits / 2; word < 4; ++word)
+        input[atom * 4 + word] = 0xffffffffu;
+    }
+    ASSERT_TRUE(tcgen05_copy_decompress(input, bits));
+    for (unsigned i = 0; i < 64; ++i) {
+      const unsigned value = (input[i / 4] >> ((i % 4) * 8)) & 255;
+      EXPECT_EQ(value, (i & ((1u << bits) - 1)) << (bits == 4 ? 2 : 0));
+    }
+  }
+  std::vector<uint32_t> invalid{1, 2, 3};
+  EXPECT_FALSE(tcgen05_copy_decompress(invalid, 4));
+  EXPECT_EQ(invalid, (std::vector<uint32_t>{1, 2, 3}));
+  invalid.push_back(4);
+  EXPECT_FALSE(tcgen05_copy_decompress(invalid, 5));
+  EXPECT_TRUE(tcgen05_copy_decompress(invalid, 8));
+  EXPECT_EQ(invalid, (std::vector<uint32_t>{1, 2, 3, 4}));
+}
+TEST(Tcgen05CopyLayout, FourRowsWriteOneLanePerPartitionAndKeepGuards) {
+  const auto shape = tcgen05_copy_shape::rows4_bits256;
+  tcgen05_tmem_manager_t memory;
+  const tcgen05_tmem_scope_t scope{0, 0, 1};
+  ASSERT_EQ(memory.alloc(scope, 32), 0u);
+  std::vector<uint32_t> values(32);
+  for (unsigned i = 0; i < values.size(); ++i) values[i] = 100 + i;
+  for (unsigned lane : {0u, 7u, 16u, 31u}) {
+    std::vector<uint32_t> image(128 * 16, 0xdeadbeef);
+    memory.write_matrix_words(scope, 0, image, 128, 16);
+    const unsigned base = (lane << 16) + 8;
+    ASSERT_TRUE(tcgen05_copy_destination_valid(base, shape));
+    tcgen05_write_copy(memory, scope, base, shape, values);
+    for (unsigned partition = 0; partition < 4; ++partition)
+      for (unsigned col = 0; col < 8; ++col)
+        image[(partition * 32 + lane) * 16 + 8 + col] =
+            values[partition * 8 + col];
+    EXPECT_EQ(memory.read_matrix_words(scope, 0, 128, 16), image);
+  }
+  EXPECT_FALSE(tcgen05_copy_destination_valid(32u << 16, shape));
+  EXPECT_FALSE(tcgen05_copy_destination_valid(1, shape));
+  EXPECT_FALSE(tcgen05_copy_destination_valid(512, shape));
+  std::vector<uint32_t> addresses;
+  ASSERT_TRUE(tcgen05_copy_addresses((1ull << 46) | (8ull << 32) | (4ull << 16),
+                                     shape, addresses));
+  ASSERT_EQ(addresses.size(), 32u);
+  for (unsigned row = 0; row < 4; ++row)
+    for (unsigned col = 0; col < 8; ++col)
+      EXPECT_EQ(addresses[row * 8 + col],
+                row * 16 + (col / 4) * 64 + (col % 4) * 4);
 }

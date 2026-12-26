@@ -4,6 +4,7 @@
 #include <algorithm>
 #include <vector>
 
+#include "raw_dump.h"
 #include "tmem_vectors.h"
 
 namespace {
@@ -150,6 +151,10 @@ void check() {
       cudaSuccess);
   EXPECT_EQ(cudaFree(a), cudaSuccess);
   EXPECT_EQ(cudaFree(b), cudaSuccess);
+  const std::string name = "transfer-shape" + std::to_string(S) + "-repeat" +
+                           std::to_string(R) + "-pack" + std::to_string(Pack);
+  ASSERT_TRUE(tcgen05_dump_raw(name + "-load", loaded));
+  ASSERT_TRUE(tcgen05_dump_raw(name + "-store", stored));
   for (unsigned tid = 0; tid < 128; ++tid) {
     const unsigned lane = tid % 32;
     for (unsigned reg = 0; reg < D::words; ++reg) {

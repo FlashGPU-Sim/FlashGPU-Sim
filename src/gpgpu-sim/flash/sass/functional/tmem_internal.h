@@ -5,6 +5,7 @@
 namespace flash_gpgpu_sim {
 namespace sass {
 namespace functional_detail {
+void register_tmem_copy_semantics(frontend &target);
 inline functional_tcgen_state &storage(execution_context &context) {
   if (!context.cta->tcgen)
     context.cta->tcgen = std::make_shared<functional_tcgen_state>();

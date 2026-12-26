@@ -1640,3 +1640,16 @@ TEST(SassTimingProjectionTest, WidePackedTmemHasFullDependenciesWithoutUnpackTim
       EXPECT_EQ(inst.get_register_file_destination(reg).reg, reg + 8) << op;
   }
 }
+
+TEST(SassTimingProjectionTest, ExpandedFourRowCopyRetainsGeometryAndAddressDependencies) {
+  for (const char *op : {"UTCCP.T.S.4dp256bit", "UTCCP.T.S.4dp256bit.U4x16P64",
+                         "UTCCP.T.S.2CTA.4dp256bit.U6x16P32"}) {
+    const timing_instruction inst(official_instruction(0, op, "tmem[UR0],gdesc[UR2]"));
+    EXPECT_EQ(inst.tcgen05_info.timing_index, 4u);
+    EXPECT_EQ(inst.tcgen05_info.cta_group, std::string(op).find("2CTA") == std::string::npos ? 1u : 2u);
+    EXPECT_EQ(inst.tcgen05_info.operation, inst_t::tcgen05_static_info_t::COPY);
+    const std::vector<int> sources(inst.arch_reg.src, inst.arch_reg.src + inst.incount);
+    for (int reg : {257, 259, 260})
+      EXPECT_NE(std::find(sources.begin(), sources.end(), reg), sources.end()) << op;
+  }
+}
