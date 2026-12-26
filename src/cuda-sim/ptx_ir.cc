@@ -1327,6 +1327,8 @@ static std::list<operand_info> check_operands(
   static int g_warn_literal_operands_two_type_inst;
   if ((opcode == CVT_OP) || (opcode == SET_OP) || (opcode == SLCT_OP) ||
       (opcode == TEX_OP) || (opcode == MMA_OP) || (opcode == TENSOR_MMA_OP) ||
+      (opcode == TENSOR_MMA_SP_OP) ||
+      (opcode == TENSOR_MMA_SP_ORDERED_METADATA_OP) ||
       (opcode == FMA_OP) ||
       (opcode == WGMMA_MMA_ASYNC_OP) ||
       (opcode == WGMMA_MMA_ASYNC_SP_OP) ||
@@ -1481,6 +1483,9 @@ ptx_instruction::ptx_instruction(
           break;
         case MMA_M8N8K16:
           m_mma_shape = flash_gpgpu_sim::MMA_M8N8K16;
+          break;
+        case MMA_M16N8K128:
+          m_mma_shape = flash_gpgpu_sim::MMA_M16N8K128;
           break;
         // MMA layouts - collect both layout tokens
         case ROW:

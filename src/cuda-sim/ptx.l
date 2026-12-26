@@ -130,6 +130,10 @@ wmma	TC; yylval->int_value = MMA_OP; return OPCODE;
 wmma\.load	TC; yylval->int_value = MMA_LD_OP; return OPCODE;
 wmma\.store 	TC; yylval->int_value = MMA_ST_OP; return OPCODE;
 
+mma\.sp::ordered_metadata\.sync\.aligned	TC; yylval->int_value = TENSOR_MMA_SP_ORDERED_METADATA_OP; return OPCODE;
+mma\.sp::ordered_metadata\.sync	TC; yylval->int_value = TENSOR_MMA_SP_ORDERED_METADATA_OP; return OPCODE;
+mma\.sp\.sync\.aligned	TC; yylval->int_value = TENSOR_MMA_SP_OP; return OPCODE;
+mma\.sp\.sync	TC; yylval->int_value = TENSOR_MMA_SP_OP; return OPCODE;
 mma\.sync\.aligned	TC; yylval->int_value = TENSOR_MMA_OP; return OPCODE;
 mma\.sync	TC; yylval->int_value = TENSOR_MMA_OP; return OPCODE;
 wgmma\.mma_async\.sp	TC; yylval->int_value = WGMMA_MMA_ASYNC_SP_OP; return OPCODE;
@@ -271,9 +275,10 @@ breakaddr  TC; yylval->int_value = BREAKADDR_OP; return OPCODE;
 \.m16n8k16 TC; yylval->int_value = MMA_M16N8K16; return CONFIGURATION;
 \.m16n8k32 TC; yylval->int_value = MMA_M16N8K32; return CONFIGURATION;
 \.m16n8k64 TC; yylval->int_value = MMA_M16N8K64; return CONFIGURATION;
+\.m16n8k128 TC; yylval->int_value = MMA_M16N8K128; return CONFIGURATION;
 \.m8n8k4 TC; yylval->int_value = MMA_M8N8K4; return CONFIGURATION;
 \.m8n8k16 TC; yylval->int_value = MMA_M8N8K16; return CONFIGURATION;
-\.m64n[0-9]+k(8|16|32|64|256) TC; yylval->int_value = parse_wgmma_shape_option(yytext); return WGMMA_SHAPE;
+\.m64n[0-9]+k(8|16|32|64|256|512) TC; yylval->int_value = parse_wgmma_shape_option(yytext); return WGMMA_SHAPE;
 
 \.f4e TC;  return PRMT_F4E_MODE;
 \.b4e TC;  return PRMT_B4E_MODE;
@@ -383,6 +388,8 @@ breakaddr  TC; yylval->int_value = BREAKADDR_OP; return OPCODE;
 0[fF][0-9a-fA-F]{8}  TC; sscanf(yytext+2,"%x", (unsigned*)(void*)&yylval->float_value); return FLOAT_OPERAND;
 0[dD][0-9a-fA-F]{16}  TC; sscanf(yytext+2,"%Lx", (unsigned long long*)(void*)&yylval->double_value); return DOUBLE_OPERAND;
 
+\.s4   TC;  return S4_TYPE;
+\.u4   TC;  return U4_TYPE;
 \.s8   TC;  return S8_TYPE;
 \.s16  TC;  return S16_TYPE;
 \.s32  TC;  return S32_TYPE;

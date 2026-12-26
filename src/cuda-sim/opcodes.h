@@ -95,7 +95,8 @@ enum {
   MMA_M16N8K32 = 103,
   MMA_M16N8K64 = 104,
   MMA_M8N8K4 = 105,
-  MMA_M8N8K16 = 106
+  MMA_M8N8K16 = 106,
+  MMA_M16N8K128 = 107
 };
 
 // MMA layout mode identifiers

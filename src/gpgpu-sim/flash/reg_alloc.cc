@@ -106,6 +106,9 @@ void collect_inst_liveness_regs(const ptx_instruction *inst,
   const bool has_dst = ptx_opcode_has_dst(inst->get_opcode());
   const bool dst_is_accumulator = inst->get_opcode() == MMA_OP ||
                                   inst->get_opcode() == TENSOR_MMA_OP ||
+                                  inst->get_opcode() == TENSOR_MMA_SP_OP ||
+                                  inst->get_opcode() ==
+                                      TENSOR_MMA_SP_ORDERED_METADATA_OP ||
                                   inst->get_opcode() == WGMMA_MMA_ASYNC_OP ||
                                   inst->get_opcode() == WGMMA_MMA_ASYNC_SP_OP;
 

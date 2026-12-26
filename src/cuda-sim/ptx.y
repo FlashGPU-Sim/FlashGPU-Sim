@@ -95,6 +95,8 @@ class ptx_recognizer;
 %token  <int_value> INT_OPERAND
 %token  <float_value> FLOAT_OPERAND
 %token  <double_value> DOUBLE_OPERAND
+%token  S4_TYPE
+%token  U4_TYPE
 %token  S8_TYPE
 %token  S16_TYPE
 %token  S32_TYPE
@@ -540,7 +542,9 @@ vector_spec:  V2_TYPE {  recognizer->add_option(V2_TYPE); recognizer->func_heade
 	| V8_TYPE     {  recognizer->add_option(V8_TYPE); recognizer->func_header_info(".v8");}
 	;
 
-scalar_type: S8_TYPE { recognizer->add_scalar_type_spec( S8_TYPE ); }
+scalar_type: S4_TYPE { recognizer->add_scalar_type_spec( S4_TYPE ); }
+	| U4_TYPE    { recognizer->add_scalar_type_spec( U4_TYPE ); }
+	| S8_TYPE { recognizer->add_scalar_type_spec( S8_TYPE ); }
 	| S16_TYPE   { recognizer->add_scalar_type_spec( S16_TYPE ); }
 	| S32_TYPE   { recognizer->add_scalar_type_spec( S32_TYPE ); }
 	| S64_TYPE   { recognizer->add_scalar_type_spec( S64_TYPE ); }
@@ -839,6 +843,7 @@ wmma_spec: WMMA_DIRECTIVE LAYOUT CONFIGURATION{recognizer->add_space_spec(global
 	;
 
 mma_spec: CONFIGURATION LAYOUT LAYOUT scalar_type scalar_type scalar_type scalar_type{recognizer->add_mma_option($1);recognizer->add_mma_option($2);recognizer->add_mma_option($3);}
+	| CONFIGURATION LAYOUT LAYOUT SATFINITE_OPTION scalar_type scalar_type scalar_type scalar_type{recognizer->add_mma_option($1);recognizer->add_mma_option($2);recognizer->add_mma_option($3);recognizer->add_option(SATFINITE_OPTION);}
 	;
 
 vp_spec: WMMA_DIRECTIVE LAYOUT CONFIGURATION{recognizer->add_space_spec(global_space,0);recognizer->add_ptr_spec(global_space);recognizer->add_wmma_option($1);recognizer->add_wmma_option($2);recognizer->add_wmma_option($3);}
