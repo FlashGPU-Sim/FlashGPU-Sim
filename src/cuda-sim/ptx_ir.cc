@@ -1545,6 +1545,7 @@ ptx_instruction::ptx_instruction(
       case TRY_WAIT_OPTION:
       case EXPECT_TX_OPTION:
       case COMPLETE_TX_OPTION:
+      case CHECK_LAYOUT_OPTION:
         m_barrier_op = last_ptx_inst_option;
         break;
       case WAIT_OPTION:
@@ -1738,6 +1739,31 @@ ptx_instruction::ptx_instruction(
       case GATHER4_OPTION:
       case TILE_OPTION:
       case GLOBAL_ADDRESS_OPTION:
+      case LAYOUT_V0_OPTION:
+      case LAYOUT_V1_OPTION:
+      case PHASE_TYPE_PRIMARY_OPTION:
+      case PHASE_TYPE_CONDITIONAL_OPTION:
+      case MBAR_COMPLETE_TX_16B_OPTION:
+      case MBAR_REPORT_FABRIC_OPTION:
+      case SYNC_RESTRICT_READS_OPTION:
+      case SYNC_RESTRICT_READ_OPTION:
+      case OP_RESTRICT_FETCHING_OPTION:
+      case COUNTED_BYTES_OPTION:
+      case CP_MASK_OPTION:
+      case MULTIMEM_OPTION:
+      case MMIO_OPTION:
+      case ACC_F16_OPTION:
+      case ACC_F32_OPTION:
+      case OVERRIDE_GLOBAL_ADDRESS_OPTION:
+      case OVERRIDE_GLOBAL_DIM_STRIDE_OPTION:
+      case OVERRIDE_GLOBAL_DIM_OPTION:
+      case FABRIC_SUBMIT_OPTION:
+      case FABRIC_TRY_GET_OPTION:
+      case FABRIC_TRY_PUT_OPTION:
+      case FABRIC_TRY_PULLRED_OPTION:
+      case FABRIC_TRY_RED_OPTION:
+      case FABRIC_TRY_ATOM_OPTION:
+      case BULK_OPTION:
       case RANK_OPTION:
       case BOX_DIM_OPTION:
       case GLOBAL_DIM_OPTION:
@@ -1816,7 +1842,8 @@ ptx_instruction::ptx_instruction(
    * cp.reduce.async.bulk uses the same opcode path but carries a scalar
    * reduction type such as .f32, so preserve it when present.
    */
-  if (opcode == TMA_OP || opcode == TMA_PREFETCH_OP) {
+  if (opcode == TMA_OP || opcode == TMA_PREFETCH_OP || opcode == FABRIC_OP ||
+      opcode == MULTIMEM_CP_OP) {
     if (m_scalar_type.empty()) {
       m_scalar_type.push_back(B64_TYPE);
     }
@@ -1843,7 +1870,7 @@ ptx_instruction::ptx_instruction(
 
   m_source_file = file ? file : "<unknown>";
   m_source_line = line;
-  m_source = source;
+  m_source = source ? source : "";
   // Trim tabs
   m_source.erase(std::remove(m_source.begin(), m_source.end(), '\t'),
                  m_source.end());

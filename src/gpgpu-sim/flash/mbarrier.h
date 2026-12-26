@@ -9,6 +9,7 @@
 #include <vector>
 
 class gpgpu_sim;
+class ptx_thread_info;
 namespace flash_gpgpu_sim {
 
 enum class mbarrier_recheck_action_t {
@@ -42,6 +43,9 @@ enum class cluster_mbar_op : uint8_t {
   WAIT_REG,
   WAIT_DONE,
 };
+
+void fabric_complete_tx(::ptx_thread_info *thread, uint64_t raw_addr,
+                        uint32_t count, uint8_t report);
 
 class mbarrier_manager_t {
 
@@ -78,6 +82,11 @@ private:
     // This is for TMA interaction. It may change every phase.
     int m_tx_count;
     int m_phase;
+    bool m_completion_held = false;
+    bool m_layout_v1 = false;
+    int m_conditional_phase = 0;
+    uint8_t m_report = 0;
+    uint8_t m_completed_report = 0;
     std::set<int> m_waiting_warps;
     std::vector<remote_waiter_t> m_remote_waiters;
   };
@@ -110,7 +119,19 @@ public:
   };
 
   void init(gpgpu_sim *gpu, const thread_index_t &thread_index, uint64_t addr,
-            int expected_count, bool initial_parity = false);
+            int expected_count, bool initial_parity = false,
+            bool layout_v1 = false);
+  bool check_layout(const thread_index_t &thread_index, uint64_t addr,
+                    bool layout_v1) const;
+  bool layout_v1(const thread_index_t &thread_index, uint64_t addr) const;
+  void set_report(const thread_index_t &thread_index, uint64_t addr,
+                  uint8_t report);
+  // phase_type query: conditional=false checks the primary phase and
+  // optionally returns the completed phase's report; conditional=true
+  // checks the conditional phase (parity form only).
+  bool test_wait_phase(gpgpu_sim *gpu, const thread_index_t &thread_index,
+                       uint64_t addr, int parity, bool conditional,
+                       uint8_t *report_out) const;
   void inval(gpgpu_sim *gpu, const thread_index_t &thread_index, uint64_t addr);
 
   /** Query the current phase without registering or changing barrier state. */

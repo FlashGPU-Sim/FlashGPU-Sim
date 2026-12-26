@@ -106,6 +106,7 @@ class ptx_recognizer;
 %token  F16_TYPE
 %token  F16X2_TYPE
 %token  BF16_TYPE
+%token  BF16X2_TYPE
 %token  TF32_TYPE
 %token  E4M3_TYPE
 %token  E5M2_TYPE
@@ -260,6 +261,32 @@ class ptx_recognizer;
 %token GATHER4_OPTION;
 %token	TILE_OPTION;
 %token	GLOBAL_ADDRESS_OPTION;
+%token	LAYOUT_V0_OPTION;
+%token	LAYOUT_V1_OPTION;
+%token	PHASE_TYPE_PRIMARY_OPTION;
+%token	PHASE_TYPE_CONDITIONAL_OPTION;
+%token	CHECK_LAYOUT_OPTION;
+%token	MBAR_COMPLETE_TX_16B_OPTION;
+%token	MBAR_REPORT_FABRIC_OPTION;
+%token	SYNC_RESTRICT_READS_OPTION;
+%token	SYNC_RESTRICT_READ_OPTION;
+%token	OP_RESTRICT_FETCHING_OPTION;
+%token	COUNTED_BYTES_OPTION;
+%token	CP_MASK_OPTION;
+%token	MULTIMEM_OPTION;
+%token	MMIO_OPTION;
+%token	ACC_F16_OPTION;
+%token	ACC_F32_OPTION;
+%token	OVERRIDE_GLOBAL_ADDRESS_OPTION;
+%token	OVERRIDE_GLOBAL_DIM_STRIDE_OPTION;
+%token	OVERRIDE_GLOBAL_DIM_OPTION;
+%token	FABRIC_SUBMIT_OPTION;
+%token	FABRIC_TRY_GET_OPTION;
+%token	FABRIC_TRY_PUT_OPTION;
+%token	FABRIC_TRY_PULLRED_OPTION;
+%token	FABRIC_TRY_RED_OPTION;
+%token	FABRIC_TRY_ATOM_OPTION;
+%token	BULK_OPTION;
 %token	RANK_OPTION;
 %token	BOX_DIM_OPTION;
 %token	GLOBAL_DIM_OPTION;
@@ -551,6 +578,7 @@ scalar_type: S8_TYPE { recognizer->add_scalar_type_spec( S8_TYPE ); }
 	| F16_TYPE   { recognizer->add_scalar_type_spec( F16_TYPE ); }
 	| F16X2_TYPE { recognizer->add_scalar_type_spec( F16X2_TYPE ); }
 	| BF16_TYPE  { recognizer->add_scalar_type_spec( BF16_TYPE ); }
+	| BF16X2_TYPE  { recognizer->add_scalar_type_spec( BF16X2_TYPE ); }
 	| TF32_TYPE  { recognizer->add_scalar_type_spec( TF32_TYPE ); }
 	| E4M3_TYPE  { recognizer->add_scalar_type_spec( E4M3_TYPE ); }
 	| E5M2_TYPE  { recognizer->add_scalar_type_spec( E5M2_TYPE ); }
@@ -712,6 +740,32 @@ option: type_spec
 	| GATHER4_OPTION { recognizer->add_option(GATHER4_OPTION); }
 	| TILE_OPTION { recognizer->add_option(TILE_OPTION); }
 	| GLOBAL_ADDRESS_OPTION { recognizer->add_option(GLOBAL_ADDRESS_OPTION); }
+	| LAYOUT_V0_OPTION { recognizer->add_option(LAYOUT_V0_OPTION); }
+	| CHECK_LAYOUT_OPTION { recognizer->add_option(CHECK_LAYOUT_OPTION); }
+	| LAYOUT_V1_OPTION { recognizer->add_option(LAYOUT_V1_OPTION); }
+	| PHASE_TYPE_PRIMARY_OPTION { recognizer->add_option(PHASE_TYPE_PRIMARY_OPTION); }
+	| PHASE_TYPE_CONDITIONAL_OPTION { recognizer->add_option(PHASE_TYPE_CONDITIONAL_OPTION); }
+	| MBAR_COMPLETE_TX_16B_OPTION { recognizer->add_option(MBAR_COMPLETE_TX_16B_OPTION); }
+	| MBAR_REPORT_FABRIC_OPTION { recognizer->add_option(MBAR_REPORT_FABRIC_OPTION); }
+	| SYNC_RESTRICT_READS_OPTION { recognizer->add_option(SYNC_RESTRICT_READS_OPTION); }
+	| SYNC_RESTRICT_READ_OPTION { recognizer->add_option(SYNC_RESTRICT_READ_OPTION); }
+	| OP_RESTRICT_FETCHING_OPTION { recognizer->add_option(OP_RESTRICT_FETCHING_OPTION); }
+	| COUNTED_BYTES_OPTION { recognizer->add_option(COUNTED_BYTES_OPTION); }
+	| CP_MASK_OPTION { recognizer->add_option(CP_MASK_OPTION); }
+	| MULTIMEM_OPTION { recognizer->add_option(MULTIMEM_OPTION); }
+	| MMIO_OPTION { recognizer->add_option(MMIO_OPTION); }
+	| ACC_F16_OPTION { recognizer->add_option(ACC_F16_OPTION); }
+	| ACC_F32_OPTION { recognizer->add_option(ACC_F32_OPTION); }
+	| OVERRIDE_GLOBAL_ADDRESS_OPTION { recognizer->add_option(OVERRIDE_GLOBAL_ADDRESS_OPTION); }
+	| OVERRIDE_GLOBAL_DIM_STRIDE_OPTION { recognizer->add_option(OVERRIDE_GLOBAL_DIM_STRIDE_OPTION); }
+	| OVERRIDE_GLOBAL_DIM_OPTION { recognizer->add_option(OVERRIDE_GLOBAL_DIM_OPTION); }
+	| FABRIC_SUBMIT_OPTION { recognizer->add_option(FABRIC_SUBMIT_OPTION); }
+	| FABRIC_TRY_GET_OPTION { recognizer->add_option(FABRIC_TRY_GET_OPTION); }
+	| FABRIC_TRY_PUT_OPTION { recognizer->add_option(FABRIC_TRY_PUT_OPTION); }
+	| FABRIC_TRY_PULLRED_OPTION { recognizer->add_option(FABRIC_TRY_PULLRED_OPTION); }
+	| FABRIC_TRY_RED_OPTION { recognizer->add_option(FABRIC_TRY_RED_OPTION); }
+	| FABRIC_TRY_ATOM_OPTION { recognizer->add_option(FABRIC_TRY_ATOM_OPTION); }
+	| BULK_OPTION { recognizer->add_option(BULK_OPTION); }
 	| RANK_OPTION { recognizer->add_option(RANK_OPTION); }
 	| BOX_DIM_OPTION { recognizer->add_option(BOX_DIM_OPTION); }
 	| GLOBAL_DIM_OPTION { recognizer->add_option(GLOBAL_DIM_OPTION); }
@@ -900,6 +954,8 @@ builtin_operand: SPECIAL_REGISTER DIMENSION_MODIFIER { recognizer->add_builtin_o
 	;
 
 memory_operand : LEFT_SQUARE_BRACKET address_expression RIGHT_SQUARE_BRACKET { recognizer->add_memory_operand(); }
+	| LEFT_SQUARE_BRACKET IDENTIFIER COMMA IDENTIFIER RIGHT_SQUARE_BRACKET { recognizer->add_double_operand($2,$4); recognizer->change_double_operand_type(4); recognizer->add_memory_operand(); }
+	| LEFT_SQUARE_BRACKET IDENTIFIER COMMA IDENTIFIER COMMA IDENTIFIER RIGHT_SQUARE_BRACKET { recognizer->add_triple_operand($2,$4,$6); recognizer->change_double_operand_type(5); recognizer->add_memory_operand(); }
 	| IDENTIFIER LEFT_SQUARE_BRACKET address_expression RIGHT_SQUARE_BRACKET { recognizer->add_memory_operand(); recognizer->change_memory_addr_space($1); }
 	| IDENTIFIER LEFT_SQUARE_BRACKET literal_operand RIGHT_SQUARE_BRACKET { recognizer->change_memory_addr_space($1); }
 	| IDENTIFIER LEFT_SQUARE_BRACKET twin_operand RIGHT_SQUARE_BRACKET { recognizer->change_memory_addr_space($1); recognizer->add_memory_operand();}

@@ -330,7 +330,7 @@ void function_info::recognize_dynamic_shared_mem() {
   for (auto instr : m_instructions) {
     for (unsigned i = 0; i < instr->get_num_operands(); i++) {
       auto &op = instr->get_operands()[i];
-      if (op.is_shared()) {
+      if (op.is_shared() && op.get_double_operand_type() == 0) {
         auto symbol = m_symtab->lookup(op.name().c_str());
         if (symbol && symbol->is_shared()) {
           auto size_in_bytes = symbol->get_size_in_bytes();

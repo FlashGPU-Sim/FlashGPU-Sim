@@ -1172,6 +1172,9 @@ public:
     bool is_remote = false;
     unsigned remote_cid = 0;
     unsigned remote_hw_cta = 0;
+    bool layout_v1 = false;
+    bool phase_conditional = false;
+    bool has_report = false;
 
     void reset() {
       bar_id = (unsigned)-1;
@@ -1182,6 +1185,9 @@ public:
       is_remote = false;
       remote_cid = 0;
       remote_hw_cta = 0;
+      layout_v1 = false;
+      phase_conditional = false;
+      has_report = false;
     }
   };
   void set_mbarrier_info(int laneid, const mbarrier_info_t &info) {
