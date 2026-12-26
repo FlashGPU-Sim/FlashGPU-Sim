@@ -1,0 +1,27 @@
+{
+  "target": "sm_100a / B200; all new results native-pending",
+  "copy_timing": {
+    "shape": {"0":"128x256b", "1":"128x128b", "2":"4x256b", "3":"64x128b.warpx2::02_13", "4":"64x128b.warpx2::01_23", "5":"32x128b.warpx4"},
+    "bits": {"8":"plain", "6":"b8x16.b6x16_p32", "4":"b8x16.b4x16_p64"},
+    "depth": "independent destinations per batch, followed by commit+wait",
+    "control": "1 omits CP, retains commit+wait; 0 issues CP",
+    "group": "1 or2 participating CTAs; group2 uses multicast completion",
+    "work": "iterations*depth copies; zero copies in control",
+    "rows_per_copy": {"0":128,"1":128,"2":4,"3":128,"4":128,"5":128},
+    "words_per_destination_row": {"0":8,"1":4,"2":8,"3":4,"4":4,"5":4}
+  },
+  "mma_timing": {
+    "kind": {"0":"F16", "1":"BF16", "2":"TF32", "3":"E4M3", "4":"signed I8", "5":"MXE4M3/block32/UE8M0", "6":"MXFP4/block32/UE8M0", "7":"NVFP4/block16/UE8M0"},
+    "shape": "M128 N64; logical K equals nonzero K times2 for sparse",
+    "nonzero_k": {"0":16,"1":16,"2":8,"3":32,"4":32,"5":32,"6":64,"7":64},
+    "mode": {"0":"A discard each MMA", "1":"A fill in first window; use and final lastuse in main window", "2":"fused ashift, unscaled TMEM-A only"},
+    "serial": "1 commits/waits after each MMA; 0 commits/waits after whole chain",
+    "first_cycles": "one initial MMA plus commit/wait, separate from main cycles",
+    "cycles": "iterations additional dependent MMAs plus specified completion protocol",
+    "expected_output": "nonzero_k*(iterations+1), converted to F32 bits or S32"
+  },
+  "clock_policy": "Native unchanged; NCU full base clocks with cold cache",
+  "sample_lengths": [64,256],
+  "simulation_smoke_lengths": [2,8],
+  "timing_claim": "Loop slopes include control/instruction/notification effects. No raw SRAM latency or isolated issue rate is assumed. Numerical smoke timings are not directly compared to native long loops."
+}

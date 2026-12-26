@@ -90,3 +90,35 @@ aliasing is not covered. A reuse and fused shift have explicit timing metadata;
 reuse/shift do not select a measured recurrence profile and no new delay was
 fitted. Fill retains the normal operand-read path as a timing approximation,
 not a measured fill-specific profile. B200 measurements of the new forms are still required.
+
+`build_correctness.sh` includes the full architecture manifest, including the
+74-form TMEM LD/ST matrix and the 39-launch CP format/layout matrix. Critical
+new copy/shift/transfer tests retain complete raw output images when the
+collector sets `TCGEN05_RAW_DIR`; ordinary CI does not write these files.
+
+`build_timing.sh NEW_DIRECTORY` builds two additional static-native/dynamic-
+simulator executable pairs from identical objects and verifies SASS equality:
+
+- `copy_timing`: 148 launches, six layouts × three formats × one/two CTAs ×
+  depth 1/8, plus empty-commit controls, at 64/256 iterations. Every batch has a
+  unique completion barrier, and destinations are reused only after completion.
+- `mma_timing`: 232 launches, eight datatype families, dense/sparse, shared/
+  TMEM A, discard/reuse and legal fused-shift probes, at 64/256 iterations.
+  The first MMA has its own timing window. Subsequent work uses one dependent
+  accumulator; existing independent-chain measurements remain separate.
+
+`collect_timing.py OUTPUT --plan-only` verifies hashes without a GPU. Actual
+collection preserves three native clock samples per case and NCU full/base-
+clock reports for long runs. Short runs are retained for slopes; profiling the
+same device kernel twice is unnecessary. `--select REGEX` selects `binary:case`
+for retry into a new directory without overwriting earlier evidence. No
+shutdown or application-clock change is issued. The paired-CTA CP samples
+include completion-notification/polling effects, not just a pure SRAM latency.
+
+`run_timing_sim.py` replays these device objects with two/eight iterations by
+default; this is a numerical smoke test, not a timing comparison to 64/256.
+Use `--short-iterations 64` for matching native loops. The final collection
+bundle also retains existing SHIFT/local-remote/allocation probes and resource
+contention evidence with their original hashes. Timing support for unmeasured
+forms remains an approximation until those hardware results are collected;
+local passes do not establish performance accuracy or universal ISA coverage.

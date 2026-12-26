@@ -1,6 +1,7 @@
 #include <cuda_runtime.h>
 #include <gtest/gtest.h>
 #include <vector>
+#include "copy_test_ops.h"
 #include "raw_dump.h"
 
 namespace {
@@ -74,41 +75,7 @@ __global__ void copy_formats(unsigned *output) {
         (static_cast<unsigned long long>(Shape <= 2 ? Rows : 0) << 16) |
         (8ull << 32) | (1ull << 46);
     const unsigned address = tmem + (Lane << 16);
-#define COPY(G, SH, FORMAT)                             \
-  asm volatile("tcgen05.cp.cta_group::" G "." SH FORMAT \
-               " [%0],%1;" ::"r"(address),              \
-               "l"(descriptor)                          \
-               : "memory")
-#define FORMAT(G, SH)                \
-  if constexpr (Bits == 8) {         \
-    COPY(G, SH, "");                 \
-  } else if constexpr (Bits == 6) {  \
-    COPY(G, SH, ".b8x16.b6x16_p32"); \
-  } else {                           \
-    COPY(G, SH, ".b8x16.b4x16_p64"); \
-  }
-#define SHAPES(G)                       \
-  if constexpr (Shape == 0) {           \
-    FORMAT(G, "128x256b");              \
-  } else if constexpr (Shape == 1) {    \
-    FORMAT(G, "128x128b");              \
-  } else if constexpr (Shape == 2) {    \
-    FORMAT(G, "4x256b");                \
-  } else if constexpr (Shape == 3) {    \
-    FORMAT(G, "64x128b.warpx2::02_13"); \
-  } else if constexpr (Shape == 4) {    \
-    FORMAT(G, "64x128b.warpx2::01_23"); \
-  } else {                              \
-    FORMAT(G, "32x128b.warpx4");        \
-  }
-    if constexpr (Group == 1) {
-      SHAPES("1");
-    } else {
-      SHAPES("2");
-    }
-#undef SHAPES
-#undef FORMAT
-#undef COPY
+    tcgen05_test_copy<Shape, Bits, Group>(address, descriptor);
     if constexpr (Group == 1)
       asm volatile(
           "tcgen05.commit.cta_group::1.mbarrier::arrive::one.b64 [%0];" ::"r"(

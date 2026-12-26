@@ -37,7 +37,7 @@ def digest(path):
     return result.hexdigest()
 
 
-def verify_package(root):
+def verify_package(root, required=("correctness", "test-list.txt")):
     entries = []
     for line in (root / "SHA256SUMS").read_text().splitlines():
         expected, filename = line.split("  ", 1)
@@ -47,9 +47,9 @@ def verify_package(root):
         if digest(path) != expected:
             raise RuntimeError(f"Package hash mismatch: {filename}")
         entries.append(filename)
-    for required in ("correctness", "test-list.txt"):
-        if not any(Path(entry) == Path(required) for entry in entries):
-            raise RuntimeError(f"Unhashed required package file: {required}")
+    for name in required:
+        if not any(Path(entry) == Path(name) for entry in entries):
+            raise RuntimeError(f"Unhashed required package file: {name}")
     return entries
 
 

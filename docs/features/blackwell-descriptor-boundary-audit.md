@@ -1,5 +1,10 @@
 # Blackwell descriptor execution-boundary audit
 
+**Historical checkpoint:** the rejections below describe the November audit.
+The [ISA completion follow-up](blackwell-isa-completion.md) subsequently adds
+shared pattern origins and mixed-format transpose through common backends.
+Keep this report as the before-fix evidence; it is not the current support list.
+
 This follows [timing gap closure](blackwell-timing-gap-closure.md). The remaining
 small MMA/TMEM timing residuals are deferred at the user's request. This audit
 changes functional rejection boundaries only, not timing constants or presets.

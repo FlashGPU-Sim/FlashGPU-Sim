@@ -84,14 +84,57 @@ its cycle totals are not B200 calibration data.
 
 ## Work still in progress
 
-A collectors/fused ashift, descriptor modes and transfer cross-products are
-tracked separately. Full legacy gates for the WS consolidation remain in progress. A form accepted by `ptxas` is not necessarily executed by
-the simulator. `tests/native/tcgen05_isa/compile_forms.py` makes this distinction
-explicit; its kernels must never be launched.
+A collectors/fused ashift, nonzero pattern origins and the TMEM transfer/copy
+matrix now have local execution coverage as listed below. The legacy WS and
+paired gates passed at their frozen checkpoints. A form accepted by `ptxas` is
+not necessarily executed by the simulator. The compile-only inventory in
+`tests/native/tcgen05_isa/compile_forms.py` must never be launched.
 
 Final qualification also requires DeepInfer acceptance and a frozen native
 collection bundle. New timing and contention measurements remain pending on
 B200; this follow-up has not added unexplained fitted delays.
+
+## Follow-up coverage and native boundary
+
+| Family | Local execution evidence | Native status for new forms |
+| --- | --- | --- |
+| A collector | 5 tests / 31 launches per frontend; overwrite A after fill while changing B, metadata and scales | Pending |
+| MMA fused A shift | 2 tests / 10 launches per frontend; original product, shifted image and next product | Pending, including boundary/order interpretation |
+| Shared descriptor pattern origin | 2 tests / 14 launches per frontend; common phase-aware addressing | Pending |
+| TMEM LD/ST | 74 shape/repeat/pack combinations, independent read oracle and full write image | New wide/packed combinations pending |
+| CP / byte expansion | Six shapes × CTA1/2 × plain/FP4/FP6; 39 launches including nonzero four-row lanes | Pending |
+
+The final TMEM/copy gate at `5702cb20` passes 35 tests / 149 launches per
+frontend, with 162 TCGen05 host tests and 14 selected native adapter/projection
+checks. Frozen reports and executable/runtime hashes are recorded in the
+experiment registry; these counts do not imply B200 qualification. The
+175-test native correctness package is linked from the same device objects as
+its simulator executable. Full-package replay and current-head DeepInfer
+acceptance remain separate gates.
+
+The legacy PTX-only `cp.4x256b` path wrote adjacent rows; the common copy path
+writes one row in each 32-row partition and checks untouched rows. This old
+path correction is tracked for independent extraction after native validation,
+not described merely as a new decompression feature. FP4 expansion places the
+nibble in bits 5:2 of each byte; FP6 retains bits 5:0. Poisoned source padding
+must not become output data.
+
+The scope is bounded. CP descriptors retain their qualified canonical strides;
+arbitrary broadcast swizzles/strides are not advertised. Absolute leading
+addresses are SM103-only, and LD reduction/compression forms requiring other
+architectures are not SM100 omissions. Fused A/D aliasing is not qualified.
+Unmeasured packed transfers, collector reuse, fused shift, decompression and
+new datatype/shape combinations do not acquire measured timing status from
+plain/dense profiles. Existing approximations remain explicit pending hardware.
+
+The new native timing matrix separates setup and validation from `clock64`
+windows. CP compares empty commits and batches of one/eight copies, with unique
+completion barriers per batch. MMA compares discard/reuse/fused shift with
+serial and queued accumulation; first-operation time is recorded separately.
+The 64/256-iteration native pair permits a slope estimate. Local two/eight-
+iteration smoke checks establish execution only. Historical independent-chain
+and resource-contention measurements are retained, rather than relabeled as
+new experiments.
 
 ## References
 

@@ -26,8 +26,14 @@ for name in re.findall(r'^\s*"(tcgen05/[^"\n]+\.cu)",?\s*$', Path(sys.argv[1]).r
 PY
 [[ -s "$out/source-list.txt" ]]
 while IFS= read -r source; do
-  name=$(basename "$source" .cu)
   cp "$root/tests/src/$source" "$out/source/"
+done < "$out/source-list.txt"
+# Snapshot every source before compilation; subsequent worktree edits must not
+# change the tail of a package while earlier translation units are building.
+git -C "$root" rev-parse HEAD > "$out/source-head.txt"
+git -C "$root" diff HEAD --binary > "$out/source.patch"
+while IFS= read -r source; do
+  name=$(basename "$source" .cu)
   "$cuda/bin/nvcc" "${flags[@]}" -I"$gtest_include" -c "$out/source/$name.cu" -o "$out/objects/$name.o"
 done < "$out/source-list.txt"
 c++ "$out/objects/"*.o "$gtest_main" -pthread -L"$cuda/lib64" -lcudart_static -ldl -lrt -o "$out/correctness"
@@ -39,8 +45,6 @@ cmp "$out/correctness.sass" "$out/correctness-sim.sass"
 (cd "$out/cubins" && "$cuda/bin/cuobjdump" -xelf all ../correctness) > "$out/extract.txt"
 (cd "$out/ptx" && "$cuda/bin/cuobjdump" -xptx all ../correctness) >> "$out/extract.txt"
 "$out/correctness" --gtest_list_tests > "$out/test-list.txt"
-git -C "$root" rev-parse HEAD > "$out/source-head.txt"
-git -C "$root" diff --binary > "$out/source.patch"
 "$cuda/bin/nvcc" --version > "$out/compiler.txt"
 printf '%s\n' 'CORRECTNESS_ONLY: timing/competition bundle and exact-image simulator validation still required' > "$out/SCOPE.txt"
 (cd "$out" && find . -type f ! -name SHA256SUMS -print0 | sort -z | xargs -0 sha256sum > SHA256SUMS)
