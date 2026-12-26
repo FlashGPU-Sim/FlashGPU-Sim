@@ -2510,7 +2510,7 @@ static void do_tma_transfer(
   if (is_load) {
     uint32_t tile_size_bytes = tensormap.get_tile_size_bytes();
     const unsigned char *fill_pattern = g_oob_fill_table.get_pattern(
-        tensormap.fields.oobFill, tensormap.fields.tensorDataType);
+        tensormap.fields.oobFill & 1u, tensormap.fields.tensorDataType);
 
     constexpr uint32_t CHUNK_SIZE = tma_oob_fill_table_t::CHUNK_SIZE;
     uint32_t offset = 0;

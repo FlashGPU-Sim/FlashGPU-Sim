@@ -67,7 +67,8 @@ typedef union __attribute__((aligned(128))) tensormap_descriptor_t {
     uint32_t tensorDataType; // [112-115]
     uint32_t interleave;     // [116-119]
     uint32_t swizzle;        // [120-123]
-    uint32_t oobFill;        // [124-127]
+    uint32_t oobFill;        // [124-127]; bit 0 = OOB fill, bit 1 =
+                             // alloc_class_large (PTX 9.5), bits 2-3 zero
   } fields;
 
   // Helpers

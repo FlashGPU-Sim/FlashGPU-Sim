@@ -1738,6 +1738,11 @@ ptx_instruction::ptx_instruction(
       case GATHER4_OPTION:
       case TILE_OPTION:
       case GLOBAL_ADDRESS_OPTION:
+      case QUERY_OPTION:
+      case ALLOC_CLASS_LARGE_OPTION:
+      case ALLOC_SMALL_OPTION:
+      case ALLOC_LARGE_OPTION:
+      case ALLOC_SAME_OPTION:
       case RANK_OPTION:
       case BOX_DIM_OPTION:
       case GLOBAL_DIM_OPTION:
