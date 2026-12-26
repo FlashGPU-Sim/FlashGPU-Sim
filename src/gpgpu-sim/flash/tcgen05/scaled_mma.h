@@ -1,13 +1,21 @@
 #pragma once
 #include "dense_unscaled.h"
 #include "operands.h"
+#include "sparse_mma.h"
 
 namespace flash_gpgpu_sim {
 // Common block-scaled data path. Frontends provide storage ownership/access;
 // the descriptor, packing and arithmetic decisions must agree across PTX/SASS.
 inline bool tcgen05_scaled_descriptor_supported(uint32_t raw, unsigned group,
                                                 bool compact,
-                                                unsigned block_size = 32) {
+                                                unsigned block_size = 32,
+                                                bool sparse = false) {
+  if (sparse) {
+    // Blackwell metadata selector zero; paired sparse scaled MMA is M256 only.
+    if ((raw & 7) != 4 || (group == 2 && ((raw >> 27) & 3) != 2))
+      return false;
+    raw &= ~7u;
+  }
   return compact ? tcgen05_blackwell_fp4_descriptor_supported(raw, group,
                                                               block_size)
                  : block_size == 32 &&
@@ -15,11 +23,18 @@ inline bool tcgen05_scaled_descriptor_supported(uint32_t raw, unsigned group,
 }
 inline tcgen05_mma_descriptor_t
 tcgen05_decode_scaled_descriptor(uint32_t raw, unsigned group, bool compact,
-                                 unsigned block_size = 32) {
-  assert(tcgen05_scaled_descriptor_supported(raw, group, compact, block_size));
-  return compact
-             ? tcgen05_decode_mxf4_mma_descriptor(raw, group, false, block_size)
-             : tcgen05_decode_mxf8f6f4_mma_descriptor(raw, group);
+                                 unsigned block_size = 32,
+                                 bool sparse = false) {
+  assert(tcgen05_scaled_descriptor_supported(raw, group, compact, block_size,
+                                             sparse));
+  auto desc = compact
+                  ? tcgen05_decode_mxf4_mma_descriptor(raw & ~7u, group, false,
+                                                       block_size)
+                  : tcgen05_decode_mxf8f6f4_mma_descriptor(raw & ~7u, group);
+  desc.sparse = sparse;
+  if (sparse)
+    desc.k *= 2;
+  return desc;
 }
 template <typename Read>
 bool tcgen05_gather_scaled(const tcgen05_shared_descriptor_t &sd, unsigned rows,
@@ -65,7 +80,7 @@ inline std::vector<uint32_t> tcgen05_scaled_tmem_compute(
     const std::vector<uint8_t> &b, const std::vector<uint8_t> &sa,
     const std::vector<uint8_t> &sb, const std::vector<uint32_t> &input,
     bool accumulate, bool folded) {
-  const unsigned blocks = desc.k / desc.scale_block_size;
+  const unsigned blocks = desc.k / tcgen05_scale_k_span(desc);
   assert(sb.size() == desc.n * blocks);
   return tcgen05_mma_from_tmem(
       desc, physical, b, input, accumulate, folded, 0,

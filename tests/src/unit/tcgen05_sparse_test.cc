@@ -1,5 +1,6 @@
 #include <gtest/gtest.h>
 #include "gpgpu-sim/flash/tcgen05/sparse_mma.h"
+#include "gpgpu-sim/flash/tcgen05/scaled_mma.h"
 #include "gpgpu-sim/flash/tcgen05/timing_metadata.h"
 using namespace flash_gpgpu_sim;
 
@@ -137,4 +138,46 @@ TEST(Tcgen05SparseWide, Tf32SelectorAndFullReduction) {
   EXPECT_FALSE(tcgen05_expand_sparse_a(
       d, std::vector<uint32_t>(128 * 8, tcgen05_f32_to_bits(2)), {}, meta,
       false, 0, expanded));
+}
+
+TEST(Tcgen05SparseScaled, LegalDescriptorsAndScaleSpans) {
+  const unsigned mixed = (1u << 27) | (4u << 17) | (1u << 23) | (1u << 29) | (3u << 4) | 4;
+  ASSERT_TRUE(tcgen05_scaled_descriptor_supported(mixed, 1, false, 32, true));
+  EXPECT_FALSE(tcgen05_scaled_descriptor_supported(mixed, 1, false));
+  EXPECT_FALSE(tcgen05_scaled_descriptor_supported(mixed, 2, false, 32, true));
+  EXPECT_FALSE(tcgen05_scaled_descriptor_supported(mixed | 1, 1, false, 32, true));
+  EXPECT_FALSE(tcgen05_scaled_descriptor_supported(mixed | (1u << 31), 1, false, 32, true));
+  auto d = tcgen05_decode_scaled_descriptor(mixed, 1, false, 32, true);
+  EXPECT_EQ(d.k, 64u);
+  EXPECT_EQ(d.k / tcgen05_scale_k_span(d), 1u);
+  EXPECT_EQ(d.a_scale_factor_id, 1u);
+  EXPECT_EQ(d.b_scale_factor_id, 3u);
+  const unsigned compact = (2u << 27) | (4u << 17) | (1u << 7) | (1u << 10) | 4;
+  for (unsigned block : {16u, 32u}) {
+    const unsigned raw = compact | (block == 32 ? (1u << 23) | (2u << 29) | (2u << 4) : 0);
+    ASSERT_TRUE(tcgen05_scaled_descriptor_supported(raw, 2, true, block, true));
+    d = tcgen05_decode_scaled_descriptor(raw, 2, true, block, true);
+    EXPECT_EQ(d.k, 128u);
+    EXPECT_EQ(d.k / tcgen05_scale_k_span(d), 64u / block);
+    EXPECT_EQ(tcgen05_metadata(tcgen05_mma_kind::fp4, d, 2).profile, tcgen05_native_profile::unknown);
+    EXPECT_FALSE(tcgen05_scaled_descriptor_supported(raw | (1u << 12), 2, true, block, true));
+  }
+}
+TEST(Tcgen05SparseScaled, CompactV0PairExpansionAndNonunitScales) {
+  auto d = tcgen05_decode_scaled_descriptor((1u << 27) | (1u << 17) | (1u << 7) | (1u << 10) | 4, 1, true, 16, true);
+  std::vector<uint8_t> a(128 * 64, 2), b(8 * 128);
+  for (unsigned c = 0; c < 8; ++c)
+    for (unsigned k = 0; k < 128; ++k) b[c * 128 + k] = (k % 8 < 4 ? 2 : 4);
+  std::vector<std::vector<uint32_t>> metadata(1, std::vector<uint32_t>(256, 0x66666666));
+  std::vector<std::vector<uint8_t>> expanded;
+  ASSERT_TRUE(tcgen05_expand_sparse_a(d, a, {}, metadata, false, 0, expanded, true));
+  for (unsigned k = 0; k < 8; ++k) EXPECT_EQ(expanded[0][k], k >= 2 && k < 6 ? 2u : 0u);
+  std::vector<uint8_t> sa(128 * 4), sb(8 * 4);
+  for (unsigned i = 0; i < sa.size(); ++i) sa[i] = i % 4 == 0 ? 0x38 : 0x40;
+  for (unsigned i = 0; i < sb.size(); ++i) sb[i] = i % 4 == 3 ? 0x30 : 0x38;
+  auto out = tcgen05_scaled_tmem_compute(d, true, expanded, b, sa, sb, {}, false, false);
+  // Every expanded K32 block has 8 ones and 8 twos; scale products1,2,2,1.
+  for (auto word : out) EXPECT_EQ(tcgen05_bits_to_f32(word), 144.0f);
+  metadata[0][0] = 0;
+  EXPECT_FALSE(tcgen05_expand_sparse_a(d, a, {}, metadata, false, 0, expanded, true));
 }

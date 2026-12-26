@@ -34,14 +34,19 @@ static step_result scaled_mma(const instruction &inst, warp_state &state,
       sr.index >= kZeroUniformRegister - 1 ||
       inst.operands[6].kind != operand_kind::kUniformPredicate)
     return unsupported(inst, "unqualified block-scaled MMA operand layout");
-  if (state.read_uniform_register(metadata.index) != 0)
-    return unsupported(inst, "sparse block-scaled metadata is not supported");
   const uint32_t idesc = state.read_uniform_register(dr.index);
-  if (!tcgen05_scaled_descriptor_supported(idesc, group, compact, block_size))
-    return unsupported(inst, "unqualified dense block-scaled descriptor");
-  const auto desc =
-      tcgen05_decode_scaled_descriptor(idesc, group, compact, block_size);
+  const bool sparse = idesc & 4;
+  const uint32_t meta = state.read_uniform_register(metadata.index);
+  if ((!sparse && meta) || (sparse && (meta >> 16)))
+    return unsupported(inst, "unqualified block-scaled metadata address");
+  if (!tcgen05_scaled_descriptor_supported(idesc, group, compact, block_size,
+                                           sparse))
+    return unsupported(inst, "unqualified block-scaled descriptor");
+  const auto desc = tcgen05_decode_scaled_descriptor(idesc, group, compact,
+                                                     block_size, sparse);
   const unsigned m = desc.m, n = desc.n, mma_k = desc.k;
+  const unsigned a_k = sparse ? mma_k / 2 : mma_k;
+  const unsigned scale_blocks = mma_k / tcgen05_scale_k_span(desc);
   tcgen05_shared_descriptor_t ad, bd;
   if ((!tmem_a &&
        !shared_descriptor(read_uniform_register_pair(state, ar.index), ad,
@@ -79,20 +84,24 @@ static step_result scaled_mma(const instruction &inst, warp_state &state,
       if (!tmem[rank]->contains(sfa + (r << 16), (local_m + 31) / 32) ||
           !tmem[rank]->contains(sfb + (r << 16), (n + 31) / 32))
         return unsupported(inst, "scaled MMA scales exceed allocation");
+    if (sparse)
+      for (unsigned r = 0; r < 128; ++r)
+        if (!tmem[rank]->contains(meta + (r << 16), 2))
+          return unsupported(inst, "scaled MMA metadata exceeds allocation");
     if (tmem_a)
       for (unsigned r = 0; r < 128; ++r)
         if (!tmem[rank]->contains(a_address + (r << 16),
-                                  mma_k / (compact ? 8 : 4)))
+                                  a_k / (compact ? 8 : 4)))
           return unsupported(inst, "scaled MMA A exceeds allocation");
   }
   mma_shared_reads shared_reads;
   std::vector<uint8_t> a(m * mma_k), b(n * mma_k);
   auto read_input = [&](const tcgen05_shared_descriptor_t &sd, unsigned rows,
-                        uint8_t format, bool transpose,
+                        unsigned k, uint8_t format, bool transpose,
                         std::vector<uint8_t> &values) {
     shared_reads.begin_operand();
     return tcgen05_gather_scaled(
-        sd, rows, mma_k, group, format, compact, values,
+        sd, rows, k, group, format, compact, values,
         [&](unsigned owner, uint32_t address, void *dst, unsigned bytes) {
           shared_reads.add(address, bytes, owner);
           return memories[owner]->read(memory_space::kShared, address, dst,
@@ -100,19 +109,19 @@ static step_result scaled_mma(const instruction &inst, warp_state &state,
         },
         transpose);
   };
-  if ((!tmem_a && !read_input(ad, m, desc.a_type, desc.transpose_a, a)) ||
-      !read_input(bd, n, desc.b_type, desc.transpose_b, b))
+  if ((!tmem_a && !read_input(ad, m, a_k, desc.a_type, desc.transpose_a, a)) ||
+      !read_input(bd, n, mma_k, desc.b_type, desc.transpose_b, b))
     return unsupported(inst, "scaled MMA inputs outside mapped shared memory");
   std::vector<uint8_t> sa;
   for (unsigned rank = 0; rank < group; ++rank) {
     const auto part = tmem[rank]->memory.read_mxf4_scale_matrix(
-        {0, 0}, sfa, local_m, mma_k / block_size, desc.a_scale_factor_id);
+        {0, 0}, sfa, local_m, scale_blocks, desc.a_scale_factor_id);
     sa.insert(sa.end(), part.begin(), part.end());
   }
   // The existing qualified 2x1SM layout replicates the complete SFB image;
   // it must not concatenate the lower N/2 scales from both replicas.
   const auto sb = tmem[0]->memory.read_mxf4_scale_matrix(
-      {0, 0}, sfb, n, mma_k / block_size, desc.b_scale_factor_id);
+      {0, 0}, sfb, n, scale_blocks, desc.b_scale_factor_id);
 
   const auto &predicate = inst.operands[6];
   const bool accumulate =
@@ -125,15 +134,30 @@ static step_result scaled_mma(const instruction &inst, warp_state &state,
       input.insert(input.end(), part.begin(), part.end());
     }
   std::vector<uint32_t> output;
-  if (tmem_a) {
-    std::vector<std::vector<uint8_t>> physical(group);
-    for (unsigned rank = 0; rank < group; ++rank)
+  if (sparse || tmem_a) {
+    std::vector<std::vector<uint8_t>> physical(tmem_a ? group : 0);
+    for (unsigned rank = 0; tmem_a && rank < group; ++rank)
       physical[rank] = tcgen05_unpack_scaled_a(
           tmem[rank]->memory.read_matrix_words({0, 0}, a_address, 128,
-                                               mma_k / (compact ? 8 : 4)),
+                                               a_k / (compact ? 8 : 4)),
           desc.a_type, compact);
-    output = tcgen05_scaled_tmem_compute(desc, compact, physical, b, sa, sb,
-                                         input, accumulate, folded);
+    auto expanded_desc = desc;
+    if (sparse) {
+      std::vector<std::vector<uint32_t>> metadata_words(group);
+      for (unsigned rank = 0; rank < group; ++rank)
+        metadata_words[rank] =
+            tmem[rank]->memory.read_matrix_words({0, 0}, meta, 128, 2);
+      std::vector<std::vector<uint8_t>> expanded;
+      if (!tcgen05_expand_sparse_a(desc, tmem_a ? std::vector<uint8_t>{} : a,
+                                   physical, metadata_words, folded, 0,
+                                   expanded, compact))
+        return unsupported(inst,
+                           "invalid sparse block-scaled metadata indices");
+      physical = std::move(expanded);
+      expanded_desc.transpose_a = false;
+    }
+    output = tcgen05_scaled_tmem_compute(expanded_desc, compact, physical, b,
+                                         sa, sb, input, accumulate, folded);
   } else {
     output =
         tcgen05_scaled_compute(desc, compact, a, b, sa, sb, input, accumulate);

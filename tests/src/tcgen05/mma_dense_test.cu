@@ -172,8 +172,8 @@ __global__ void dense_patterns(const unsigned char *input, float *output) {
       " [%0],%1,%2,%3,p; }" ::"r"(destination),                              \
       "l"(ad), "l"(bd), "r"(desc)                                            \
       : "memory")
-    if constexpr (Sparse) {
-      static_assert(!WS && !BlockScaled);
+    if constexpr (Sparse && !BlockScaled) {
+      static_assert(!WS);
 #define SPARSE_MMA(KIND, A, C, V) \
       asm volatile( \
           "{ .reg .pred p; mov.pred p,0; " \
@@ -190,6 +190,18 @@ __global__ void dense_patterns(const unsigned char *input, float *output) {
         else { SPARSE_MMA("f8f6f4", "%1", "l", ad); }
       }
 #undef SPARSE_MMA
+    } else if constexpr (BlockScaled && Sparse) {
+#define SPARSE_SCALED_MMA(A, C, V) \
+      asm volatile( \
+        "{ .reg .pred p; mov.pred p,0; " \
+        "tcgen05.mma.sp.cta_group::1.kind::mxf8f6f4.block_scale.block32 [%0]," A \
+        ",%2,[%6],%3,[%4],[%5],p; mov.pred p,1; " \
+        "tcgen05.mma.sp.cta_group::1.kind::mxf8f6f4.block_scale.scale_vec::1X [%0]," A \
+        ",%2,[%6],%3,[%4],[%5],p; }" :: "r"(destination), C(V), "l"(bd), \
+        "r"(desc), "r"(base + 256), "r"(base + 260), "r"(base + 384) : "memory")
+      if constexpr (TmemA) { SPARSE_SCALED_MMA("[%1]", "r", base + 128); }
+      else { SPARSE_SCALED_MMA("%1", "l", ad); }
+#undef SPARSE_SCALED_MMA
     } else if constexpr (BlockScaled) {
 #define SCALED_MMA(A, C, V)                                                 \
   asm volatile(                                                             \
@@ -568,4 +580,15 @@ TEST(Tcgen05SparseHalfMma, Bf16SharedAndTmem) {
 TEST(Tcgen05SparseHalfMma, F16TmemAlignmentAndHalfOutput) {
   check_dense<0, 64, 16, false, true, kUpperDatapaths | kHalfOutput | kSparseSelector1, false, true>();
   check_dense<0, 128, 24, false, true, kTransposeB, false, true>();
+}
+
+TEST(Tcgen05SparseScaledMma, MixedSingleSharedFormatsAndTranspose) {
+  check_dense<2, 128, 8, false, false, 0, true, true>();
+  check_dense<4, 128, 32, false, false, kTransposeA | kTransposeB, true, true>();
+  check_dense<6, 128, 64, false, false, kSwizzle64, true, true>();
+}
+TEST(Tcgen05SparseScaledMma, MixedSingleTmemFormats) {
+  check_dense<3, 128, 16, false, true, 0, true, true>();
+  check_dense<5, 128, 32, false, true, kTransposeB, true, true>();
+  check_dense<6, 128, 64, false, true, kSwizzle64, true, true>();
 }

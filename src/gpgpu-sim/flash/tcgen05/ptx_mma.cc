@@ -68,7 +68,9 @@ unsigned tcgen05_read_scale_input_d(const ptx_instruction *inst,
 static void tcgen05_mma_scaled_ptx(const ptx_instruction *inst,
                                    ptx_thread_info *thread, bool compact) {
   tcgen05_shared_reads shared_reads;
-  assert(inst->get_num_operands() == 7);
+  const bool sparse = tcgen05_has_option(inst, TCGEN05_SP_OPTION);
+  const unsigned descriptor_operand = sparse ? 4 : 3;
+  assert(inst->get_num_operands() == (sparse ? 8 : 7));
   assert(tcgen05_has_option(inst, TCGEN05_BLOCK_SCALE_OPTION));
   unsigned scale_options = 0;
   for (int option : {TCGEN05_BLOCK16_OPTION, TCGEN05_BLOCK32_OPTION,
@@ -92,7 +94,8 @@ static void tcgen05_mma_scaled_ptx(const ptx_instruction *inst,
   const unsigned group = tcgen05_cta_group(inst);
   const auto targets = tcgen05_ptx_targets(inst, thread);
   const auto desc = tcgen05_decode_scaled_descriptor(
-      tcgen05_read_operand(inst, thread, 3).u32, group, compact, block_size);
+      tcgen05_read_operand(inst, thread, descriptor_operand).u32, group,
+      compact, block_size, sparse);
   const unsigned local_m = desc.m / group;
   const bool folded = group == 2 && desc.m == 128;
   auto scope = [&](unsigned rank) {
@@ -102,16 +105,18 @@ static void tcgen05_mma_scaled_ptx(const ptx_instruction *inst,
   auto &manager = thread->get_gpu()->get_tcgen05_tmem_manager();
   const uint32_t destination =
       tcgen05_eval_address(inst->operand_lookup(0), thread);
-  const uint32_t sfa = tcgen05_eval_address(inst->operand_lookup(4), thread);
-  const uint32_t sfb = tcgen05_eval_address(inst->operand_lookup(5), thread);
+  const uint32_t sfa = tcgen05_eval_address(
+      inst->operand_lookup(descriptor_operand + 1), thread);
+  const uint32_t sfb = tcgen05_eval_address(
+      inst->operand_lookup(descriptor_operand + 2), thread);
   assert(!(destination >> 16) && !(sfa >> 16) && !(sfb >> 16));
   const uint32_t aptr =
       tmem_a ? tcgen05_eval_address(inst->operand_lookup(1), thread) : 0;
   assert(tcgen05_mma_tmem_alignment_supported(local_m, folded, destination,
                                               tmem_a, aptr));
   assert(!tmem_a || !desc.transpose_a);
-  const bool accumulate =
-      tcgen05_read_enable_input_d(inst->operand_lookup(6), thread);
+  const bool accumulate = tcgen05_read_enable_input_d(
+      inst->operand_lookup(descriptor_operand + 3), thread);
   auto read_input = [&](unsigned operand, unsigned rows, uint8_t format) {
     shared_reads.begin_operand();
     const bool transpose = operand == 1 ? desc.transpose_a : desc.transpose_b;
@@ -119,7 +124,8 @@ static void tcgen05_mma_scaled_ptx(const ptx_instruction *inst,
         tcgen05_read_u64_operand(inst, thread, operand).u64, transpose);
     std::vector<uint8_t> values;
     const bool ok = tcgen05_gather_scaled(
-        sd, rows, desc.k, group, format, compact, values,
+        sd, rows, sparse && operand == 1 ? desc.k / 2 : desc.k, group, format,
+        compact, values,
         [&](unsigned rank, uint32_t address, void *dst, unsigned bytes) {
           shared_reads.add(address, bytes, rank);
           targets[rank].smem->read(address, bytes, dst);
@@ -136,7 +142,8 @@ static void tcgen05_mma_scaled_ptx(const ptx_instruction *inst,
   std::vector<uint32_t> input;
   for (unsigned rank = 0; rank < group; ++rank) {
     const auto sp = manager.read_mxf4_scale_matrix(
-        scope(rank), sfa, local_m, desc.k / block_size, desc.a_scale_factor_id);
+        scope(rank), sfa, local_m, desc.k / tcgen05_scale_k_span(desc),
+        desc.a_scale_factor_id);
     sa.insert(sa.end(), sp.begin(), sp.end());
     if (accumulate) {
       const auto dp = manager.read_accumulator(scope(rank), destination,
@@ -146,17 +153,34 @@ static void tcgen05_mma_scaled_ptx(const ptx_instruction *inst,
   }
   // SFB is a replicated full-N image, not a concatenation of two N/2 prefixes.
   const auto sb = manager.read_mxf4_scale_matrix(
-      scope(0), sfb, desc.n, desc.k / block_size, desc.b_scale_factor_id);
+      scope(0), sfb, desc.n, desc.k / tcgen05_scale_k_span(desc),
+      desc.b_scale_factor_id);
   std::vector<uint32_t> output;
-  if (tmem_a) {
-    std::vector<std::vector<uint8_t>> physical(group);
-    for (unsigned rank = 0; rank < group; ++rank)
+  if (sparse || tmem_a) {
+    std::vector<std::vector<uint8_t>> physical(tmem_a ? group : 0);
+    const unsigned a_k = sparse ? desc.k / 2 : desc.k;
+    for (unsigned rank = 0; tmem_a && rank < group; ++rank)
       physical[rank] = tcgen05_unpack_scaled_a(
           manager.read_matrix_words(scope(rank), aptr, 128,
-                                    desc.k / (compact ? 8 : 4)),
+                                    a_k / (compact ? 8 : 4)),
           desc.a_type, compact);
-    output = tcgen05_scaled_tmem_compute(desc, compact, physical, b, sa, sb,
-                                         input, accumulate, folded);
+    auto expanded_desc = desc;
+    if (sparse) {
+      const uint32_t meta =
+          tcgen05_eval_address(inst->operand_lookup(3), thread);
+      assert(!(meta >> 16));
+      std::vector<std::vector<uint32_t>> metadata(group);
+      for (unsigned rank = 0; rank < group; ++rank)
+        metadata[rank] = manager.read_matrix_words(scope(rank), meta, 128, 2);
+      std::vector<std::vector<uint8_t>> expanded;
+      const bool valid = tcgen05_expand_sparse_a(desc, a, physical, metadata,
+                                                 folded, 0, expanded, compact);
+      assert(valid && "Invalid sparse block-scaled MMA metadata indices");
+      physical = std::move(expanded);
+      expanded_desc.transpose_a = false;
+    }
+    output = tcgen05_scaled_tmem_compute(expanded_desc, compact, physical, b,
+                                         sa, sb, input, accumulate, folded);
   } else {
     output =
         tcgen05_scaled_compute(desc, compact, a, b, sa, sb, input, accumulate);
@@ -169,7 +193,7 @@ static void tcgen05_mma_scaled_ptx(const ptx_instruction *inst,
         folded);
   }
   inst_t::tcgen05_dyn_info_t timing;
-  timing.mma_work = 2ull * desc.m * desc.n * desc.k;
+  timing.mma_work = 2ull * desc.m * desc.n * desc.k / (sparse ? 2 : 1);
   timing.mma = tcgen05_metadata(compact ? tcgen05_mma_kind::fp4
                                         : tcgen05_mma_kind::mixed,
                                 desc, group, tmem_a);
@@ -183,8 +207,12 @@ void handle_tcgen05_mma_inst(const ptx_instruction *pI,
   assert(pI->get_num_operands() >= 5);
   const bool ws = tcgen05_has_option(pI, TCGEN05_WS_OPTION);
   if (tcgen05_has_option(pI, TCGEN05_SP_OPTION)) {
-    assert(!ws && !tcgen05_has_option(pI, TCGEN05_BLOCK_SCALE_OPTION));
-    tcgen05_mma_unscaled_ptx(pI, thread);
+    assert(!ws && "Sparse WS has a separate collector/layout contract");
+    if (tcgen05_has_option(pI, TCGEN05_BLOCK_SCALE_OPTION))
+      tcgen05_mma_scaled_ptx(
+          pI, thread, !tcgen05_has_option(pI, TCGEN05_KIND_MXF8F6F4_OPTION));
+    else
+      tcgen05_mma_unscaled_ptx(pI, thread);
     return;
   }
   const auto collector = ws_collector_control(pI);

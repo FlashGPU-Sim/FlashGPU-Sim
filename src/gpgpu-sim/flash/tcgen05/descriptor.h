@@ -61,6 +61,12 @@ struct tcgen05_mma_descriptor_t {
   uint32_t k;
 };
 
+// Sparse scale-vector names count compressed A elements. Each factor covers
+// twice as many elements along the expanded reduction axis, for both A and B.
+inline unsigned tcgen05_scale_k_span(const tcgen05_mma_descriptor_t &d) {
+  return d.scale_block_size * (d.sparse ? 2 : 1);
+}
+
 struct tcgen05_mxf8f6f4_shared_location_t {
   uint32_t byte_offset;
   uint8_t bit_offset;

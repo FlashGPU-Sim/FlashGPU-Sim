@@ -243,6 +243,9 @@ std::vector<uint32_t> tcgen05_mma_mxf4_compute_words(
          "Unsupported FP4 scale format");
   assert((scale_vector_size == 32 || scale_vector_size == 16) &&
          "Compact FP4 requires block16 or block32 scales");
+  // The API retains the encoded block size; sparse arithmetic is evaluated
+  // after expansion, where each scale spans twice that reduction interval.
+  scale_vector_size *= desc.sparse ? 2 : 1;
   const auto scale_to_f32 = desc.scale_format == TCGEN05_SCALE_FORMAT_UE4M3
                                 ? tcgen05_ue4m3_to_f32
                                 : tcgen05_ue8m0_to_f32;
@@ -300,7 +303,8 @@ mixed_mma_scalar(const tcgen05_mma_descriptor_t &desc,
          "TCGen05 MXF8F6F4 requires UE8M0 scale factors");
   assert((desc.k == 32 || desc.k == 64) &&
          "Dense TCGen05 MXF8F6F4 requires K32 or K64");
-  const uint32_t scale_blocks = desc.k / 32;
+  const uint32_t scale_span = tcgen05_scale_k_span(desc);
+  const uint32_t scale_blocks = desc.k / scale_span;
   assert(a.size() == desc.m * desc.k &&
          "TCGen05 MXF8F6F4 A matrix size does not match descriptor");
   assert(b.size() == desc.n * desc.k &&
@@ -323,7 +327,8 @@ mixed_mma_scalar(const tcgen05_mma_descriptor_t &desc,
             tcgen05_ue8m0_to_f32(scale_a[row * scale_blocks + block]);
         const float b_scale =
             tcgen05_ue8m0_to_f32(scale_b[col * scale_blocks + block]);
-        for (uint32_t k = block * 32; k < (block + 1) * 32; ++k) {
+        for (uint32_t k = block * scale_span; k < (block + 1) * scale_span;
+             ++k) {
           // Extracted logical values occupy one byte each, independently of
           // native padded K32 or compact K64 shared-memory storage.
           uint32_t a_index =
@@ -357,7 +362,8 @@ std::vector<uint32_t> tcgen05_mma_mxf8f6f4_compute_words(
          "TCGen05 MXF8F6F4 requires UE8M0 scale factors");
   assert((desc.k == 32 || desc.k == 64) &&
          "Dense TCGen05 MXF8F6F4 requires K32 or K64");
-  const uint32_t scale_blocks = desc.k / 32;
+  const uint32_t scale_span = tcgen05_scale_k_span(desc);
+  const uint32_t scale_blocks = desc.k / scale_span;
   assert(a.size() == desc.m * desc.k &&
          "TCGen05 MXF8F6F4 A matrix size does not match descriptor");
   assert(b.size() == desc.n * desc.k &&
@@ -382,7 +388,8 @@ std::vector<uint32_t> tcgen05_mma_mxf8f6f4_compute_words(
       for (uint32_t block = 0; block < scale_blocks; ++block) {
         const float scale =
             tcgen05_ue8m0_to_f32(scales[row * scale_blocks + block]);
-        for (uint32_t k = block * 32; k < (block + 1) * 32; ++k) {
+        for (uint32_t k = block * scale_span; k < (block + 1) * scale_span;
+             ++k) {
           const uint32_t index = transpose ? k * rows + row : row * desc.k + k;
           float value = tcgen05_mxf8f6f4_to_f32(values[index], type);
           if (negate)

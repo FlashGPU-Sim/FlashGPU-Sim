@@ -67,14 +67,18 @@ bool tcgen05_expand_sparse_a(const tcgen05_mma_descriptor_t &d,
                              const std::vector<std::vector<T>> &tmem_a,
                              const std::vector<std::vector<uint32_t>> &metadata,
                              bool folded, unsigned origin,
-                             std::vector<std::vector<T>> &expanded) {
+                             std::vector<std::vector<T>> &expanded,
+                             bool compact_fp4 = false) {
   const unsigned group = metadata.size();
   constexpr bool bytes = std::is_same_v<T, uint8_t>;
   constexpr bool tf32 = std::is_same_v<T, uint32_t>;
-  constexpr unsigned elements = tf32 ? 1 : 2, chunk_width = tf32 ? 2 : 4;
+  assert(!compact_fp4 || bytes);
+  const unsigned pair_size = compact_fp4 ? 2 : 1;
+  const unsigned elements = (tf32 ? 1 : 2) * pair_size;
+  const unsigned chunk_width = (tf32 ? 2 : 4) * pair_size;
   const unsigned packed_k = d.k / 2, chunks = d.k / chunk_width;
   assert(d.sparse && (group == 1 || group == 2));
-  assert(d.k == (bytes ? 64u : tf32 ? 16u : 32u));
+  assert(d.k == (compact_fp4 ? 128u : bytes ? 64u : tf32 ? 16u : 32u));
   const unsigned local_m = d.m / group;
   assert((tmem_a.empty() && shared_a.size() == d.m * packed_k) ||
          tmem_a.size() == group);
@@ -117,7 +121,9 @@ bool tcgen05_expand_sparse_a(const tcgen05_mma_descriptor_t &d,
                     : tmem_a[rank][physical * packed_k + compressed_k];
             expanded[rank][physical * d.k + chunk * chunk_width +
                            (tf32 ? unsigned(indices == 14)
-                                 : ((indices >> (element * 2)) & 3))] = value;
+                                 : ((indices >> (element / pair_size * 2)) &
+                                    3) * pair_size +
+                                       element % pair_size)] = value;
           }
         }
       }

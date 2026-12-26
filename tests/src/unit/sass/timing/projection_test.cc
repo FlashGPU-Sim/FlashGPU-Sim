@@ -1435,9 +1435,12 @@ TEST(SassTimingProjectionTest, TcgenMmaReadsAllDescriptorAndScaleRegisters) {
 
 TEST(SassTimingProjectionTest, SparseMmaReadsMetadataAddress) {
   for (const char *op : {"UTCHMMA", "UTCHMMA.2CTA", "UTCQMMA", "UTCQMMA.2CTA",
-                         "UTCIMMA", "UTCIMMA.2CTA"}) {
+                         "UTCIMMA", "UTCIMMA.2CTA", "UTCOMMA", "UTCOMMA.2CTA",
+                         "UTCOMMA.4X", "UTCOMMA.2CTA.4X"}) {
+    const bool compact = std::string(op).find("UTCOMMA") == 0;
     const timing_instruction inst(official_instruction(
-        0, op, "gdesc[UR2],gdesc[UR4],tmem[UR6],tmem[UR12],idesc[UR8],UP0"));
+        0, op, std::string("gdesc[UR2],gdesc[UR4],tmem[UR6],tmem[UR12],idesc[UR8],") +
+                   (compact ? "tmem[UR20],UP0" : "UP0")));
     std::vector<unsigned> sources;
     for (unsigned i = 0; i < inst.incount; ++i)
       sources.push_back(inst.arch_reg.src[i]);
@@ -1445,6 +1448,9 @@ TEST(SassTimingProjectionTest, SparseMmaReadsMetadataAddress) {
       EXPECT_NE(std::find(sources.begin(), sources.end(), 257u + reg),
                 sources.end())
           << op << ':' << reg;
+    if (compact)
+      for (unsigned reg : {20u, 21u})
+        EXPECT_NE(std::find(sources.begin(), sources.end(), 257u + reg), sources.end());
     EXPECT_EQ(inst.tcgen05_info.operation, inst_t::tcgen05_static_info_t::MMA);
   }
 }
