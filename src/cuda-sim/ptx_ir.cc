@@ -1170,6 +1170,10 @@ unsigned type_info_key::type_decode(int type, size_t &size, int &basic_type) {
       size = 32;  // Two f16 values packed in 32 bits
       basic_type = -1;
       return 17;  // Use 17 to avoid conflict with PRED_TYPE (11) and other types
+    case BF16X2_TYPE:
+      size = 32;  // Two bf16 values packed in 32 bits
+      basic_type = -1;
+      return 24;
     case F32X2_TYPE:
       size = 64;  // two f32 values packed in 64 bits
       basic_type = -1;
@@ -1330,7 +1334,8 @@ static std::list<operand_info> check_operands(
       (opcode == FMA_OP) ||
       (opcode == WGMMA_MMA_ASYNC_OP) ||
       (opcode == WGMMA_MMA_ASYNC_SP_OP) ||
-      (opcode == DP4A_OP) || (opcode == VMIN_OP) || (opcode == VMAX_OP)) {
+      (opcode == DP4A_OP) || (opcode == DP2A_OP) || (opcode == VMIN_OP) ||
+      (opcode == VMAX_OP)) {
     // just make sure these do not have have const operands...
     if (!g_warn_literal_operands_two_type_inst) {
       std::list<operand_info>::const_iterator o;
@@ -1690,6 +1695,23 @@ ptx_instruction::ptx_instruction(
         break;
       case ABS_OPTION:
         m_abs = true;
+        break;
+      case NAN_PROP_OPTION:
+      case XORSIGN_OPTION:
+      case FINITE_OPTION:
+      case INFINITE_OPTION:
+      case NUMBER_OPTION:
+      case NOTANUMBER_OPTION:
+      case NORMAL_OPTION:
+      case SUBNORMAL_OPTION:
+      case FRACTIONAL_OPTION:
+      case RANGE_OPTION:
+      case CVT_OPTION:
+      case EVICT_LAST_OPTION:
+      case EVICT_NORMAL_OPTION:
+      case EVICT_FIRST_OPTION:
+      case EVICT_UNCHANGED_OPTION:
+        // Interpreted from get_options() by the executing instruction.
         break;
       case NEG_OPTION:
         m_neg = true;

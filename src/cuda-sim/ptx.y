@@ -106,6 +106,7 @@ class ptx_recognizer;
 %token  F16_TYPE
 %token  F16X2_TYPE
 %token  BF16_TYPE
+%token  BF16X2_TYPE
 %token  TF32_TYPE
 %token  E4M3_TYPE
 %token  E5M2_TYPE
@@ -227,6 +228,21 @@ class ptx_recognizer;
 %token  SC_OPTION
 %token  EXIT_OPTION
 %token  ABS_OPTION
+%token  NAN_PROP_OPTION
+%token  XORSIGN_OPTION
+%token  FINITE_OPTION
+%token  INFINITE_OPTION
+%token  NUMBER_OPTION
+%token  NOTANUMBER_OPTION
+%token  NORMAL_OPTION
+%token  SUBNORMAL_OPTION
+%token  FRACTIONAL_OPTION
+%token  RANGE_OPTION
+%token  CVT_OPTION
+%token  EVICT_LAST_OPTION
+%token  EVICT_NORMAL_OPTION
+%token  EVICT_FIRST_OPTION
+%token  EVICT_UNCHANGED_OPTION
 %token  TO_OPTION
 %token  CA_OPTION;
 %token  CG_OPTION;
@@ -551,6 +567,7 @@ scalar_type: S8_TYPE { recognizer->add_scalar_type_spec( S8_TYPE ); }
 	| F16_TYPE   { recognizer->add_scalar_type_spec( F16_TYPE ); }
 	| F16X2_TYPE { recognizer->add_scalar_type_spec( F16X2_TYPE ); }
 	| BF16_TYPE  { recognizer->add_scalar_type_spec( BF16_TYPE ); }
+	| BF16X2_TYPE  { recognizer->add_scalar_type_spec( BF16X2_TYPE ); }
 	| TF32_TYPE  { recognizer->add_scalar_type_spec( TF32_TYPE ); }
 	| E4M3_TYPE  { recognizer->add_scalar_type_spec( E4M3_TYPE ); }
 	| E5M2_TYPE  { recognizer->add_scalar_type_spec( E5M2_TYPE ); }
@@ -682,6 +699,21 @@ option: type_spec
 	| FULL_OPTION { recognizer->add_option(FULL_OPTION); }
 	| EXIT_OPTION { recognizer->add_option(EXIT_OPTION); }
 	| ABS_OPTION { recognizer->add_option(ABS_OPTION); }
+	| NAN_PROP_OPTION { recognizer->add_option(NAN_PROP_OPTION); }
+	| XORSIGN_OPTION { recognizer->add_option(XORSIGN_OPTION); }
+	| FINITE_OPTION { recognizer->add_option(FINITE_OPTION); }
+	| INFINITE_OPTION { recognizer->add_option(INFINITE_OPTION); }
+	| NUMBER_OPTION { recognizer->add_option(NUMBER_OPTION); }
+	| NOTANUMBER_OPTION { recognizer->add_option(NOTANUMBER_OPTION); }
+	| NORMAL_OPTION { recognizer->add_option(NORMAL_OPTION); }
+	| SUBNORMAL_OPTION { recognizer->add_option(SUBNORMAL_OPTION); }
+	| FRACTIONAL_OPTION { recognizer->add_option(FRACTIONAL_OPTION); }
+	| RANGE_OPTION { recognizer->add_option(RANGE_OPTION); }
+	| CVT_OPTION { recognizer->add_option(CVT_OPTION); }
+	| EVICT_LAST_OPTION { recognizer->add_option(EVICT_LAST_OPTION); }
+	| EVICT_NORMAL_OPTION { recognizer->add_option(EVICT_NORMAL_OPTION); }
+	| EVICT_FIRST_OPTION { recognizer->add_option(EVICT_FIRST_OPTION); }
+	| EVICT_UNCHANGED_OPTION { recognizer->add_option(EVICT_UNCHANGED_OPTION); }
 	| atomic_operation_spec ;
 	| TO_OPTION { recognizer->add_option(TO_OPTION); }
 	| HALF_OPTION { recognizer->add_option(HALF_OPTION); }

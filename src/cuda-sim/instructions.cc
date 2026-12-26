@@ -2142,10 +2142,14 @@ void bfi_impl(const ptx_instruction *pI, ptx_thread_info *thread) {
   data = src2_data;
   unsigned pos = src3_data.u32 & 0xFF;
   unsigned len = src4_data.u32 & 0xFF;
+  // Operate on the full register width: the previous u32-only loop broke
+  // bfi.b64 field insertions at or above bit 32 (e.g. the bfi chains nvcc
+  // emits to assemble a 64-bit value from byte loads).
   for (i = 0; i < len && pos + i < max; i++) {
-    data.u32 = (~((0x00000001) << (pos + i))) & data.u32;
-    data.u32 = data.u32 | ((src1_data.u32 & ((0x00000001) << (i))) << (pos));
+    data.u64 = (~(1ULL << (pos + i))) & data.u64;
+    data.u64 = data.u64 | (((src1_data.u64 >> i) & 1ULL) << (pos + i));
   }
+  if (max == 32) data.u64 &= 0xffffffffULL;
   thread->set_operand_value(dst, data, i_type, thread, pI);
 }
 void bfind_impl(const ptx_instruction *pI, ptx_thread_info *thread) {
@@ -4778,65 +4782,274 @@ bool isNaN(float x) { return std::isnan(x); }
 
 bool isNaN(double x) { return std::isnan(x); }
 
-static ptx_reg_t minmax_f32_pair(ptx_reg_t a, ptx_reg_t b, bool maximum) {
-  // PTX orders +0 above -0, independently of operand order.
-  if (a.f32 == 0.0f && b.f32 == 0.0f) {
-    a.u32 = maximum ? (a.u32 & b.u32) : (a.u32 | b.u32);
-  } else {
-    a.f32 = maximum ? (MY_MAX_F(a.f32, b.f32))
-                    : (MY_MIN_F(a.f32, b.f32));
+// PTX floating-point min/max modifiers (.ftz/.NaN/.xorsign.abs) are defined
+// for f32, f16/f16x2 and bf16/bf16x2; plain f64 has no modifiers in the
+// PTX ISA. The helpers below apply the same rules to every floating type
+// they are handed, so a modifier on f64 (or .abs without .xorsign in the
+// two-input form, which ptxas also rejects) still executes with the
+// documented meaning instead of being silently ignored.
+//
+// Rules (PTX ISA, min/max):
+//  - .ftz flushes subnormal inputs to sign-preserving zero.
+//  - .xorsign considers the input sign bits before .abs is applied; the
+//    result sign is the XOR of the input signs, unless the result is NaN.
+//  - .abs compares magnitudes.
+//  - With .NaN, any NaN input yields the canonical NaN. Without .NaN, a
+//    single NaN input yields the other operand; two NaN inputs yield the
+//    canonical NaN.
+//  - +0.0 orders above -0.0 regardless of operand order.
+struct minmax_modifiers {
+  bool nan;
+  bool abs;
+  bool xorsign;
+  bool ftz;
+};
+
+static minmax_modifiers get_minmax_modifiers(const ptx_instruction *pI) {
+  minmax_modifiers mods = {false, false, false, false};
+  for (int option : pI->get_options()) {
+    if (option == NAN_PROP_OPTION) mods.nan = true;
+    if (option == ABS_OPTION) mods.abs = true;
+    if (option == XORSIGN_OPTION) mods.xorsign = true;
+    if (option == FTZ_OPTION) mods.ftz = true;
   }
-  return a;
+  return mods;
 }
 
-void max_impl(const ptx_instruction *pI, ptx_thread_info *thread) {
-  ptx_reg_t a, b, d;
+// Generic bit-level min/max for one IEEE-style lane. `exp_bits`/`mant_bits`
+// describe the format; the value is compared through `as_float`, which must
+// map the (sign-cleared) lane bits to a float with the same ordering.
+// Canonical NaN is the all-ones exponent/mantissa pattern with clear sign
+// (0x7fffffff f32, 0x7fffffffffffffff f64, 0x7fff f16/bf16), matching
+// hardware FMNMX/HMNMX NaN results.
+template <typename Bits, typename AsFloat>
+static Bits minmax_lane(Bits a, Bits b, bool maximum,
+                        const minmax_modifiers &mods, unsigned exp_bits,
+                        unsigned mant_bits, AsFloat as_float) {
+  const unsigned sign_shift = exp_bits + mant_bits;
+  const Bits sign_bit = Bits(1) << sign_shift;
+  const Bits exp_mask = ((Bits(1) << exp_bits) - 1) << mant_bits;
+  const Bits mant_mask = (Bits(1) << mant_bits) - 1;
+  const Bits canonical_nan = exp_mask | mant_mask;
+
+  if (mods.ftz) {
+    if ((a & exp_mask) == 0 && (a & mant_mask) != 0) a &= sign_bit;
+    if ((b & exp_mask) == 0 && (b & mant_mask) != 0) b &= sign_bit;
+  }
+  const bool xorsign = ((a & sign_bit) != 0) != ((b & sign_bit) != 0);
+  if (mods.abs) {
+    a &= ~sign_bit;
+    b &= ~sign_bit;
+  }
+  const bool a_nan = (a & exp_mask) == exp_mask && (a & mant_mask) != 0;
+  const bool b_nan = (b & exp_mask) == exp_mask && (b & mant_mask) != 0;
+  if ((a_nan && b_nan) || (mods.nan && (a_nan || b_nan)))
+    return canonical_nan;
+
+  Bits result;
+  if (a_nan) {
+    result = b;
+  } else if (b_nan) {
+    result = a;
+  } else if ((a & ~sign_bit) == 0 && (b & ~sign_bit) == 0) {
+    // Both zeros: +0 is the maximum, -0 the minimum, in either order.
+    // .abs has already cleared both signs; .xorsign is applied below.
+    result = maximum ? (a & b & sign_bit) : ((a | b) & sign_bit);
+  } else {
+    const float fa = as_float(a & ~sign_bit);
+    const float fb = as_float(b & ~sign_bit);
+    bool pick_a;
+    if (fa != fb) {
+      // Magnitudes differ, but without .abs the signs still decide the
+      // ordering of two negative (or mixed-sign) values.
+      const float va = (a & sign_bit) ? -fa : fa;
+      const float vb = (b & sign_bit) ? -fb : fb;
+      pick_a = maximum ? (va > vb) : (va < vb);
+    } else if ((a & sign_bit) != (b & sign_bit)) {
+      // Equal magnitudes, opposite signs (non-zero): the positive operand
+      // is the maximum, the negative operand the minimum.
+      pick_a = maximum ? ((a & sign_bit) == 0) : ((a & sign_bit) != 0);
+    } else {
+      pick_a = true;  // Identical values.
+    }
+    result = pick_a ? a : b;
+  }
+  if (mods.xorsign) {
+    result = (result & ~sign_bit) | (xorsign ? sign_bit : Bits(0));
+  }
+  return result;
+}
+
+static uint32_t minmax_f32_bits(uint32_t a, uint32_t b, bool maximum,
+                                const minmax_modifiers &mods) {
+  return minmax_lane<uint32_t>(
+      a, b, maximum, mods, 8, 23,
+      [](uint32_t bits) { return f32_from_bits(bits); });
+}
+
+static uint64_t minmax_f64_bits(uint64_t a, uint64_t b, bool maximum,
+                                const minmax_modifiers &mods) {
+  // Compare through double, not float: distinct f64 magnitudes can round
+  // to the same f32. The lane template compares via float, so order the
+  // sign-cleared bit patterns directly instead (IEEE bit patterns with the
+  // sign cleared order identically to their magnitudes).
+  const uint64_t sign_bit = 1ULL << 63;
+  const uint64_t exp_mask = 0x7ffULL << 52;
+  const uint64_t mant_mask = (1ULL << 52) - 1;
+  if (mods.ftz) {
+    if ((a & exp_mask) == 0 && (a & mant_mask) != 0) a &= sign_bit;
+    if ((b & exp_mask) == 0 && (b & mant_mask) != 0) b &= sign_bit;
+  }
+  const bool xorsign = ((a & sign_bit) != 0) != ((b & sign_bit) != 0);
+  if (mods.abs) {
+    a &= ~sign_bit;
+    b &= ~sign_bit;
+  }
+  const bool a_nan = (a & exp_mask) == exp_mask && (a & mant_mask) != 0;
+  const bool b_nan = (b & exp_mask) == exp_mask && (b & mant_mask) != 0;
+  if (mods.nan && (a_nan || b_nan)) return exp_mask | mant_mask;
+  // Plain min/max.f64 has no .NaN modifier and the PTX ISA does not pin
+  // down the NaN payload when both inputs are NaN; hardware DMNMX returns
+  // the second operand unchanged, so match it instead of canonicalizing
+  // (f32/f16/bf16 lanes do canonicalize, verified on hardware).
+  if (a_nan && b_nan) return b;
+  uint64_t result;
+  if (a_nan) {
+    result = b;
+  } else if (b_nan) {
+    result = a;
+  } else if ((a & ~sign_bit) == 0 && (b & ~sign_bit) == 0) {
+    result = maximum ? (a & b & sign_bit) : ((a | b) & sign_bit);
+  } else {
+    // Total order key: flip the sign bit for positives, invert negatives.
+    const uint64_t ka = (a & sign_bit) ? ~a : (a | sign_bit);
+    const uint64_t kb = (b & sign_bit) ? ~b : (b | sign_bit);
+    result = (maximum ? (ka > kb) : (ka < kb)) ? a : b;
+  }
+  if (mods.xorsign)
+    result = (result & ~sign_bit) | (xorsign ? sign_bit : 0ULL);
+  return result;
+}
+
+static uint16_t minmax_f16_bits(uint16_t a, uint16_t b, bool maximum,
+                                const minmax_modifiers &mods) {
+  return minmax_lane<uint16_t>(a, b, maximum, mods, 5, 10, [](uint16_t bits) {
+    return f32_from_f16_bits(bits);
+  });
+}
+
+static uint16_t minmax_bf16_bits(uint16_t a, uint16_t b, bool maximum,
+                                 const minmax_modifiers &mods) {
+  return minmax_lane<uint16_t>(a, b, maximum, mods, 8, 7, [](uint16_t bits) {
+    return f32_from_bits(static_cast<uint32_t>(bits) << 16);
+  });
+}
+
+static void minmax_impl(const ptx_instruction *pI, ptx_thread_info *thread,
+                        bool maximum) {
   const operand_info &dst = pI->dst();
-  const operand_info &src1 = pI->src1();
-  const operand_info &src2 = pI->src2();
+  const unsigned i_type = pI->get_type();
+  const unsigned num_operands = pI->get_num_operands();
+  assert(num_operands == 3 || num_operands == 4);
+  minmax_modifiers mods = get_minmax_modifiers(pI);
+  // .xorsign is defined only for the two-input form; with a third input
+  // the PTX semantics ignore it.
+  if (num_operands == 4) mods.xorsign = false;
 
-  unsigned i_type = pI->get_type();
-  a = thread->get_operand_value(src1, dst, i_type, thread, 1);
-  b = thread->get_operand_value(src2, dst, i_type, thread, 1);
+  ptx_reg_t a = thread->get_operand_value(pI->src1(), dst, i_type, thread, 1);
+  ptx_reg_t b = thread->get_operand_value(pI->src2(), dst, i_type, thread, 1);
+  ptx_reg_t c = b;
+  if (num_operands == 4)
+    c = thread->get_operand_value(pI->src3(), dst, i_type, thread, 1);
 
+  ptx_reg_t d;
+  d.u64 = 0;
   switch (i_type) {
     case U16_TYPE:
-      d.u16 = MY_MAX_I(a.u16, b.u16);
+      d.u16 = maximum ? MY_MAX_I(a.u16, b.u16) : MY_MIN_I(a.u16, b.u16);
       break;
     case U32_TYPE:
-      d.u32 = MY_MAX_I(a.u32, b.u32);
+      d.u32 = maximum ? MY_MAX_I(a.u32, b.u32) : MY_MIN_I(a.u32, b.u32);
       break;
     case U64_TYPE:
-      d.u64 = MY_MAX_I(a.u64, b.u64);
+      d.u64 = maximum ? MY_MAX_I(a.u64, b.u64) : MY_MIN_I(a.u64, b.u64);
       break;
     case S16_TYPE:
-      d.s16 = MY_MAX_I(a.s16, b.s16);
+      d.s16 = maximum ? MY_MAX_I(a.s16, b.s16) : MY_MIN_I(a.s16, b.s16);
       break;
     case S32_TYPE:
-      d.s32 = MY_MAX_I(a.s32, b.s32);
+      d.s32 = maximum ? MY_MAX_I(a.s32, b.s32) : MY_MIN_I(a.s32, b.s32);
       break;
     case S64_TYPE:
-      d.s64 = MY_MAX_I(a.s64, b.s64);
+      d.s64 = maximum ? MY_MAX_I(a.s64, b.s64) : MY_MIN_I(a.s64, b.s64);
       break;
-    case F32_TYPE:
-      d.f32 = MY_MAX_F(a.f32, b.f32);
-      if (pI->get_num_operands() == 4) {
-        const ptx_reg_t c =
-            thread->get_operand_value(pI->src3(), dst, i_type, thread, 1);
-        d = minmax_f32_pair(minmax_f32_pair(a, b, true), c, true);
+    case F32_TYPE: {
+      uint32_t r = minmax_f32_bits(a.u32, b.u32, maximum, mods);
+      if (num_operands == 4) r = minmax_f32_bits(r, c.u32, maximum, mods);
+      d.u32 = r;
+      break;
+    }
+    case F32X2_TYPE: {
+      uint32_t lo = minmax_f32_bits(static_cast<uint32_t>(a.u64),
+                                    static_cast<uint32_t>(b.u64), maximum,
+                                    mods);
+      uint32_t hi = minmax_f32_bits(static_cast<uint32_t>(a.u64 >> 32),
+                                    static_cast<uint32_t>(b.u64 >> 32),
+                                    maximum, mods);
+      if (num_operands == 4) {
+        lo = minmax_f32_bits(lo, static_cast<uint32_t>(c.u64), maximum, mods);
+        hi = minmax_f32_bits(hi, static_cast<uint32_t>(c.u64 >> 32), maximum,
+                             mods);
       }
+      d.u64 = (static_cast<uint64_t>(hi) << 32) | lo;
       break;
+    }
     case F64_TYPE:
-    case FF64_TYPE:
-      d.f64 = MY_MAX_F(a.f64, b.f64);
+    case FF64_TYPE: {
+      uint64_t r = minmax_f64_bits(a.u64, b.u64, maximum, mods);
+      if (num_operands == 4) r = minmax_f64_bits(r, c.u64, maximum, mods);
+      d.u64 = r;
       break;
+    }
+    case F16_TYPE:
+    case BF16_TYPE: {
+      const bool bf16 = i_type == BF16_TYPE;
+      uint16_t r = bf16 ? minmax_bf16_bits(a.u16, b.u16, maximum, mods)
+                        : minmax_f16_bits(a.u16, b.u16, maximum, mods);
+      if (num_operands == 4)
+        r = bf16 ? minmax_bf16_bits(r, c.u16, maximum, mods)
+                 : minmax_f16_bits(r, c.u16, maximum, mods);
+      d.u16 = r;
+      break;
+    }
+    case F16X2_TYPE:
+    case BF16X2_TYPE: {
+      const bool bf16 = i_type == BF16X2_TYPE;
+      auto lane = [&](uint16_t x, uint16_t y) {
+        return bf16 ? minmax_bf16_bits(x, y, maximum, mods)
+                    : minmax_f16_bits(x, y, maximum, mods);
+      };
+      uint16_t lo = lane(static_cast<uint16_t>(a.u32),
+                         static_cast<uint16_t>(b.u32));
+      uint16_t hi = lane(static_cast<uint16_t>(a.u32 >> 16),
+                         static_cast<uint16_t>(b.u32 >> 16));
+      if (num_operands == 4) {
+        lo = lane(lo, static_cast<uint16_t>(c.u32));
+        hi = lane(hi, static_cast<uint16_t>(c.u32 >> 16));
+      }
+      d.u32 = (static_cast<uint32_t>(hi) << 16) | lo;
+      break;
+    }
     default:
       printf("Execution error: type mismatch with instruction\n");
       assert(0);
       break;
   }
-
   thread->set_operand_value(dst, d, i_type, thread, pI);
+}
+
+void max_impl(const ptx_instruction *pI, ptx_thread_info *thread) {
+  minmax_impl(pI, thread, true);
 }
 
 void membar_impl(const ptx_instruction *pI, ptx_thread_info *thread) {
@@ -4844,53 +5057,297 @@ void membar_impl(const ptx_instruction *pI, ptx_thread_info *thread) {
 }
 
 void min_impl(const ptx_instruction *pI, ptx_thread_info *thread) {
-  ptx_reg_t a, b, d;
+  minmax_impl(pI, thread, false);
+}
+
+// lop3.b32 d, a, b, c, immLut;
+// lop3{.or,.and}.b32 d|p, a, b, c, immLut, q;   (d may be the sink `_`)
+// immLut bit ((a_bit<<2)|(b_bit<<1)|c_bit) is the output bit for that input
+// combination; equivalently immLut = F(0xF0, 0xCC, 0xAA). With a BoolOp,
+// p = (d != 0) BoolOp q.
+void lop3_impl(const ptx_instruction *pI, ptx_thread_info *thread) {
   const operand_info &dst = pI->dst();
-  const operand_info &src1 = pI->src1();
-  const operand_info &src2 = pI->src2();
+  const unsigned num_operands = pI->get_num_operands();
+  assert(pI->get_type() == B32_TYPE);
+  assert(num_operands == 5 || num_operands == 6);
+  const uint32_t a =
+      thread->get_operand_value(pI->src1(), dst, B32_TYPE, thread, 1).u32;
+  const uint32_t b =
+      thread->get_operand_value(pI->src2(), dst, B32_TYPE, thread, 1).u32;
+  const uint32_t c =
+      thread->get_operand_value(pI->src3(), dst, B32_TYPE, thread, 1).u32;
+  assert(pI->src4().is_literal());
+  const uint32_t lut =
+      static_cast<uint32_t>(pI->src4().get_literal_value().u64) & 0xffu;
 
-  unsigned i_type = pI->get_type();
-  a = thread->get_operand_value(src1, dst, i_type, thread, 1);
-  b = thread->get_operand_value(src2, dst, i_type, thread, 1);
-
-  switch (i_type) {
-    case U16_TYPE:
-      d.u16 = MY_MIN_I(a.u16, b.u16);
-      break;
-    case U32_TYPE:
-      d.u32 = MY_MIN_I(a.u32, b.u32);
-      break;
-    case U64_TYPE:
-      d.u64 = MY_MIN_I(a.u64, b.u64);
-      break;
-    case S16_TYPE:
-      d.s16 = MY_MIN_I(a.s16, b.s16);
-      break;
-    case S32_TYPE:
-      d.s32 = MY_MIN_I(a.s32, b.s32);
-      break;
-    case S64_TYPE:
-      d.s64 = MY_MIN_I(a.s64, b.s64);
-      break;
-    case F32_TYPE:
-      d.f32 = MY_MIN_F(a.f32, b.f32);
-      if (pI->get_num_operands() == 4) {
-        const ptx_reg_t c =
-            thread->get_operand_value(pI->src3(), dst, i_type, thread, 1);
-        d = minmax_f32_pair(minmax_f32_pair(a, b, false), c, false);
-      }
-      break;
-    case F64_TYPE:
-    case FF64_TYPE:
-      d.f64 = MY_MIN_F(a.f64, b.f64);
-      break;
-    default:
-      printf("Execution error: type mismatch with instruction\n");
-      assert(0);
-      break;
+  uint32_t d = 0;
+  for (unsigned idx = 0; idx < 8; ++idx) {
+    if ((lut >> idx) & 1u) {
+      d |= ((idx & 4u) ? a : ~a) & ((idx & 2u) ? b : ~b) &
+           ((idx & 1u) ? c : ~c);
+    }
   }
 
-  thread->set_operand_value(dst, d, i_type, thread, pI);
+  if (num_operands == 5) {
+    ptx_reg_t data;
+    data.u64 = d;
+    thread->set_operand_value(dst, data, B32_TYPE, thread, pI);
+    return;
+  }
+
+  bool bool_or = false, bool_and = false;
+  for (int option : pI->get_options()) {
+    if (option == ATOMIC_OR) bool_or = true;
+    if (option == ATOMIC_AND) bool_and = true;
+  }
+  assert(bool_or != bool_and);
+  assert(dst.is_vector() && dst.get_vect_nelem() == 2);
+  bool q_true;
+  if (pI->src5().is_literal()) {
+    q_true = pI->src5().get_literal_value().u64 != 0;
+  } else {
+    const ptx_reg_t q =
+        thread->get_operand_value(pI->src5(), dst, PRED_TYPE, thread, 1);
+    // Predicate registers store 0 for true, 1 for false (ptxplus zero flag).
+    q_true = (!(q.pred & 1u)) != pI->src5().is_neg_pred();
+  }
+  const bool p_true = bool_or ? ((d != 0) || q_true) : ((d != 0) && q_true);
+
+  ptx_reg_t data;
+  data.u64 = d;
+  thread->set_reg(dst.vec_symbol(0), data);  // no-op for the `_` sink
+  data.u64 = 0;
+  data.pred = p_true ? 0 : 1;
+  thread->set_reg(dst.vec_symbol(1), data);
+}
+
+// dp2a{.lo,.hi}.atype.btype d, a, b, c;
+// a holds two 16-bit values, b holds four bytes; .lo selects b bytes 0,1
+// and .hi bytes 2,3. Each lane is sign- or zero-extended per its type and
+// d = c + a0*b0 + a1*b1 (mod 2^32).
+void dp2a_impl(const ptx_instruction *pI, ptx_thread_info *thread) {
+  const operand_info &dst = pI->dst();
+  assert(pI->get_num_operands() == 4);
+  assert(pI->is_lo() != pI->is_hi());
+  const int atype = pI->get_type();
+  const int btype = pI->get_type2();
+  assert(atype == S32_TYPE || atype == U32_TYPE);
+  assert(btype == S32_TYPE || btype == U32_TYPE);
+  const uint32_t a =
+      thread->get_operand_value(pI->src1(), dst, B32_TYPE, thread, 1).u32;
+  const uint32_t b =
+      thread->get_operand_value(pI->src2(), dst, B32_TYPE, thread, 1).u32;
+  const uint32_t c =
+      thread->get_operand_value(pI->src3(), dst, B32_TYPE, thread, 1).u32;
+
+  int64_t va[2], vb[2];
+  for (int i = 0; i < 2; ++i) {
+    const uint32_t half = (a >> (16 * i)) & 0xffffu;
+    va[i] = atype == S32_TYPE
+                ? static_cast<int64_t>(static_cast<int16_t>(half))
+                : static_cast<int64_t>(half);
+    const unsigned byte_index = (pI->is_hi() ? 2 : 0) + i;
+    const uint32_t byte = (b >> (8 * byte_index)) & 0xffu;
+    vb[i] = btype == S32_TYPE
+                ? static_cast<int64_t>(static_cast<int8_t>(byte))
+                : static_cast<int64_t>(byte);
+  }
+  ptx_reg_t data;
+  data.u64 = static_cast<uint32_t>(static_cast<int64_t>(
+      static_cast<int32_t>(c)) + va[0] * vb[0] + va[1] * vb[1]);
+  thread->set_operand_value(dst, data, B32_TYPE, thread, pI);
+}
+
+// bmsk{.clamp,.wrap}.b32 d, a, b;  -- mask of b ones starting at bit a.
+// Semantics transcribed from the PTX ISA so the clamp/wrap overflow cases
+// (a or b >= 32, a+b >= 32, b == 0) match exactly.
+void bmsk_impl(const ptx_instruction *pI, ptx_thread_info *thread) {
+  const operand_info &dst = pI->dst();
+  assert(pI->get_type() == B32_TYPE);
+  assert(pI->get_num_operands() == 3);
+  const uint32_t a =
+      thread->get_operand_value(pI->src1(), dst, B32_TYPE, thread, 1).u32;
+  const uint32_t b =
+      thread->get_operand_value(pI->src2(), dst, B32_TYPE, thread, 1).u32;
+  const bool clamp = pI->clamp_mode() == 1;
+
+  const uint32_t a1 = a & 0x1fu;
+  uint32_t mask0 = ~0u << a1;
+  const uint32_t b1 = b & 0x1fu;
+  const uint32_t sum = a1 + b1;
+  uint32_t mask1 = sum >= 32 ? 0u : (~0u << sum);
+  bool bit_position_overflow = false;
+  bool bit_width_overflow = false;
+  if (clamp) {
+    if (a >= 32) {
+      bit_position_overflow = true;
+      mask0 = 0;
+    }
+    if (b >= 32) bit_width_overflow = true;
+  }
+  if (sum >= 32 || bit_position_overflow || bit_width_overflow) {
+    mask1 = 0;
+  } else if (b1 == 0) {
+    mask1 = ~0u;
+  }
+  ptx_reg_t data;
+  data.u64 = mask0 & ~mask1;
+  thread->set_operand_value(dst, data, B32_TYPE, thread, pI);
+}
+
+// szext{.clamp,.wrap}.{s32,u32} d, a, b;
+// Sign- (.s32) or zero- (.u32) extend the low b bits of a. b == 0 yields 0;
+// .clamp with b >= 32 yields a unchanged, .wrap uses b mod 32.
+void szext_impl(const ptx_instruction *pI, ptx_thread_info *thread) {
+  const operand_info &dst = pI->dst();
+  const unsigned i_type = pI->get_type();
+  assert(i_type == S32_TYPE || i_type == U32_TYPE);
+  assert(pI->get_num_operands() == 3);
+  const uint32_t a =
+      thread->get_operand_value(pI->src1(), dst, B32_TYPE, thread, 1).u32;
+  const uint32_t b =
+      thread->get_operand_value(pI->src2(), dst, B32_TYPE, thread, 1).u32;
+  const bool clamp = pI->clamp_mode() == 1;
+
+  const uint32_t b1 = b & 0x1fu;
+  const bool too_large = b >= 32 && clamp;
+  const uint32_t mask = too_large ? 0u : (~0u << b1);
+  bool sign_bit = false;
+  if (b1 != 0 && !too_large && i_type == S32_TYPE) {
+    sign_bit = ((a >> (b1 - 1)) & 1u) != 0;
+  }
+  ptx_reg_t data;
+  data.u64 = (a & ~mask) | (sign_bit ? mask : 0u);
+  thread->set_operand_value(dst, data, B32_TYPE, thread, pI);
+}
+
+// testp.{finite,infinite,number,notanumber,normal,subnormal}.{f32,f64} p, a;
+// Zero counts as normal (PTX ISA special case).
+void testp_impl(const ptx_instruction *pI, ptx_thread_info *thread) {
+  const operand_info &dst = pI->dst();
+  const unsigned i_type = pI->get_type();
+  assert(pI->get_num_operands() == 2);
+  int op = 0;
+  for (int option : pI->get_options()) {
+    if (option == FINITE_OPTION || option == INFINITE_OPTION ||
+        option == NUMBER_OPTION || option == NOTANUMBER_OPTION ||
+        option == NORMAL_OPTION || option == SUBNORMAL_OPTION) {
+      assert(op == 0);
+      op = option;
+    }
+  }
+  assert(op != 0);
+
+  bool is_zero, is_subnormal, is_infinite, is_nan;
+  if (i_type == F32_TYPE) {
+    const uint32_t bits =
+        thread->get_operand_value(pI->src1(), dst, F32_TYPE, thread, 1).u32;
+    const uint32_t exp = (bits >> 23) & 0xffu;
+    const uint32_t mant = bits & 0x7fffffu;
+    is_zero = exp == 0 && mant == 0;
+    is_subnormal = exp == 0 && mant != 0;
+    is_infinite = exp == 0xffu && mant == 0;
+    is_nan = exp == 0xffu && mant != 0;
+  } else if (i_type == F64_TYPE || i_type == FF64_TYPE) {
+    const uint64_t bits =
+        thread->get_operand_value(pI->src1(), dst, F64_TYPE, thread, 1).u64;
+    const uint64_t exp = (bits >> 52) & 0x7ffULL;
+    const uint64_t mant = bits & ((1ULL << 52) - 1);
+    is_zero = exp == 0 && mant == 0;
+    is_subnormal = exp == 0 && mant != 0;
+    is_infinite = exp == 0x7ffULL && mant == 0;
+    is_nan = exp == 0x7ffULL && mant != 0;
+  } else {
+    printf("Execution error: type mismatch with instruction\n");
+    assert(0);
+    return;
+  }
+
+  bool result;
+  switch (op) {
+    case FINITE_OPTION:
+      result = !is_infinite && !is_nan;
+      break;
+    case INFINITE_OPTION:
+      result = is_infinite;
+      break;
+    case NUMBER_OPTION:
+      result = !is_nan;
+      break;
+    case NOTANUMBER_OPTION:
+      result = is_nan;
+      break;
+    case NORMAL_OPTION:
+      result = is_zero || (!is_subnormal && !is_infinite && !is_nan);
+      break;
+    default:  // SUBNORMAL_OPTION
+      result = is_subnormal;
+      break;
+  }
+  ptx_reg_t data;
+  data.u64 = 0;
+  data.pred = result ? 0 : 1;  // 0 = true in the ptxplus encoding
+  thread->set_operand_value(dst, data, PRED_TYPE, thread, pI);
+}
+
+// nanosleep.u32 a;  -- suspends the thread for roughly a nanoseconds.
+// Functional model: no architectural state changes, so this is a no-op;
+// timing charges the default single-cycle ALU latency rather than the
+// requested sleep duration.
+void nanosleep_impl(const ptx_instruction *pI, ptx_thread_info *thread) {
+  assert(pI->get_type() == U32_TYPE);
+  assert(pI->get_num_operands() == 1);
+}
+
+// createpolicy.{fractional,range,cvt}...b64 policy, ...;
+// The policy is an opaque 64-bit cache-eviction hint consumed by
+// .L2::cache_hint memory operations, which the simulator does not model.
+// Produce a deterministic, non-zero (except .cvt, which passes its opaque
+// access-property through) encoding of the form and operands so distinct
+// policies stay distinguishable in traces and stored values.
+void createpolicy_impl(const ptx_instruction *pI, ptx_thread_info *thread) {
+  const operand_info &dst = pI->dst();
+  assert(pI->get_type() == B64_TYPE);
+  const unsigned num_operands = pI->get_num_operands();
+  assert(num_operands >= 1 && num_operands <= 4);
+
+  bool fractional = false, range = false, cvt = false;
+  uint64_t hash = 0x9e3779b97f4a7c15ULL;
+  auto mix = [&hash](uint64_t value) {
+    hash ^= value + 0x9e3779b97f4a7c15ULL + (hash << 6) + (hash >> 2);
+  };
+  for (int option : pI->get_options()) {
+    if (option == FRACTIONAL_OPTION) fractional = true;
+    if (option == RANGE_OPTION) range = true;
+    if (option == CVT_OPTION) cvt = true;
+    mix(static_cast<uint64_t>(option));
+  }
+  assert((fractional ? 1 : 0) + (range ? 1 : 0) + (cvt ? 1 : 0) == 1);
+
+  ptx_reg_t data;
+  if (cvt) {
+    assert(num_operands == 2);
+    data = thread->get_operand_value(pI->src1(), dst, B64_TYPE, thread, 1);
+    thread->set_operand_value(dst, data, B64_TYPE, thread, pI);
+    return;
+  }
+
+  for (unsigned i = 1; i < num_operands; ++i) {
+    const operand_info &op = pI->operand_lookup(i);
+    if (op.is_memory_operand()) {
+      // Range base address: get_operand_value returns the address itself
+      // for a [reg]/[symbol] operand; it does not dereference it.
+      mix(thread->get_operand_value(op, dst, B64_TYPE, thread, 1).u64);
+    } else if (op.is_literal()) {
+      mix(op.get_literal_value().u64);
+    } else {
+      // Fraction (f32) or size (u32) register: raw bits are enough for an
+      // opaque encoding.
+      mix(thread->get_operand_value(op, dst, B32_TYPE, thread, 1).u32);
+    }
+  }
+  data.u64 = hash | 1ULL;  // never the all-zero "no policy" pattern
+  thread->set_operand_value(dst, data, B64_TYPE, thread, pI);
 }
 
 void mov_impl(const ptx_instruction *pI, ptx_thread_info *thread) {

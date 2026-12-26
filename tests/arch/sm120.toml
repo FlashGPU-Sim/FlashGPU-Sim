@@ -88,6 +88,7 @@ sources = [
   "integration/warp_shuffle_alias_test.cu",
   "integration/cta_reduction_negation_test.cu",
   "integration/float_minmax_three_input_test.cu",
+  "integration/scalar_opcodes_minmax_test.cu",
   "integration/vector_add_test.cu",
   "integration/shared_memory_optin_test.cu",
   "integration/ldst_matrix_test.cu",
