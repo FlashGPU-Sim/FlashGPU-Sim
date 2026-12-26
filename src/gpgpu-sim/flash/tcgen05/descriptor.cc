@@ -76,4 +76,11 @@ tcgen05_mma_descriptor_t tcgen05_decode_f16_mma_descriptor(uint32_t idesc,
   return decoded;
 }
 
+void tcgen05_validate_kind_bf16_descriptor(
+    const tcgen05_mma_descriptor_t &desc) {
+  assert(desc.a_type == TCGEN05_MMA_TYPE_FIELD_ONE &&
+         desc.b_type == TCGEN05_MMA_TYPE_FIELD_ONE &&
+         ".kind::bf16 requires BF16 A and B input types in idesc");
+}
+
 } // namespace flash_gpgpu_sim

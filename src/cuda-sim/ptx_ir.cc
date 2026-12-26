@@ -1775,6 +1775,7 @@ ptx_instruction::ptx_instruction(
       case TCGEN05_CTA_GROUP_1_OPTION:
       case TCGEN05_CTA_GROUP_2_OPTION:
       case TCGEN05_KIND_F16_OPTION:
+      case TCGEN05_KIND_BF16_OPTION:
       case TCGEN05_KIND_TF32_OPTION:
       case TCGEN05_KIND_I8_OPTION:
       case TCGEN05_KIND_F8F6F4_OPTION:

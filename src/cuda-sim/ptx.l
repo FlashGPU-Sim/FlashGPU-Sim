@@ -507,6 +507,7 @@ breakaddr  TC; yylval->int_value = BREAKADDR_OP; return OPCODE;
 \.cta_group::1 TC; return TCGEN05_CTA_GROUP_1_OPTION;
 \.cta_group::2 TC; return TCGEN05_CTA_GROUP_2_OPTION;
 \.kind::f16 TC; return TCGEN05_KIND_F16_OPTION;
+\.kind::bf16 TC; return TCGEN05_KIND_BF16_OPTION;
 \.kind::tf32 TC; return TCGEN05_KIND_TF32_OPTION;
 \.kind::i8 TC; return TCGEN05_KIND_I8_OPTION;
 \.kind::f8f6f4 TC; return TCGEN05_KIND_F8F6F4_OPTION;
