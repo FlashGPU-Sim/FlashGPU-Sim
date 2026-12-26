@@ -43,18 +43,20 @@ int validate_tensor_output(void* d_actual, const char* exe_path, const char* rel
     fclose(fp);
     cudaMemcpy(h_actual, d_actual, size, cudaMemcpyDeviceToHost);
 
-    int is_fp16 = (strstr(dtype, "float16") != NULL || strstr(dtype, "fp16") != NULL);
-    int is_bf16 = (strstr(dtype, "bfloat16") != NULL || strstr(dtype, "bf16") != NULL);
-    int is_fp32 = (strstr(dtype, "float32") != NULL || strstr(dtype, "fp32") != NULL);
-    int is_fp64 = (strstr(dtype, "float64") != NULL || strstr(dtype, "fp64") != NULL);
-    int is_int8 = (strstr(dtype, "int8") != NULL);
-    int is_int16 = (strstr(dtype, "int16") != NULL);
-    int is_int32 = (strstr(dtype, "int32") != NULL);
-    int is_int64 = (strstr(dtype, "int64") != NULL);
-    int is_uint8 = (strstr(dtype, "uint8") != NULL);
-    int is_uint16 = (strstr(dtype, "uint16") != NULL);
-    int is_uint32 = (strstr(dtype, "uint32") != NULL);
-    int is_uint64 = (strstr(dtype, "uint64") != NULL);
+    // Match complete dtype names. Substring matching "float16" also matches
+    // "bfloat16", causing BF16 payloads to be decoded as FP16.
+    int is_fp16 = (strcmp(dtype, "float16") == 0 || strcmp(dtype, "fp16") == 0);
+    int is_bf16 = (strcmp(dtype, "bfloat16") == 0 || strcmp(dtype, "bf16") == 0);
+    int is_fp32 = (strcmp(dtype, "float32") == 0 || strcmp(dtype, "fp32") == 0);
+    int is_fp64 = (strcmp(dtype, "float64") == 0 || strcmp(dtype, "fp64") == 0);
+    int is_int8 = (strcmp(dtype, "int8") == 0);
+    int is_int16 = (strcmp(dtype, "int16") == 0);
+    int is_int32 = (strcmp(dtype, "int32") == 0);
+    int is_int64 = (strcmp(dtype, "int64") == 0);
+    int is_uint8 = (strcmp(dtype, "uint8") == 0);
+    int is_uint16 = (strcmp(dtype, "uint16") == 0);
+    int is_uint32 = (strcmp(dtype, "uint32") == 0);
+    int is_uint64 = (strcmp(dtype, "uint64") == 0);
 
     size_t elem_size = 4;
     if (is_fp16 || is_bf16 || is_int16 || is_uint16) elem_size = 2;

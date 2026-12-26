@@ -174,19 +174,48 @@ class TrackingSession:
         self.compiled_kernels[hash_val] = kernel_info
         return kernel_info, True
 
+    @staticmethod
+    def _tensor_payload(tensor) -> bytes:
+        """Return the exact storage bytes for a dense PyTorch tensor.
+
+        Going through NumPy's dtype conversion rejects several PyTorch dtypes
+        (for example bfloat16 and float8). Reinterpreting a contiguous tensor
+        as uint8 preserves its representation and keeps dtype semantics in the
+        launch metadata.
+        """
+        if tensor.layout != torch.strided:
+            raise TypeError(
+                f"TritonTrace can only serialize dense strided tensors, got {tensor.layout}"
+            )
+        # ``contiguous()`` may return a one-dimensional tensor unchanged when
+        # it has a non-unit stride (PyTorch still considers it contiguous).
+        # Clone with an explicit memory format so the byte view always sees a
+        # canonical contiguous layout, including empty slices.
+        cpu_tensor = tensor.detach().to(device="cpu").clone(
+            memory_format=torch.contiguous_format
+        )
+        try:
+            return cpu_tensor.reshape(-1).view(torch.uint8).numpy().tobytes()
+        except (RuntimeError, TypeError) as error:
+            raise TypeError(
+                f"TritonTrace cannot serialize tensor dtype {tensor.dtype} as raw bytes"
+            ) from error
+
     def _serialize_tensor(self, tensor, launch_id: int, arg_idx: int, kernel_name: str):
         if not HAS_TORCH or not isinstance(tensor, torch.Tensor):
             return None, {}
 
-        cpu_tensor = tensor.detach().cpu()
-        np_array = cpu_tensor.numpy()
+        payload = self._tensor_payload(tensor)
+        # Dtype and shape are metadata on the original tensor. Reading them
+        # directly avoids a second device-to-host copy after payload creation.
+        dtype_name = str(tensor.dtype).removeprefix("torch.")
         tensor_path = self.data_dir / f"{kernel_name}_launch{launch_id}_arg{arg_idx}.bin"
-        np_array.tofile(str(tensor_path))
+        tensor_path.write_bytes(payload)
 
         metadata = {
-            "shape": list(np_array.shape),
-            "dtype": str(np_array.dtype),
-            "size_bytes": np_array.nbytes,
+            "shape": list(tensor.shape),
+            "dtype": dtype_name,
+            "size_bytes": len(payload),
             "device": str(tensor.device),
             "requires_grad": tensor.requires_grad,
         }
@@ -314,7 +343,15 @@ class TrackingSession:
                 continue
 
             try:
-                if arg.dtype.is_floating_point:
+                if arg.dtype in (getattr(torch, "float8_e4m3fn", None),
+                                 getattr(torch, "float8_e5m2", None),
+                                 getattr(torch, "float8_e4m3fnuz", None),
+                                 getattr(torch, "float8_e5m2fnuz", None)):
+                    # PyTorch's allclose is not implemented for all FP8
+                    # formats. Compare their serialized representations so
+                    # unchanged FP8 inputs are not misclassified as outputs.
+                    is_output = self._tensor_payload(arg) != self._tensor_payload(pre_snapshot)
+                elif arg.dtype.is_floating_point:
                     is_output = not torch.allclose(arg, pre_snapshot, rtol=1e-7, atol=1e-7)
                 else:
                     is_output = not torch.equal(arg, pre_snapshot)
@@ -327,12 +364,12 @@ class TrackingSession:
                     f"{launch_info.kernel_name}_launch{launch_info.launch_id}_"
                     f"arg{idx}_output.bin"
                 )
-                np_array = arg.detach().cpu().numpy()
-                np_array.tofile(str(output_path))
+                payload = self._tensor_payload(arg)
+                output_path.write_bytes(payload)
                 arg_info.output_file = str(output_path)
                 print(
-                    f"    Saved OUTPUT arg[{idx}]: shape={list(np_array.shape)}, "
-                    f"dtype={np_array.dtype}, size={np_array.nbytes} bytes"
+                    f"    Saved OUTPUT arg[{idx}]: shape={list(arg.shape)}, "
+                    f"dtype={arg.dtype}, size={len(payload)} bytes"
                 )
             else:
                 print(f"    Skipped arg[{idx}]: unchanged (input-only)")
