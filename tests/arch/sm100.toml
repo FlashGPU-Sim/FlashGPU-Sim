@@ -77,6 +77,7 @@ sources = [
   "tcgen05/mma_mask_test.cu",
   "tcgen05/mma_ws_collector_test.cu",
   "tcgen05/mma_pair_test.cu",
+  "tcgen05/mma_pair_tf32_test.cu",
   "tcgen05/tmem_fragments_test.cu",
   "tcgen05/tmem_packing_test.cu",
   "tcgen05/tmem_copy_test.cu",

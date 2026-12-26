@@ -1,4 +1,5 @@
 #include "mma.h"
+#include "mma_tmem.h"
 
 #include <cassert>
 #include <cmath>
@@ -415,7 +416,7 @@ std::vector<uint32_t> tcgen05_mma_tf32_compute_words(
     unsigned m, unsigned n, const std::vector<uint32_t> &a,
     const std::vector<uint32_t> &b, const std::vector<uint32_t> &input_d,
     bool accumulate, bool negate_a, bool negate_b) {
-  assert((m == 64 || m == 128) && n >= 8 && n <= 256 && n % 8 == 0);
+  assert((m == 64 || m == 128 || m == 256) && n >= 8 && n <= 256 && n % 8 == 0);
   assert(a.size() == m * 8 && b.size() == n * 8);
   assert(!accumulate || input_d.size() == m * n);
   std::vector<uint32_t> output(m * n);
@@ -442,55 +443,25 @@ std::vector<uint32_t> tcgen05_mma_f16_tmem_a_compute_words(
     const std::vector<std::vector<uint16_t>> &physical_a,
     const std::vector<uint16_t> &b, const std::vector<uint32_t> &input,
     bool accumulate, bool folded, unsigned lane_origin) {
-  const unsigned group = physical_a.size();
-  const unsigned m = desc.m, n = desc.n;
-  assert((group == 1 || group == 2) && desc.k == 16 && !desc.transpose_a);
-  const unsigned local_m = m / group;
-  assert(folded ? local_m == 64 : (local_m == 64 || local_m == 128));
-  assert(lane_origin == 0 || (!folded && local_m == 64 && lane_origin == 16));
-  assert(n && n % (folded ? 2u : 1u) == 0);
-  assert(b.size() == n * 16 && (!accumulate || input.size() == m * n));
-  for (const auto &image : physical_a)
-    assert(image.size() == 128 * 16);
-  // PTX ISA Layout B (M128/CTA2) and Layout E (M64/WS) map the
-  // N halves to lower/upper datapaths. Do not assume the A images equal:
-  // retained FlashMLA uses different physical images for its dual GEMM.
-  const unsigned parts = folded ? 2 : 1, part_n = n / parts;
-  std::vector<uint16_t> a(m * 16);
-  std::vector<uint32_t> output(m * n);
-  for (unsigned part = 0; part < parts; ++part) {
-    for (unsigned rank = 0; rank < group; ++rank)
-      for (unsigned row = 0; row < local_m; ++row)
-        for (unsigned k = 0; k < 16; ++k)
-          a[(rank * local_m + row) * 16 + k] =
-              physical_a[rank][(folded ? row + part * 64
-                                : local_m == 64
-                                    ? (row / 16) * 32 + row % 16 + lane_origin
-                                    : row) *
-                                   16 +
-                               k];
-    std::vector<uint16_t> part_b(part_n * 16);
-    for (unsigned col = 0; col < part_n; ++col)
-      for (unsigned k = 0; k < 16; ++k)
-        part_b[desc.transpose_b ? k * part_n + col : col * 16 + k] =
-            b[desc.transpose_b ? k * n + part * part_n + col
-                               : (part * part_n + col) * 16 + k];
-    std::vector<uint32_t> part_input;
-    if (accumulate) {
-      part_input.resize(m * part_n);
-      for (unsigned row = 0; row < m; ++row)
-        for (unsigned col = 0; col < part_n; ++col)
-          part_input[row * part_n + col] = input[row * n + part * part_n + col];
-    }
-    auto part_desc = desc;
-    part_desc.n = part_n;
-    const auto result = tcgen05_mma_f16_compute_words(part_desc, a, part_b,
-                                                      part_input, accumulate);
-    for (unsigned row = 0; row < m; ++row)
-      for (unsigned col = 0; col < part_n; ++col)
-        output[row * n + part * part_n + col] = result[row * part_n + col];
-  }
-  return output;
+  assert(desc.k == 16);
+  return tcgen05_mma_from_tmem(desc, physical_a, b, input, accumulate, folded,
+                               lane_origin, tcgen05_mma_f16_compute_words);
+}
+
+std::vector<uint32_t> tcgen05_mma_tf32_tmem_a_compute_words(
+    const tcgen05_mma_descriptor_t &desc,
+    const std::vector<std::vector<uint32_t>> &physical_a,
+    const std::vector<uint32_t> &b, const std::vector<uint32_t> &input,
+    bool accumulate, bool folded, unsigned lane_origin) {
+  assert(desc.k == 8);
+  return tcgen05_mma_from_tmem(
+      desc, physical_a, b, input, accumulate, folded, lane_origin,
+      [](const tcgen05_mma_descriptor_t &d, const std::vector<uint32_t> &a,
+         const std::vector<uint32_t> &b, const std::vector<uint32_t> &input,
+         bool accumulate) {
+        return tcgen05_mma_tf32_compute_words(d.m, d.n, a, b, input, accumulate,
+                                              d.negate_a, d.negate_b);
+      });
 }
 
 } // namespace flash_gpgpu_sim

@@ -23,6 +23,12 @@ std::vector<uint32_t> tcgen05_mma_tf32_compute_words(
     const std::vector<uint32_t> &b, const std::vector<uint32_t> &input_d,
     bool accumulate, bool negate_a = false, bool negate_b = false);
 
+std::vector<uint32_t> tcgen05_mma_tf32_tmem_a_compute_words(
+    const tcgen05_mma_descriptor_t &desc,
+    const std::vector<std::vector<uint32_t>> &physical_a,
+    const std::vector<uint32_t> &b, const std::vector<uint32_t> &input_d,
+    bool enable_input_d, bool folded, unsigned lane_origin = 0);
+
 std::vector<uint32_t> tcgen05_mma_f16_compute_words(
     const tcgen05_mma_descriptor_t &desc, const std::vector<uint16_t> &a,
     const std::vector<uint16_t> &b, const std::vector<uint32_t> &input_d,

@@ -678,20 +678,34 @@ TEST(Tcgen05Mma, MnMajor32ByteAtomsKeepAdjacentHalvesTogether) {
 }
 
 TEST(Tcgen05Mma, Tf32DescriptorAcceptsDenseKMajorAndRejectsOtherForms) {
-  for (unsigned m : {64u, 128u})
-    for (unsigned n : {8u, 64u, 256u}) {
-      const uint32_t raw =
-          ((m / 16) << 24) | ((n / 8) << 17) | 0x10 | (2u << 7) | (2u << 10);
-      EXPECT_TRUE(tcgen05_tf32_descriptor_supported(raw));
-      EXPECT_TRUE(tcgen05_tf32_descriptor_supported(raw | (3u << 13)));
-      for (unsigned bit : {0u, 2u, 3u, 6u, 15u, 16u, 23u, 29u, 30u, 31u})
-        EXPECT_FALSE(tcgen05_tf32_descriptor_supported(raw | (1u << bit)))
-            << bit;
-      EXPECT_FALSE(tcgen05_tf32_descriptor_supported(raw & ~(3u << 4)));
-      EXPECT_FALSE(tcgen05_tf32_descriptor_supported(raw & ~(7u << 7)));
-    }
+  for (unsigned group : {1u, 2u})
+    for (unsigned local_m : {64u, 128u})
+      for (unsigned n : {8u * group, 64u, 256u}) {
+        const uint32_t raw = ((local_m * group / 16) << 24) | ((n / 8) << 17) |
+                             0x10 | (2u << 7) | (2u << 10);
+        EXPECT_TRUE(tcgen05_tf32_descriptor_supported(raw, group));
+        EXPECT_TRUE(tcgen05_tf32_descriptor_supported(raw | (3u << 13), group));
+        const auto desc = tcgen05_decode_tf32_mma_descriptor(raw, group);
+        EXPECT_EQ(desc.m, local_m * group);
+        EXPECT_EQ(desc.n, n);
+        EXPECT_EQ(desc.k, 8u);
+        for (unsigned bit : {0u, 2u, 3u, 6u, 15u, 16u, 23u, 29u, 30u, 31u})
+          EXPECT_FALSE(
+              tcgen05_tf32_descriptor_supported(raw | (1u << bit), group))
+              << bit;
+        EXPECT_FALSE(
+            tcgen05_tf32_descriptor_supported(raw & ~(3u << 4), group));
+        EXPECT_FALSE(
+            tcgen05_tf32_descriptor_supported(raw & ~(7u << 7), group));
+      }
   EXPECT_FALSE(
       tcgen05_tf32_descriptor_supported((16u << 24) | (8u << 17) | 0x910));
+  EXPECT_FALSE(
+      tcgen05_tf32_descriptor_supported((4u << 24) | (8u << 17) | 0x910, 2));
+  EXPECT_FALSE(
+      tcgen05_tf32_descriptor_supported((8u << 24) | (1u << 17) | 0x910, 2));
+  EXPECT_FALSE(
+      tcgen05_tf32_descriptor_supported((8u << 24) | (8u << 17) | 0x910, 3));
 }
 
 TEST(Tcgen05Mma, NonzeroSwizzlePatternBaseIsNotSilentlyIgnored) {
@@ -740,8 +754,8 @@ TEST(Tcgen05Mma, DenseFp8DescriptorBoundaryIsSharedByFrontends) {
   for (unsigned a : {0u, 1u})
     for (unsigned b : {0u, 1u})
       for (unsigned n : {16u, 32u, 64u, 128u, 256u}) {
-        const uint32_t idesc = (8u << 24) | ((n / 8) << 17) | 0x10 |
-                               (a << 7) | (b << 10);
+        const uint32_t idesc =
+            (8u << 24) | ((n / 8) << 17) | 0x10 | (a << 7) | (b << 10);
         ASSERT_TRUE(tcgen05_fp8_descriptor_supported(idesc));
         const auto d = tcgen05_decode_fp8_mma_descriptor(idesc);
         EXPECT_EQ(d.m, 128u);
@@ -751,17 +765,22 @@ TEST(Tcgen05Mma, DenseFp8DescriptorBoundaryIsSharedByFrontends) {
           EXPECT_FALSE(tcgen05_fp8_descriptor_supported(idesc | (1u << bit)));
         EXPECT_TRUE(tcgen05_fp8_descriptor_supported(idesc | (3u << 13)));
       }
-  EXPECT_FALSE(tcgen05_fp8_descriptor_supported((4u << 24) | (2u << 17) | 0x10));
-  EXPECT_FALSE(tcgen05_fp8_descriptor_supported((8u << 24) | (1u << 17) | 0x10));
+  EXPECT_FALSE(
+      tcgen05_fp8_descriptor_supported((4u << 24) | (2u << 17) | 0x10));
+  EXPECT_FALSE(
+      tcgen05_fp8_descriptor_supported((8u << 24) | (1u << 17) | 0x10));
   EXPECT_FALSE(tcgen05_fp8_descriptor_supported((8u << 24) | (2u << 17)));
-  EXPECT_FALSE(tcgen05_fp8_descriptor_supported((8u << 24) | (2u << 17) | 0x110));
+  EXPECT_FALSE(
+      tcgen05_fp8_descriptor_supported((8u << 24) | (2u << 17) | 0x110));
 }
 
 TEST(Tcgen05Mma, WsMaximumShiftDoesNotEnableOrdinaryMmaBits) {
   const uint32_t base = (4u << 24) | (8u << 17) | 0x10;
   for (unsigned code = 1; code <= 3; ++code) {
     EXPECT_TRUE(tcgen05_f16_descriptor_supported(base | (code << 30), 1, true));
-    EXPECT_FALSE(tcgen05_f16_descriptor_supported(base | (code << 30), 1, false));
-    EXPECT_FALSE(tcgen05_f16_descriptor_supported(base | (code << 30) | (1u << 29), 1, true));
+    EXPECT_FALSE(
+        tcgen05_f16_descriptor_supported(base | (code << 30), 1, false));
+    EXPECT_FALSE(tcgen05_f16_descriptor_supported(
+        base | (code << 30) | (1u << 29), 1, true));
   }
 }

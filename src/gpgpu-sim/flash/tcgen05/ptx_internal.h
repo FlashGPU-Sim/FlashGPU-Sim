@@ -16,5 +16,10 @@ ptx_reg_t tcgen05_read_u64_operand(const ptx_instruction *, ptx_thread_info *,
                                    unsigned);
 std::vector<uint32_t> tcgen05_read_vector_words(const operand_info &,
                                                 ptx_thread_info *);
+bool tcgen05_read_enable_input_d(const operand_info &, ptx_thread_info *);
+std::vector<uint32_t> tcgen05_read_disable_output_lanes(const operand_info &,
+                                                        ptx_thread_info *,
+                                                        unsigned);
+void tcgen05_mma_tf32_ptx(const ptx_instruction *, ptx_thread_info *);
 mem_addr_t tcgen05_eval_address(const operand_info &, ptx_thread_info *);
 } // namespace flash_gpgpu_sim

@@ -30,8 +30,8 @@ ws_collector_control(const ptx_instruction *inst) {
   return result;
 }
 
-static bool tcgen05_read_enable_input_d(const operand_info &op,
-                                        ptx_thread_info *thread) {
+bool tcgen05_read_enable_input_d(const operand_info &op,
+                                 ptx_thread_info *thread) {
   if (op.is_reg() && op.get_symbol() &&
       op.get_symbol()->type()->get_key().scalar_type() == PRED_TYPE) {
     ptx_reg_t predicate =
@@ -43,9 +43,9 @@ static bool tcgen05_read_enable_input_d(const operand_info &op,
   return value.u32 != 0;
 }
 
-static std::vector<uint32_t>
-tcgen05_read_disable_output_lanes(const operand_info &op,
-                                  ptx_thread_info *thread, unsigned group) {
+std::vector<uint32_t> tcgen05_read_disable_output_lanes(const operand_info &op,
+                                                        ptx_thread_info *thread,
+                                                        unsigned group) {
   assert(op.is_vector());
   assert(op.get_vect_nelem() == 4 * group &&
          "Disable-output-lane vector size must match the CTA group");
@@ -186,69 +186,6 @@ static void tcgen05_mma_mxf4_ptx(const ptx_instruction *inst,
   inst_t::tcgen05_dyn_info_t timing;
   timing.mma_work = 2ull * desc.m * desc.n * desc.k;
   timing.mma = tcgen05_metadata(tcgen05_mma_kind::fp4, desc);
-  tcgen05_account_shared(timing.mma, shared_reads.reads);
-  const_cast<ptx_instruction *>(inst)->set_tcgen05_dyn_info(
-      thread->get_laneid(), timing);
-}
-
-// TF32 shares descriptor, layout, arithmetic and masked writeback with SASS.
-static void tcgen05_mma_tf32_ptx(const ptx_instruction *inst,
-                                 ptx_thread_info *thread) {
-  tcgen05_shared_reads shared_reads;
-  tcgen05_assert_cta_group1(inst);
-  const bool tmem_a = inst->operand_lookup(1).is_memory_operand();
-  const uint32_t idesc = tcgen05_read_operand(inst, thread, 3).u32;
-  assert(tcgen05_tf32_descriptor_supported(idesc));
-  const unsigned m = ((idesc >> 24) & 31) * 16;
-  const unsigned n = ((idesc >> 17) & 63) * 8;
-  unsigned enable = 4;
-  std::vector<uint32_t> disable_lanes(4, 0);
-  if (inst->operand_lookup(4).is_vector()) {
-    assert(inst->get_num_operands() == 6);
-    disable_lanes =
-        tcgen05_read_disable_output_lanes(inst->operand_lookup(4), thread, 1);
-    enable = 5;
-  } else
-    assert(inst->get_num_operands() == 5);
-  const bool accumulate =
-      tcgen05_read_enable_input_d(inst->operand_lookup(enable), thread);
-  const auto scope = tcgen05_tmem_scope(inst, thread);
-  auto &tm = thread->get_gpu()->get_tcgen05_tmem_manager();
-  const uint32_t dst = tcgen05_eval_address(inst->operand_lookup(0), thread);
-  const uint32_t aptr =
-      tmem_a ? tcgen05_eval_address(inst->operand_lookup(1), thread) : 0;
-  assert(!(aptr >> 16) && !(aptr & 7) && !(dst >> 16));
-  auto gather = [&](unsigned operand, unsigned rows) {
-    const auto sd = tcgen05_decode_mma_shared_descriptor(
-        tcgen05_read_u64_operand(inst, thread, operand).u64);
-    shared_reads.begin_operand();
-    std::vector<uint32_t> values;
-    const bool ok = tcgen05_gather_shared(
-        sd, rows, 8, 1, false, values,
-        [&](unsigned, uint32_t address, void *value, unsigned bytes) {
-          shared_reads.add(address, bytes);
-          thread->m_shared_mem->read(address, bytes, value);
-          return true;
-        });
-    assert(ok);
-    return values;
-  };
-  const auto a =
-      tmem_a ? tm.read_accumulator(scope, aptr, m, 8, false) : gather(1, m);
-  const auto b = gather(2, n);
-  const auto input = accumulate ? tm.read_accumulator(scope, dst, m, n, false)
-                                : std::vector<uint32_t>{};
-  const auto out = tcgen05_mma_tf32_compute_words(
-      m, n, a, b, input, accumulate, idesc & (1u << 13), idesc & (1u << 14));
-  tm.write_accumulator(scope, dst, out, m, n, false, disable_lanes.data());
-  inst_t::tcgen05_dyn_info_t timing;
-  timing.mma_work = 2ull * m * n * 8;
-  tcgen05_mma_descriptor_t desc{};
-  desc.m = m;
-  desc.n = n;
-  desc.k = 8;
-  desc.d_type = 1;
-  timing.mma = tcgen05_metadata(tcgen05_mma_kind::tf32, desc, 1, tmem_a);
   tcgen05_account_shared(timing.mma, shared_reads.reads);
   const_cast<ptx_instruction *>(inst)->set_tcgen05_dyn_info(
       thread->get_laneid(), timing);

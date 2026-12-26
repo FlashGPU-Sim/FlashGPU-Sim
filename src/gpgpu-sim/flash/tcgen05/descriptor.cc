@@ -283,13 +283,30 @@ bool tcgen05_mma_tmem_alignment_supported(unsigned local_m, bool folded,
   return !tmem_a || ((a >> 16) == lane && (a & 7) == 0);
 }
 
-bool tcgen05_tf32_descriptor_supported(uint32_t idesc) {
+bool tcgen05_tf32_descriptor_supported(uint32_t idesc, unsigned group) {
+  if (group != 1 && group != 2)
+    return false;
   const unsigned m = ((idesc >> 24) & 31) * 16;
   const unsigned n = ((idesc >> 17) & 63) * 8;
-  // Qualified dense CTA1 K-major TF32 -> F32 forms (shared or TMEM A).
+  // Blackwell dense K8 TF32 -> F32, shared or TMEM A.
   return !(idesc & 0xe081804fu) && ((idesc >> 4) & 3) == 1 &&
          ((idesc >> 7) & 7) == 2 && ((idesc >> 10) & 7) == 2 &&
-         (m == 64 || m == 128) && n >= 8 && n <= 256 && n % 8 == 0;
+         (group == 1 ? (m == 64 || m == 128) : (m == 128 || m == 256)) &&
+         n >= 8 * group && n <= 256 && n % (8 * group) == 0;
+}
+
+tcgen05_mma_descriptor_t tcgen05_decode_tf32_mma_descriptor(uint32_t idesc,
+                                                            unsigned group) {
+  assert(tcgen05_tf32_descriptor_supported(idesc, group));
+  tcgen05_mma_descriptor_t desc{};
+  desc.m = ((idesc >> 24) & 31) * 16;
+  desc.n = ((idesc >> 17) & 63) * 8;
+  desc.k = 8;
+  desc.d_type = 1;
+  desc.a_type = desc.b_type = 2;
+  desc.negate_a = idesc & (1u << 13);
+  desc.negate_b = idesc & (1u << 14);
+  return desc;
 }
 
 bool tcgen05_f16_descriptor_supported(uint32_t idesc, unsigned group, bool ws) {
