@@ -63,8 +63,14 @@ def main():
                        FLASHGPU_SASS_DECODE_TOOL=str(root / 'src/gpgpu-sim/flash/sass/tools/dump_kernel_sassir.py'))
         start = time.monotonic()
         log = output / f'{frontend}.log'
+        command = ['bash', '-c', 'set -e; ulimit -c 0; cd "$1"; '
+                   'source setup_environment release >/dev/null; cd "$2"; '
+                   'export LD_LIBRARY_PATH="$3:$LD_LIBRARY_PATH"; shift 3; exec timeout "$@"',
+                   'sim', str(root), str(work), str(aliases), str(args.timeout),
+                   str(binary), '1', str(args.short_iterations)]
+        (work / 'command.json').write_text(json.dumps(command, indent=2) + '\n')
         with log.open('w') as f:
-            run = subprocess.run(['timeout', str(args.timeout), str(binary), '1', str(args.short_iterations)], cwd=work,
+            run = subprocess.run(command, cwd=work,
                                  env=env, stdout=f, stderr=subprocess.STDOUT)
         content = log.read_text()
         rows = [list(map(int, line.split(','))) for line in content.splitlines()
