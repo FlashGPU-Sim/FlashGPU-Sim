@@ -7,8 +7,8 @@ class ptx_recognizer;
 typedef void *yyscan_t;
 #include "ptx.tab.h"
 namespace flash_gpgpu_sim {
-static tcgen05_ws_collector_control
-ws_collector_control(const ptx_instruction *inst) {
+tcgen05_ws_collector_control
+tcgen05_ws_collector_control_ptx(const ptx_instruction *inst) {
   constexpr int first = TCGEN05_COLLECTOR_B0_DISCARD_OPTION;
   constexpr int last = TCGEN05_COLLECTOR_B3_LASTUSE_OPTION;
   static_assert(last - first == 15, "WS parser options must stay contiguous");
@@ -206,6 +206,10 @@ void handle_tcgen05_mma_inst(const ptx_instruction *pI,
                              ptx_thread_info *thread) {
   assert(pI->get_num_operands() >= 5);
   const bool ws = tcgen05_has_option(pI, TCGEN05_WS_OPTION);
+  if (ws) {
+    tcgen05_mma_unscaled_ptx(pI, thread);
+    return;
+  }
   if (tcgen05_has_option(pI, TCGEN05_SP_OPTION)) {
     assert(!ws && "Sparse WS has a separate collector/layout contract");
     if (tcgen05_has_option(pI, TCGEN05_BLOCK_SCALE_OPTION))
@@ -215,14 +219,6 @@ void handle_tcgen05_mma_inst(const ptx_instruction *pI,
       tcgen05_mma_unscaled_ptx(pI, thread);
     return;
   }
-  const auto collector = ws_collector_control(pI);
-  assert((!ws || tcgen05_has_option(pI, TCGEN05_KIND_F16_OPTION)) &&
-         "Only F16/BF16 WS MMA has been qualified");
-  if (ws)
-    assert(pI->get_num_operands() == 5 || pI->get_num_operands() == 6);
-  const uint64_t ws_mask = ws && pI->get_num_operands() == 6
-                               ? tcgen05_read_u64_operand(pI, thread, 5).u64
-                               : 0;
   if (tcgen05_has_option(pI, TCGEN05_KIND_F8F6F4_OPTION) ||
       tcgen05_has_option(pI, TCGEN05_KIND_I8_OPTION)) {
     tcgen05_mma_unscaled_ptx(pI, thread);
@@ -242,158 +238,6 @@ void handle_tcgen05_mma_inst(const ptx_instruction *pI,
     return;
   }
   assert(tcgen05_has_option(pI, TCGEN05_KIND_F16_OPTION));
-  const unsigned group = tcgen05_cta_group(pI);
-  const auto targets = tcgen05_ptx_targets(pI, thread);
-
-  const operand_info &d_tmem = pI->operand_lookup(0);
-  const operand_info &a_desc_op = pI->operand_lookup(1);
-  unsigned enable_input_d_operand = 4;
-  std::vector<uint32_t> disable_lanes(4 * group, 0);
-  if (pI->operand_lookup(4).is_vector()) {
-    assert(!ws && "WS uses a zero-column mask, not output-lane masks");
-    disable_lanes =
-        tcgen05_read_disable_output_lanes(pI->operand_lookup(4), thread, group);
-    enable_input_d_operand = 5;
-  }
-  const unsigned scale_input_d =
-      ws ? 0 : tcgen05_read_scale_input_d(pI, thread, enable_input_d_operand);
-  const operand_info &enable_input_d_op =
-      pI->operand_lookup(enable_input_d_operand);
-
-  uint32_t d_address = tcgen05_eval_address(d_tmem, thread);
-  uint32_t a_tmem_address =
-      a_desc_op.is_memory_operand()
-          ? static_cast<uint32_t>(tcgen05_eval_address(a_desc_op, thread))
-          : 0;
-  flash_gpgpu_sim::tcgen05_tmem_scope_t scope = tcgen05_tmem_scope(pI, thread);
-  flash_gpgpu_sim::tcgen05_tmem_manager_t &manager =
-      thread->get_gpu()->get_tcgen05_tmem_manager();
-  if (GPTRACE_CORE(TCGEN05, thread->get_hw_sid())) {
-    GPPRINTF_GPU_CORE(thread->get_gpu(), thread->get_hw_sid(), TCGEN05,
-                      "mma line=%u tid=%u lane=%u scope=(%u,%u,%u) "
-                      "d=%u a_mem=%u\n",
-                      pI->source_line(), thread->get_tid().x,
-                      thread->get_laneid(), scope.sm_id, scope.cta_id,
-                      scope.cta_group, d_address,
-                      a_desc_op.is_memory_operand() ? 1 : 0);
-  }
-  flash_gpgpu_sim::tcgen05_mma_descriptor_t mma_desc =
-      flash_gpgpu_sim::tcgen05_decode_f16_mma_descriptor(
-          tcgen05_read_operand(pI, thread, 3).u32, tcgen05_cta_group(pI), ws);
-  const unsigned max_shift =
-      ws ? tcgen05_ws_max_shift(tcgen05_read_operand(pI, thread, 3).u32) : 0;
-  assert((!ws || tcgen05_ws_mask_supported(ws_mask, mma_desc.m, mma_desc.n,
-                                           max_shift)) &&
-         "Invalid WS B zero-column descriptor");
-  tcgen05_shared_reads shared_reads;
-  inst_t::tcgen05_dyn_info_t perf_info;
-  perf_info.mma_work = 2ULL * mma_desc.m * mma_desc.n * mma_desc.k;
-
-  uint64_t a_desc_value = 0;
-  if (!a_desc_op.is_memory_operand()) {
-    a_desc_value = tcgen05_read_u64_operand(pI, thread, 1).u64;
-  }
-  uint64_t b_desc_value = tcgen05_read_u64_operand(pI, thread, 2).u64;
-  if (GPTRACE_CORE(TCGEN05, thread->get_hw_sid())) {
-    GPPRINTF_GPU_CORE(
-        thread->get_gpu(), thread->get_hw_sid(), TCGEN05,
-        "mma_desc line=%u a=0x%016llx a_tmem=%u "
-        "b=0x%016llx idesc=0x%08x\n",
-        pI->source_line(), static_cast<unsigned long long>(a_desc_value),
-        a_tmem_address, static_cast<unsigned long long>(b_desc_value),
-        tcgen05_read_operand(pI, thread, 3).u32);
-  }
-  flash_gpgpu_sim::tcgen05_shared_descriptor_t b_desc =
-      flash_gpgpu_sim::tcgen05_decode_mma_shared_descriptor(
-          b_desc_value, mma_desc.transpose_b);
-  bool enable_input_d = tcgen05_read_enable_input_d(enable_input_d_op, thread);
-
-  const unsigned local_m = mma_desc.m / group;
-  const bool folded =
-      (group == 2 && mma_desc.m == 128) || (ws && mma_desc.m < 128);
-  assert(tcgen05_mma_tmem_alignment_supported(local_m, folded, d_address,
-                                              a_desc_op.is_memory_operand(),
-                                              a_tmem_address));
-  if (a_desc_op.is_memory_operand())
-    assert(!mma_desc.transpose_a && (!folded || mma_desc.n % 32 == 0));
-  auto target_scope = [&](unsigned rank) {
-    return tcgen05_tmem_scope_t{targets[rank].sm_id, targets[rank].cta_slot,
-                                group};
-  };
-  auto gather_shared = [&](const tcgen05_shared_descriptor_t &sd, unsigned rows,
-                           bool transpose) {
-    shared_reads.begin_operand();
-    std::vector<uint16_t> values;
-    const bool ok = tcgen05_gather_shared(
-        sd, rows, mma_desc.k, group, transpose, values,
-        [&](unsigned rank, uint32_t address, void *dst, unsigned bytes) {
-          shared_reads.add(address, bytes, rank);
-          targets[rank].smem->read(address, bytes, dst);
-          return true;
-        });
-    assert(ok);
-    return values;
-  };
-  std::vector<uint16_t> a_values;
-  if (!a_desc_op.is_memory_operand()) {
-    const auto a_desc = tcgen05_decode_mma_shared_descriptor(
-        a_desc_value, mma_desc.transpose_a);
-    a_values = gather_shared(a_desc, mma_desc.m, mma_desc.transpose_a);
-  }
-  std::vector<uint16_t> b_values;
-  if (!ws || !collector.reuses())
-    b_values =
-        gather_shared(b_desc, mma_desc.n + max_shift, mma_desc.transpose_b);
-  if (ws) {
-    const bool valid = manager.ws_half_b(
-        scope,
-        thread->get_tid().x +
-            thread->get_ntid().x * (thread->get_tid().y +
-                                    thread->get_ntid().y * thread->get_tid().z),
-        collector,
-        {mma_desc.n, mma_desc.k, mma_desc.b_type, mma_desc.transpose_b,
-         max_shift},
-        b_values);
-    assert(valid && "WS B reuse requires a compatible prior fill");
-    const bool selected =
-        tcgen05_ws_select_b(ws_mask, mma_desc.m, mma_desc.n, mma_desc.k,
-                            max_shift, mma_desc.transpose_b, b_values);
-    assert(selected);
-  }
-  std::vector<uint32_t> input_d;
-  if (enable_input_d) {
-    for (unsigned rank = 0; rank < group; ++rank) {
-      const auto part = manager.read_accumulator(target_scope(rank), d_address,
-                                                 local_m, mma_desc.n, folded);
-      input_d.insert(input_d.end(), part.begin(), part.end());
-    }
-  }
-  std::vector<uint32_t> output;
-  if (a_desc_op.is_memory_operand()) {
-    std::vector<std::vector<uint16_t>> physical_a(group);
-    for (unsigned rank = 0; rank < group; ++rank)
-      physical_a[rank] = manager.read_matrix_packed_u16(
-          target_scope(rank), a_tmem_address & 0xffff, 128, mma_desc.k);
-    output = tcgen05_mma_f16_tmem_a_compute_words(
-        mma_desc, physical_a, b_values, input_d, enable_input_d, folded,
-        a_tmem_address >> 16, scale_input_d);
-  } else {
-    output = tcgen05_mma_f16_compute_words(
-        mma_desc, a_values, b_values, input_d, enable_input_d, scale_input_d);
-  }
-  for (unsigned rank = 0; rank < group; ++rank) {
-    const auto begin = output.begin() + rank * local_m * mma_desc.n;
-    manager.write_accumulator(
-        target_scope(rank), d_address,
-        std::vector<uint32_t>(begin, begin + local_m * mma_desc.n), local_m,
-        mma_desc.n, folded, disable_lanes.data() + rank * 4);
-  }
-  perf_info.mma =
-      tcgen05_metadata(tcgen05_mma_kind::half, mma_desc, group,
-                       a_desc_op.is_memory_operand(), ws, collector.reuses());
-  tcgen05_account_shared(perf_info.mma, shared_reads.reads);
-  const_cast<ptx_instruction *>(pI)->set_tcgen05_dyn_info(thread->get_laneid(),
-                                                          perf_info);
+  tcgen05_mma_unscaled_ptx(pI, thread);
 }
-
 } // namespace flash_gpgpu_sim

@@ -1,4 +1,5 @@
 #include "../test_support.h"
+#include "gpgpu-sim/flash/sass/tcgen_owner.h"
 #include "gpgpu-sim/flash/sass/functional/tmem.h"
 namespace {
 using flash_gpgpu_sim::sass::functional_cluster_state;
@@ -269,3 +270,38 @@ TEST(Tcgen05PairAdapter, RejectsIllegalScaleInputDWithoutSideEffects) {
       "gdesc[UR0], gdesc[UR2], tmem[UR4], tmem[UR5], idesc[UR6], UPT, 0x1");
   EXPECT_EQ(ws.run().status, step_status::kUnsupported);
 }
+
+namespace {
+TEST(Tcgen05PairAdapter, AdjacentElectOwnsUniformCommitAndCollectorStream) {
+  using namespace flash_gpgpu_sim::sass;
+  PairFixture f("NOP", "");
+  kernel image;
+  image.name = "elected_owner";
+  image.arch = architecture::kSm100;
+  image.instruction_bytes = 16;
+  image.instructions = {
+      official_instruction(0, "ELECT", "P0,URZ,PT", "@P1"),
+      official_instruction(16, "UTCBAR", "[UR0],URZ", "@!UP0"),
+  };
+  f.sass.add_kernel(std::move(image));
+  f.state.active_mask = 0xffffffffu;
+  f.state.write_predicate(3, 1, true);
+  f.state.write_uniform_register(0, 128);
+  ASSERT_TRUE(f.cta[0].initialize_mbarrier(128, 1));
+  ASSERT_EQ(f.sass.step("elected_owner", f.state, f.context).status, step_status::kAdvanced);
+  EXPECT_EQ(f.state.last_elect_lane, 3u);
+  for (const char *op : {"UTCHMMA.WS", "UTCQMMA.WS", "UTCIMMA.WS", "UTCOMMA", "UTCCP", "UTCSHIFT.DOWN", "UTCBAR"}) {
+    auto inst = official_instruction(16, op, "");
+    EXPECT_EQ(tcgen05_owner_lane(inst, f.state), 3u);
+    EXPECT_EQ(tcgen05_elected_mask(inst, f.state, 0xffffffffu), 8u);
+    EXPECT_EQ(tcgen05_elected_mask(inst, f.state, 0u), 0u);
+    inst.pc = 32;
+    EXPECT_EQ(tcgen05_owner_lane(inst, f.state), 0u); // no stale election
+  }
+  for (const char *op : {"LDTM", "STTM", "FFMA", "UTCATOMSWS.FIND_AND_SET"})
+    EXPECT_EQ(tcgen05_elected_mask(official_instruction(16, op, ""), f.state, 0xffffffffu), 0xffffffffu);
+  ASSERT_EQ(f.sass.step("elected_owner", f.state, f.context).status, step_status::kAdvanced);
+  EXPECT_TRUE(f.context.mbarrier_effects[3].valid);
+  EXPECT_FALSE(f.context.mbarrier_effects[0].valid);
+}
+} // namespace

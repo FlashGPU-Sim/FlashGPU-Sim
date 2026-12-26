@@ -8,6 +8,8 @@ void register_tcgen_mma_semantics(frontend &target) {
   target.register_semantics("UTCHMMA", half_mma);
   target.register_semantics("UTCHMMA.2CTA", half_mma);
   target.register_semantics("UTCHMMA.WS", half_mma);
+  target.register_semantics("UTCQMMA.WS", half_mma);
+  target.register_semantics("UTCIMMA.WS", half_mma);
   target.register_semantics("UTCQMMA", mixed_mma);
   target.register_semantics("UTCQMMA.2CTA", mixed_mma);
   target.register_semantics("UTCOMMA", fp4_mma);

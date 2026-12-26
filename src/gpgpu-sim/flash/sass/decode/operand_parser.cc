@@ -498,7 +498,9 @@ void parse_instruction_operands(instruction &inst) {
   inst.operands_structured = true;
   for (const std::string &text : split_operand_text(inst.operand_text)) {
     operand parsed = parse_operand(text);
-    if (parsed.kind == operand_kind::kOpaque && inst.opcode == "UTCHMMA.WS" &&
+    if (parsed.kind == operand_kind::kOpaque &&
+        (inst.opcode == "UTCHMMA.WS" || inst.opcode == "UTCQMMA.WS" ||
+         inst.opcode == "UTCIMMA.WS") &&
         inst.operands.size() == 1) {
       auto base = text;
       tcgen05_ws_collector_control control;

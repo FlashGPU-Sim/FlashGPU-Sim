@@ -174,15 +174,17 @@ __global__ void dense_patterns(const unsigned char *input, float *output) {
       "l"(ad), "l"(bd), "r"(desc)                                            \
       : "memory")
     if constexpr (Sparse && !BlockScaled) {
-      static_assert(!WS);
-#define SPARSE_MMA(KIND, A, C, V) \
+#define SPARSE_OP(WS_OP, KIND, A, C, V) \
       asm volatile( \
           "{ .reg .pred p; mov.pred p,0; " \
-          "tcgen05.mma.sp.cta_group::1.kind::" KIND " [%0]," A \
+          "tcgen05.mma." WS_OP "sp.cta_group::1.kind::" KIND " [%0]," A \
           ",%2,[%4],%3,p; mov.pred p,1; " \
-          "tcgen05.mma.sp.cta_group::1.kind::" KIND " [%0]," A \
+          "tcgen05.mma." WS_OP "sp.cta_group::1.kind::" KIND " [%0]," A \
           ",%2,[%4],%3,p; }" :: "r"(destination), C(V), "l"(bd), "r"(desc), \
           "r"(base + 384 + (Origin << 16)) : "memory")
+#define SPARSE_MMA(KIND,A,C,V) \
+      if constexpr (WS) { SPARSE_OP("ws.",KIND,A,C,V); } \
+      else { SPARSE_OP("",KIND,A,C,V); }
       if constexpr (TmemA) {
         if constexpr (Kind < 2) { SPARSE_MMA("f16", "[%1]", "r", base + ABase + (Origin << 16)); }
         else { SPARSE_MMA("f8f6f4", "[%1]", "r", base + ABase + (Origin << 16)); }
@@ -191,6 +193,7 @@ __global__ void dense_patterns(const unsigned char *input, float *output) {
         else { SPARSE_MMA("f8f6f4", "%1", "l", ad); }
       }
 #undef SPARSE_MMA
+#undef SPARSE_OP
     } else if constexpr (BlockScaled && Sparse) {
 #define SPARSE_SCALED_MMA(A, C, V) \
       asm volatile( \
@@ -231,25 +234,20 @@ __global__ void dense_patterns(const unsigned char *input, float *output) {
           "l"(ad), "l"(bd), "r"(desc)
           : "memory");
     } else if constexpr (WS) {
+#define WS_MMA(KIND, A, C, V) \
+      asm volatile("{ .reg .pred p; mov.pred p,0; " \
+         "tcgen05.mma.ws.cta_group::1.kind::" KIND " [%0]," A \
+         ",%2,%3,p; mov.pred p,1; " \
+         "tcgen05.mma.ws.cta_group::1.kind::" KIND " [%0]," A \
+         ",%2,%3,p; }" :: "r"(destination), C(V), "l"(bd), "r"(desc) : "memory")
       if constexpr (TmemA) {
-        asm volatile(
-            "{ .reg .pred p; mov.pred p,0; "
-            "tcgen05.mma.ws.cta_group::1.kind::f16 [%0],[%1],%2,%3,p; "
-            "mov.pred p,1; "
-            "tcgen05.mma.ws.cta_group::1.kind::f16 [%0],[%1],%2,%3,p; }" ::"r"(
-                destination),
-            "r"(base + ABase + (Origin << 16)), "l"(bd), "r"(desc)
-            : "memory");
+        if constexpr (Kind < 2) { WS_MMA("f16", "[%1]", "r", base + ABase); }
+        else { WS_MMA("f8f6f4", "[%1]", "r", base + ABase); }
       } else {
-        asm volatile(
-            "{ .reg .pred p; mov.pred p,0; "
-            "tcgen05.mma.ws.cta_group::1.kind::f16 [%0],%1,%2,%3,p; "
-            "mov.pred p,1; "
-            "tcgen05.mma.ws.cta_group::1.kind::f16 [%0],%1,%2,%3,p; }" ::"r"(
-                destination),
-            "l"(ad), "l"(bd), "r"(desc)
-            : "memory");
+        if constexpr (Kind < 2) { WS_MMA("f16", "%1", "l", ad); }
+        else { WS_MMA("f8f6f4", "%1", "l", ad); }
       }
+#undef WS_MMA
     } else if constexpr (TmemA) {
 #define DENSE_TMEM_MMA(KIND)                               \
   asm volatile(                                            \
@@ -398,7 +396,7 @@ void check_dense() {
                                       : r;
         float dot = 0;
         for (unsigned k = 0; k < K; ++k) {
-          const unsigned physical_row = M == 128 ? r : r / 16 * 32 + r % 16 + (Flags & kUpperDatapaths ? 16 : 0);
+          const unsigned physical_row = WS ? r + (n / (N / (128 / M))) * M : M == 128 ? r : r / 16 * 32 + r % 16 + (Flags & kUpperDatapaths ? 16 : 0);
           const unsigned bk = Sparse ? k / 2 * 4 + ((sparse_pattern(physical_row, k / 2) >> (k % 2 * 2)) & 3) : k;
           dot += (Flags & kNegateB ? 1 : -1) *
                  (Kind >= 4
@@ -611,4 +609,28 @@ TEST(Tcgen05WsShape, M32Bf16TransposeAndSwizzle) {
 TEST(Tcgen05WsShape, M128Bf16TransposeAndSwizzle) {
   check_dense<1, 128, 128, true, false, kSwizzle64>();
   check_dense<1, 128, 256, true, true, kSwizzle128 | kTransposeB>();
+}
+
+TEST(Tcgen05WsTypes, Fp8AllShapesAndOutputs) {
+  check_dense<2, 32, 64, true>();
+  check_dense<3, 64, 128, true, true>();
+  check_dense<2, 128, 256, true, true>();
+  check_dense<3, 32, 128, true, false, kHalfOutput>();
+}
+TEST(Tcgen05WsTypes, PackedSmallFloatLayouts) {
+  check_dense<4, 32, 64, true, false, kTransposeA | kTransposeB>();
+  check_dense<5, 64, 128, true, true, kTransposeB>();
+  check_dense<6, 128, 256, true, true>();
+}
+TEST(Tcgen05WsTypes, SparseHalfPhysicalPartitions) {
+  check_dense<0, 32, 64, true, false, kSparseSelector1, false, true>();
+  check_dense<1, 64, 128, true, true, 0, false, true>();
+  check_dense<0, 128, 64, true, true, kHalfOutput | kTransposeB, false, true>();
+}
+TEST(Tcgen05WsTypes, SparseBytePhysicalPartitions) {
+  check_dense<2, 32, 64, true, false, 0, false, true>();
+  check_dense<3, 64, 128, true, true, 0, false, true>();
+  check_dense<4, 128, 64, true, false, kTransposeB, false, true>();
+  check_dense<5, 32, 128, true, true, 0, false, true>();
+  check_dense<6, 64, 64, true, true, 0, false, true>();
 }

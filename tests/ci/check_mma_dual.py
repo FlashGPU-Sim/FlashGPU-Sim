@@ -8,6 +8,6 @@ from tcgen05_dual import run_suite
 if __name__ == "__main__":
     root = Path(__file__).resolve().parents[2]
     subprocess.run([sys.executable, str(root / "tools/calibration/generate_tcgen05_recurrence.py"), "--check"], check=True)
-    # Budget the complete 143-launch numerical suite, not a single kernel.
+    # Budget the complete 172-launch numerical suite, not a single kernel.
     # Hosted runs made forward progress but reached the old 600-second limit.
-    run_suite("Tcgen05Mma.*:Tcgen05Nvfp4.*:Tcgen05IntegerMma.*:Tcgen05WsShape.*-Tcgen05IntegerMma.Paired*", 55, 143, timeout=1800)
+    run_suite("Tcgen05Mma.*:Tcgen05Nvfp4.*:Tcgen05IntegerMma.*:Tcgen05WsShape.*:Tcgen05WsTypes.*-Tcgen05IntegerMma.Paired*", 63, 172, timeout=1800)

@@ -21,13 +21,14 @@ __host__ __device__ unsigned mask_word(unsigned rank, unsigned partition) {
 }
 template <unsigned G, unsigned M, unsigned N, bool SA, bool SB, bool TA,
           bool Saturate, bool Mask, unsigned Init, bool Accumulate,
-          unsigned Swizzle = 0, bool Sparse = false, bool Upper = false>
+          unsigned Swizzle = 0, bool Sparse = false, bool Upper = false, bool WS = false>
 __global__ __cluster_dims__(G, 1, 1) void integer_mma(unsigned *out) {
   constexpr unsigned LM = M / G, LN = N / G;
-  constexpr bool Fold = G == 2 && M == 128 && !Sparse;
+  constexpr bool Fold = (G == 2 && M == 128 && !Sparse) || (WS && M < 128);
+  static_assert(!WS || (G == 1 && !Mask && !Upper));
   constexpr unsigned Origin = Upper ? 16 : 0;
   static_assert(!Upper || (Sparse && LM == 64));
-  constexpr unsigned PN = Fold ? N / 2 : N;
+  constexpr unsigned PN = Fold ? N / (128 / LM) : N;
   using A = MmaTestLayout<Swizzle, false, LM, 32, 1>;
   constexpr unsigned BK = Sparse ? 64 : 32;
   using B = MmaTestLayout<Swizzle, false, LN, BK, 1>;
@@ -74,10 +75,10 @@ __global__ __cluster_dims__(G, 1, 1) void integer_mma(unsigned *out) {
     }
   }
   if constexpr (TA) {
-    const unsigned logical_row = Fold       ? t % 64
+    const unsigned logical_row = Fold       ? t % LM
                                  : LM == 64 ? t / 32 * 16 + t % 16
                                             : t;
-    const unsigned arow = logical_row + (Fold ? t / 64 * 3 : 0);
+    const unsigned arow = logical_row + (Fold ? t / LM * 3 : 0);
     for (unsigned col = 0; col < 8; ++col) {
       unsigned packed = 0;
       for (unsigned k = 0; k < 4; ++k)
@@ -150,6 +151,24 @@ __global__ __cluster_dims__(G, 1, 1) void integer_mma(unsigned *out) {
       CONSTRAINT(VALUE), "l"(bd), "r"(base + 288 + (Origin << 16)), "r"(desc),                  \
       "r"(ma[0]), "r"(ma[1]), "r"(ma[2]), "r"(ma[3]), "r"(ma[4]),             \
       "r"(ma[5]), "r"(ma[6]), "r"(ma[7]), "r"(unsigned(Accumulate)) : "memory")
+#define WS_I8(A, C, V) \
+    if constexpr (Sparse) { \
+      asm volatile("{ .reg .pred p; setp.ne.u32 p,%5,0; " \
+        "tcgen05.mma.ws.sp.cta_group::1.kind::i8 [%0]," A \
+        ",%2,[%4],%3,p; }" :: "r"(base), C(V), "l"(bd), "r"(desc), \
+        "r"(base + 288), "r"(unsigned(Accumulate)) : "memory"); \
+    } else { \
+      asm volatile("{ .reg .pred p; setp.ne.u32 p,%4,0; " \
+        "tcgen05.mma.ws.cta_group::1.kind::i8 [%0]," A \
+        ",%2,%3,p; }" :: "r"(base), C(V), "l"(bd), "r"(desc), \
+        "r"(unsigned(Accumulate)) : "memory"); \
+    }
+    if constexpr (WS) {
+      if constexpr (TA) { WS_I8("[%1]", "r", base + 256); }
+      else { WS_I8("%1", "l", ad); }
+      asm volatile("tcgen05.commit.cta_group::1.mbarrier::arrive::one.b64 [%0];" :: "r"(bar) : "memory");
+    } else
+#undef WS_I8
     if constexpr (G == 1) {
       if constexpr (TA) {
         if constexpr (Sparse) { I8_SP_SINGLE("[%1]", "r", base + 256 + (Origin << 16)); }
@@ -192,9 +211,9 @@ __global__ __cluster_dims__(G, 1, 1) void integer_mma(unsigned *out) {
                  : "=r"(value)
                  : "r"(base + col));
     asm volatile("tcgen05.wait::ld.sync.aligned;" ::: "memory");
-    const unsigned row = Fold ? t % 64 : LM == 64 ? t / 32 * 16 + t % 16 : t;
+    const unsigned row = Fold ? t % LM : LM == 64 ? t / 32 * 16 + t % 16 : t;
     if (Fold || LM != 64 || (t % 32 >= Origin && t % 32 < Origin + 16))
-      out[(blockIdx.x * LM + row) * N + (Fold ? t / 64 * PN : 0) + col] = value;
+      out[(blockIdx.x * LM + row) * N + (Fold ? t / LM * PN : 0) + col] = value;
   }
   __syncthreads();
   asm volatile(
@@ -217,10 +236,11 @@ __global__ __cluster_dims__(G, 1, 1) void integer_mma(unsigned *out) {
 }
 template <unsigned G, unsigned M, unsigned N, bool SA, bool SB, bool TA = false,
           bool Saturate = false, bool Mask = false, unsigned Init = 0x11223344,
-          bool Accumulate = false, unsigned Swizzle = 0, bool Sparse = false, bool Upper = false>
+          bool Accumulate = false, unsigned Swizzle = 0, bool Sparse = false, bool Upper = false, bool WS = false>
 void check_integer() {
   constexpr unsigned LM = M / G, LN = N / G;
-  constexpr bool Fold = G == 2 && M == 128 && !Sparse;
+  constexpr bool Fold = (G == 2 && M == 128 && !Sparse) || (WS && M < 128);
+  static_assert(!WS || (G == 1 && !Mask && !Upper));
   constexpr unsigned Origin = Upper ? 16 : 0;
   static_assert(!Upper || (Sparse && LM == 64));
   unsigned *dst;
@@ -235,7 +255,7 @@ void check_integer() {
   cfg.numAttrs = 1;
   ASSERT_EQ(cudaLaunchKernelEx(&cfg,
                                integer_mma<G, M, N, SA, SB, TA, Saturate, Mask,
-                                           Init, Accumulate, Swizzle, Sparse, Upper>,
+                                           Init, Accumulate, Swizzle, Sparse, Upper, WS>,
                                dst),
             cudaSuccess);
   ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
@@ -246,14 +266,14 @@ void check_integer() {
   for (unsigned row = 0; row < 2 * M; ++row)
     for (unsigned col = 0; col < N; ++col) {
       const unsigned rank = row / LM % G, cluster = row / M, local = row % LM;
-      const unsigned physical = Fold       ? local + (col / (N / 2)) * 64
+      const unsigned physical = Fold       ? local + (col / (N / (128 / LM))) * LM
                                 : LM == 64 ? local / 16 * 32 + local % 16 + Origin
                                            : local;
       int64_t expected =
           Accumulate
               ? int64_t(Init) - ((Init & 0x80000000u) ? 0x100000000ll : 0)
               : 0;
-      const unsigned arow = local + (TA && Fold ? col / (N / 2) * 3 : 0);
+      const unsigned arow = local + (TA && Fold ? col / (N / (128 / LM)) * 3 : 0);
       for (unsigned k = 0; k < 32; ++k)
         expected +=
             operand_value(arow, k, cluster * G + rank, SA, false) *
@@ -328,4 +348,15 @@ TEST(Tcgen05SparseByteMma, PairedIntegerMasksAndSaturation) {
 TEST(Tcgen05SparseByteMma, PairedIntegerUpperHalfDatapaths) {
   check_integer<2, 128, 32, true, false, true, true, true, 0x80000100, true, 4, true, true>();
   check_integer<2, 128, 64, false, true, false, false, true, 7, true, 0, true, true>();
+}
+
+TEST(Tcgen05WsTypes, IntegerSignednessAndShapes) {
+  check_integer<1, 32, 64, false, false, false, false, false, 7, false, 0, false, false, true>();
+  check_integer<1, 64, 128, true, false, true, false, false, 7, true, 4, false, false, true>();
+  check_integer<1, 128, 256, false, true, true, false, false, 7, true, 0, false, false, true>();
+}
+TEST(Tcgen05WsTypes, IntegerSaturationAndSparse) {
+  check_integer<1, 32, 128, true, true, true, true, false, 0x7fffffff, true, 0, false, false, true>();
+  check_integer<1, 64, 64, false, false, false, false, false, 0x7fffffff, true, 0, true, false, true>();
+  check_integer<1, 128, 128, true, false, true, true, false, 0x80000000, true, 0, true, false, true>();
 }

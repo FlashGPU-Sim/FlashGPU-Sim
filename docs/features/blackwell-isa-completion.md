@@ -62,6 +62,20 @@ Rubin-only forms remain outside this change.
   lookup still requires an exact type/shape/storage match. New modifiers and
   contention combinations are not thereby hardware-qualified.
 
+- WS TF32, FP8/FP6/FP4 and I8, including sparse WS, now use the same
+  datatype/physical-layout backend. New representative cases pass 8 tests /
+  29 launches per frontend: all three M sizes, dense N64/128/256, sparse
+  N64/128, shared/TMEM A, packed transpose, F16 D and integer saturation.
+  TF32 collector tests overwrite backing B between fill/use/lastuse/discard.
+  The shared collector storage checks element width and integer/float domains.
+- Native TCGen05 ownership follows an immediately preceding ELECT when ptxas
+  reconverges the warp and emits a uniform instruction. Collector lookup,
+  completion commit and timing admission/issue use that same owner. Stale
+  elections and collective TMEM operations are excluded. The new lane3 TF32
+  fixture reproduced the prior SASS-only missing-fill failure; both frontends
+  now pass. Existing unscaled half execution also uses the generic adapter,
+  removing the duplicate half-only gather/collector/arithmetic path.
+
 Both frontends share arithmetic and layout code. Timed launches test the
 functional and resource-metadata paths together. Acceptance gates use the same
 executable for both frontends, and record executable, runtime and configuration
@@ -70,9 +84,8 @@ its cycle totals are not B200 calibration data.
 
 ## Work still in progress
 
-WS TF32/small-float/integer execution and WS sparse MMA, A collectors/fused ashift, descriptor modes and transfer
-cross-products are
-tracked separately. A form accepted by `ptxas` is not necessarily executed by
+A collectors/fused ashift, descriptor modes and transfer cross-products are
+tracked separately. Full legacy gates for the WS consolidation remain in progress. A form accepted by `ptxas` is not necessarily executed by
 the simulator. `tests/native/tcgen05_isa/compile_forms.py` makes this distinction
 explicit; its kernels must never be launched.
 

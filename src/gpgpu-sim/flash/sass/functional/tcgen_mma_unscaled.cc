@@ -1,4 +1,5 @@
-#include "../../tcgen05/sparse_mma.h"
+#include "../../tcgen05/ws_mma.h"
+#include "../tcgen_owner.h"
 #include "tcgen_mma_internal.h"
 namespace flash_gpgpu_sim {
 namespace sass {
@@ -9,27 +10,32 @@ dense_unscaled_mma(const instruction &inst, warp_state &state,
                    execution_context &context, uint32_t idesc, bool tmem_a,
                    uint32_t a_address, uint32_t destination, const operand &ar,
                    const operand &br, const uint32_t *disable_lanes,
-                   unsigned scale_input_d) {
+                   unsigned scale_input_d,
+                   tcgen05_ws_collector_control collector, uint64_t ws_mask) {
   constexpr bool half = std::is_same_v<T, uint16_t>;
   constexpr bool tf32 = std::is_same_v<T, uint32_t>;
-  const bool integer =
-      inst.opcode == "UTCIMMA" || inst.opcode == "UTCIMMA.2CTA";
+  const bool integer = inst.opcode == "UTCIMMA" ||
+                       inst.opcode == "UTCIMMA.2CTA" ||
+                       inst.opcode == "UTCIMMA.WS";
   const unsigned group =
       (inst.opcode == "UTCHMMA.2CTA" || inst.opcode == "UTCQMMA.2CTA" ||
        inst.opcode == "UTCIMMA.2CTA")
           ? 2
           : 1;
+  const bool ws = inst.opcode == "UTCHMMA.WS" || inst.opcode == "UTCQMMA.WS" ||
+                  inst.opcode == "UTCIMMA.WS";
   const bool sparse = idesc & 4;
-  if (inst.opcode == "UTCHMMA.WS" ||
-      !(sparse ? tcgen05_sparse_unscaled_descriptor_supported<T>(idesc, group,
-                                                                 integer)
-        : half ? tcgen05_f16_descriptor_supported(idesc, group)
+  if (!(ws       ? tcgen05_ws_descriptor_supported<T>(idesc, group, integer)
+        : sparse ? tcgen05_sparse_unscaled_descriptor_supported<T>(idesc, group,
+                                                                   integer)
+        : half   ? tcgen05_f16_descriptor_supported(idesc, group)
         : integer ? tcgen05_i8_descriptor_supported(idesc, group)
         : tf32    ? tcgen05_tf32_descriptor_supported(idesc, group)
                   : tcgen05_fp8_descriptor_supported(idesc, group)))
     return unsupported(inst, "unqualified unscaled MMA descriptor");
   const auto desc =
-      sparse
+      ws ? tcgen05_decode_ws_descriptor<T>(idesc, group, integer)
+      : sparse
           ? tcgen05_decode_sparse_unscaled_descriptor<T>(idesc, group, integer)
       : half    ? tcgen05_decode_f16_mma_descriptor(idesc, group)
       : integer ? tcgen05_decode_i8_mma_descriptor(idesc, group)
@@ -38,7 +44,10 @@ dense_unscaled_mma(const instruction &inst, warp_state &state,
   const auto m = desc.m, n = desc.n, local_m = m / group;
   // PTX Layout C: sparse M128/CTA2 uses half of each datapath,
   // whereas dense M128/CTA2 folds the N halves (Layout B).
-  const bool folded = group == 2 && m == 128 && !sparse;
+  const bool folded = (group == 2 && m == 128 && !sparse) || (ws && m < 128);
+  const unsigned max_shift = ws ? tcgen05_ws_max_shift(idesc) : 0;
+  if (ws && !tcgen05_ws_mask_supported(ws_mask, m, n, max_shift))
+    return unsupported(inst, "invalid WS B zero-column descriptor");
   if (!tcgen05_mma_tmem_alignment_supported(local_m, folded, destination,
                                             tmem_a, a_address) ||
       (tmem_a && desc.transpose_a))
@@ -72,7 +81,7 @@ dense_unscaled_mma(const instruction &inst, warp_state &state,
       const unsigned physical_row =
           !folded && local_m == 64 ? (row / 16) * 32 + row % 16 : row;
       if (!tmem[rank]->contains(destination + (physical_row << 16),
-                                folded ? n / 2 : n))
+                                folded ? n / (128 / local_m) : n))
         return unsupported(inst, "unscaled MMA destination exceeds allocation");
     }
     if (sparse)
@@ -101,8 +110,20 @@ dense_unscaled_mma(const instruction &inst, warp_state &state,
   std::vector<T> a, b;
   if ((!tmem_a && !gather(ad, m, sparse ? desc.k / 2 : desc.k, desc.a_type,
                           desc.transpose_a, a)) ||
-      !gather(bd, n, desc.k, desc.b_type, desc.transpose_b, b))
+      ((!ws || !collector.reuses()) &&
+       !gather(bd, n + max_shift, desc.k, desc.b_type, desc.transpose_b, b)))
     return unsupported(inst, "unscaled input outside mapped shared memory");
+  if (ws) {
+    const unsigned owner =
+        context.warp_id * kWarpLanes + tcgen05_owner_lane(inst, state);
+    if (!tmem[0]->memory.ws_b(
+            {0, 0}, owner, collector,
+            {n, desc.k, desc.b_type, desc.transpose_b, max_shift, integer}, b))
+      return unsupported(inst, "WS B reuse requires a compatible prior fill");
+    if (!tcgen05_ws_select_b(ws_mask, m, n, desc.k, max_shift, desc.transpose_b,
+                             b))
+      return unsupported(inst, "invalid WS B collector window");
+  }
   const auto &predicate = inst.operands.back();
   const bool accumulate =
       state.read_uniform_predicate(predicate.index) != predicate.negated;
@@ -165,7 +186,8 @@ dense_unscaled_mma(const instruction &inst, warp_state &state,
                        : integer ? tcgen05_mma_kind::i8
                        : tf32    ? tcgen05_mma_kind::tf32
                                  : tcgen05_mma_kind::fp8,
-                       desc, group, tmem_a);
+                       desc, group, tmem_a, ws, collector.reuses());
+  context.tcgen_mma_effect.ws = ws;
   context.tcgen_mma_effect.tmem_a = tmem_a;
   context.tcgen_mma_effect.shared_reads = std::move(shared_reads.reads);
   advance(inst, state);
@@ -175,20 +197,22 @@ step_result unscaled_mma(const instruction &inst, warp_state &state,
                          execution_context &context, uint32_t idesc,
                          bool tmem_a, uint32_t a_address, uint32_t destination,
                          const operand &ar, const operand &br,
-                         const uint32_t *disable_lanes,
-                         unsigned scale_input_d) {
+                         const uint32_t *disable_lanes, unsigned scale_input_d,
+                         tcgen05_ws_collector_control collector,
+                         uint64_t ws_mask) {
   if (inst.opcode == "UTCQMMA" || inst.opcode == "UTCQMMA.2CTA" ||
-      inst.opcode == "UTCIMMA" || inst.opcode == "UTCIMMA.2CTA")
-    return dense_unscaled_mma<uint8_t>(inst, state, context, idesc, tmem_a,
-                                       a_address, destination, ar, br,
-                                       disable_lanes, scale_input_d);
+      inst.opcode == "UTCIMMA" || inst.opcode == "UTCIMMA.2CTA" ||
+      inst.opcode == "UTCQMMA.WS" || inst.opcode == "UTCIMMA.WS")
+    return dense_unscaled_mma<uint8_t>(
+        inst, state, context, idesc, tmem_a, a_address, destination, ar, br,
+        disable_lanes, scale_input_d, collector, ws_mask);
   if (((idesc >> 7) & 7) != 2 && ((idesc >> 10) & 7) != 2)
-    return dense_unscaled_mma<uint16_t>(inst, state, context, idesc, tmem_a,
-                                        a_address, destination, ar, br,
-                                        disable_lanes, scale_input_d);
-  return dense_unscaled_mma<uint32_t>(inst, state, context, idesc, tmem_a,
-                                      a_address, destination, ar, br,
-                                      disable_lanes, scale_input_d);
+    return dense_unscaled_mma<uint16_t>(
+        inst, state, context, idesc, tmem_a, a_address, destination, ar, br,
+        disable_lanes, scale_input_d, collector, ws_mask);
+  return dense_unscaled_mma<uint32_t>(
+      inst, state, context, idesc, tmem_a, a_address, destination, ar, br,
+      disable_lanes, scale_input_d, collector, ws_mask);
 }
 } // namespace functional_detail
 } // namespace sass

@@ -1,6 +1,7 @@
 #include "timing_runtime.h"
 #include "../../panic.h"
 #include "../runtime/tensor_map.h"
+#include "../tcgen_owner.h"
 
 #include "../runtime/launch_geometry.h"
 
@@ -336,7 +337,7 @@ memory_space_t backend_space(memory_space space) {
 uint32_t instruction_execution_mask(const instruction &inst,
                                     const warp_state &warp) {
   if (!inst.has_guard)
-    return warp.active_mask;
+    return tcgen05_elected_mask(inst, warp, warp.active_mask);
   uint32_t result = 0;
   for (unsigned lane = 0; lane < kWarpLanes; ++lane) {
     const uint32_t lane_mask = uint32_t{1} << lane;
@@ -352,7 +353,7 @@ uint32_t instruction_execution_mask(const instruction &inst,
     if (predicate != inst.guard.negated)
       result |= lane_mask;
   }
-  return result;
+  return tcgen05_elected_mask(inst, warp, result);
 }
 
 inst_t::tma_dyn_info_t backend_tma_effect(const functional_tma_effect &effect) {
@@ -565,6 +566,16 @@ uint64_t timing_runtime::pc(unsigned hardware_warp_id) const {
 uint32_t timing_runtime::active_mask(unsigned hardware_warp_id) const {
   timing_cta_state &cta = impl_->cta_for_warp(hardware_warp_id);
   return cta.warps[cta.local_warp(hardware_warp_id)].active_mask;
+}
+
+uint32_t timing_runtime::issue_mask(unsigned hardware_warp_id) const {
+  timing_cta_state &cta = impl_->cta_for_warp(hardware_warp_id);
+  const auto &warp = cta.warps[cta.local_warp(hardware_warp_id)];
+  const auto *inst = impl_->image_->functional_frontend().fetch(
+      impl_->image_->name(), warp.pc);
+  return inst && tcgen05_single_thread_instruction(*inst)
+             ? instruction_execution_mask(*inst, warp)
+             : warp.active_mask;
 }
 
 bool timing_runtime::has_warp(unsigned hardware_warp_id) const {

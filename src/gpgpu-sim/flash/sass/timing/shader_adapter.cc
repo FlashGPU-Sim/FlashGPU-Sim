@@ -60,7 +60,7 @@ public:
 
     active_mask_t &mask = active_masks_.at(warp_id);
     mask.reset();
-    const uint32_t sass_mask = runtime_.active_mask(warp_id);
+    const uint32_t sass_mask = runtime_.issue_mask(warp_id);
     for (unsigned lane = 0; lane < core_.m_config->warp_size; ++lane)
       mask.set(lane, (sass_mask & (uint32_t{1} << lane)) != 0);
     return mask;

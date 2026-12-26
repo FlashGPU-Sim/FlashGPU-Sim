@@ -122,10 +122,14 @@ public:
                          unsigned columns, bool folded,
                          const uint32_t *disable_lanes = nullptr);
 
-  bool ws_half_b(const tcgen05_tmem_scope_t &scope, unsigned owner,
-                 tcgen05_ws_collector_control control,
-                 tcgen05_ws_half_signature signature,
-                 std::vector<uint16_t> &values);
+  template <typename T>
+  bool ws_b(const tcgen05_tmem_scope_t &scope, unsigned owner,
+            tcgen05_ws_collector_control control,
+            tcgen05_ws_signature signature, std::vector<T> &values) {
+    std::lock_guard<tcgen05_tmem_spinlock_t> guard(m_mutex);
+    return get_or_create_scope(scope).ws_collectors.apply(owner, control,
+                                                          signature, values);
+  }
 
   // Move eight words from row i+1 to row i in each of four 32-row regions.
   // Each region's last row is retained, matching B200 measurements.
@@ -136,7 +140,7 @@ public:
 
 private:
   struct scope_state_t {
-    tcgen05_ws_half_collectors ws_collectors;
+    tcgen05_ws_collectors ws_collectors;
     uint32_t last_allocation_ncols = 0;
     bool permit_relinquished = false;
     bool pending_pair = false;

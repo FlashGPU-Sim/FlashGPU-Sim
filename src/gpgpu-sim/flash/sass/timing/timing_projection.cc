@@ -1165,7 +1165,7 @@ void populate_registers(const instruction &source, timing_instruction &target) {
         index == 5 &&
         source.operands[index].kind == operand_kind::kUniformRegister) {
       const auto &mask = source.operands[index];
-      const unsigned words = source.opcode == "UTCHMMA.WS"         ? 2
+      const unsigned words = has_modifier(source.opcode, "WS")     ? 2
                              : has_modifier(source.opcode, "2CTA") ? 8
                                                                    : 4;
       if (mask.kind != operand_kind::kUniformRegister ||

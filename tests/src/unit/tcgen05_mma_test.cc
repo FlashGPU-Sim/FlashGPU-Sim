@@ -3,6 +3,7 @@
 #include "gpgpu-sim/flash/tcgen05.h"
 #include "gpgpu-sim/flash/tcgen05/dense_unscaled.h"
 #include "gpgpu-sim/flash/tcgen05/scaled_mma.h"
+#include "gpgpu-sim/flash/tcgen05/ws_mma.h"
 
 #include <cmath>
 #include <cstring>
@@ -992,4 +993,35 @@ TEST(Tcgen05TmemTest, WsM32QuarterLayoutHasIndependentPhysicalImages) {
       EXPECT_FALSE(tcgen05_f16_descriptor_supported(raw, 2, true));
     }
   EXPECT_FALSE(tcgen05_f16_descriptor_supported(make_f16_idesc(32, 64) | (3u << 30), 1, true));
+}
+
+TEST(Tcgen05Mma, WsDescriptorsKeepDatatypeRulesAndSeparateShiftFromK) {
+  for (unsigned m : {32u, 64u, 128u})
+    for (unsigned n : {64u, 128u, 256u})
+      for (unsigned shift = 0; shift < 4; ++shift) {
+        const auto fields = (m / 16 << 24) | (n / 8 << 17) | (shift << 30);
+        const auto tf = fields | 0x10 | (2 << 7) | (2 << 10);
+        const auto fp = fields | 0x10;
+        const auto in = fields | 0x20 | (1 << 7) | 8;
+        const bool valid = m != 32 || shift != 3;
+        EXPECT_EQ(tcgen05_ws_descriptor_supported<uint32_t>(tf, 1), valid);
+        EXPECT_EQ(tcgen05_ws_descriptor_supported<uint8_t>(fp, 1), valid);
+        EXPECT_EQ(tcgen05_ws_descriptor_supported<uint8_t>(in, 1, true), valid);
+        if (valid) {
+          EXPECT_EQ(tcgen05_decode_ws_descriptor<uint32_t>(tf, 1).k, 8u);
+          EXPECT_EQ(tcgen05_decode_ws_descriptor<uint8_t>(fp, 1).m, m);
+          EXPECT_TRUE(tcgen05_decode_ws_descriptor<uint8_t>(in, 1, true).saturate);
+        }
+        EXPECT_FALSE(tcgen05_ws_descriptor_supported<uint8_t>(fp, 2));
+        EXPECT_FALSE(tcgen05_ws_descriptor_supported<uint8_t>(fp | (1u << 29), 1));
+        EXPECT_EQ(tcgen05_ws_descriptor_supported<uint32_t>(tf | 5, 1), valid && n != 256);
+        EXPECT_FALSE(tcgen05_ws_descriptor_supported<uint8_t>(fp | 5, 1));
+      }
+}
+
+TEST(Tcgen05Mma, WsTf32QuarterShapeUsesCommonArithmetic) {
+  const std::vector<uint32_t> a(32 * 8, tcgen05_f32_to_bits(2));
+  const std::vector<uint32_t> b(16 * 8, tcgen05_f32_to_bits(3));
+  const auto result = tcgen05_mma_tf32_compute_words(32, 16, a, b, {}, false);
+  EXPECT_EQ(result, std::vector<uint32_t>(32 * 16, tcgen05_f32_to_bits(48)));
 }

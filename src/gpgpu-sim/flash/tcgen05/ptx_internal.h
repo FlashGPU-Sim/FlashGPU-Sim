@@ -22,6 +22,8 @@ std::vector<uint32_t> tcgen05_read_disable_output_lanes(const operand_info &,
                                                         unsigned);
 unsigned tcgen05_read_scale_input_d(const ptx_instruction *, ptx_thread_info *,
                                     unsigned);
+tcgen05_ws_collector_control
+tcgen05_ws_collector_control_ptx(const ptx_instruction *);
 void tcgen05_mma_unscaled_ptx(const ptx_instruction *, ptx_thread_info *);
 mem_addr_t tcgen05_eval_address(const operand_info &, ptx_thread_info *);
 } // namespace flash_gpgpu_sim

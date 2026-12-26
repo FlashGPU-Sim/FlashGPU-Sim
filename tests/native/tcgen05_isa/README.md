@@ -67,3 +67,8 @@ Sparse M128/CTA2 uses **Layout C**, not the folded dense Layout B. The paired
 fixtures now read all N columns from sixteen datapaths in each warp partition,
 with the same0/16 alignment in A, D and metadata. Tests cover both alignments;
 the old folded model fails the corrected numerical oracle.
+
+The WS-type follow-up adds `Tcgen05WsTypes.*` (8 tests / 29 launches). These
+include nonzero issuing-lane TF32 collectors whose B storage changes after
+fill, sparse metadata and integer saturation. Native correctness is pending;
+local PTX/SASS numerical passes do not constitute timing calibration.

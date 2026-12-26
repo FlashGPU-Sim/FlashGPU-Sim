@@ -1,6 +1,7 @@
 #include "../../tcgen05/copy.h"
 #include "../decode/operand_parser.h"
 #include "../decode/tmem_instruction.h"
+#include "../tcgen_owner.h"
 #include "internal.h"
 #include "tmem_internal.h"
 namespace flash_gpgpu_sim {
@@ -164,12 +165,7 @@ step_result commit(const instruction &inst, warp_state &state,
   // A one-bit mask uses the same delayed cluster completion path as multicast.
   effect.multicast_mask =
       multicast || (context.cluster && owner != context.cga_cta_id) ? mask : 0;
-  for (unsigned lane = 0; lane < kWarpLanes; ++lane)
-    if ((state.active_mask & (1u << lane)) &&
-        lane_executes(inst, state, lane)) {
-      context.record_mbarrier_effect(lane, effect);
-      break;
-    }
+  context.record_mbarrier_effect(tcgen05_owner_lane(inst, state), effect);
   advance(inst, state);
   return {step_status::kAdvanced, {}};
 }

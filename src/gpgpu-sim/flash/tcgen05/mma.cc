@@ -436,7 +436,8 @@ std::vector<uint32_t> tcgen05_mma_tf32_compute_words(
     bool accumulate, bool negate_a, bool negate_b, unsigned scale_input_d,
     bool transpose_a, bool transpose_b, unsigned reduction_k) {
   assert(scale_input_d <= 15);
-  assert((m == 64 || m == 128 || m == 256) && n >= 8 && n <= 256 && n % 8 == 0);
+  assert((m == 32 || m == 64 || m == 128 || m == 256) && n >= 8 && n <= 256 &&
+         n % 8 == 0);
   assert(reduction_k == 8 || reduction_k == 16);
   assert(a.size() == m * reduction_k && b.size() == n * reduction_k);
   assert(!accumulate || input_d.size() == m * n);

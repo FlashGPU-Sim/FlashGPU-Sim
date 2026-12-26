@@ -1469,7 +1469,8 @@ TEST(SassTimingProjectionTest, TmemCopyUsesCommonShapeTimingIndices) {
 
 TEST(SassTimingProjectionTest, DenseMmaProjectsWholeOutputMaskGroup) {
   for (const auto &entry :
-       {std::make_pair("UTCHMMA.WS", 2u), std::make_pair("UTCHMMA", 4u),
+       {std::make_pair("UTCHMMA.WS", 2u), std::make_pair("UTCQMMA.WS", 2u),
+        std::make_pair("UTCIMMA.WS", 2u), std::make_pair("UTCHMMA", 4u),
         std::make_pair("UTCHMMA.2CTA", 8u), std::make_pair("UTCIMMA", 4u),
         std::make_pair("UTCIMMA.2CTA", 8u)}) {
     const unsigned words = entry.second;

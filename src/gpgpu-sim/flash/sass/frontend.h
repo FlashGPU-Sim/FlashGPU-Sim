@@ -66,6 +66,10 @@ enum class mbarrier_try_wait_state : uint8_t {
 struct warp_state {
   uint64_t pc = 0;
   uint32_t active_mask = 0xffffffffu;
+  // ptxas may predicate ELECT on one logical issuer but leave the following
+  // native TCGen05 instruction uniform across the reconverged warp.
+  uint64_t last_elect_pc = UINT64_MAX;
+  unsigned last_elect_lane = kWarpLanes;
   std::array<std::array<uint32_t, kVectorRegisters>, kWarpLanes> registers{};
   std::array<std::bitset<kPredicateRegisters>, kWarpLanes> predicates{};
   std::array<uint32_t, kUniformRegisters> uniform_registers{};

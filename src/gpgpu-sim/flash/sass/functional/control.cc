@@ -775,6 +775,8 @@ step_result execute_elect(const instruction &inst, warp_state &state,
         lane_executes(inst, state, lane))
       state.write_predicate(lane, destination->index, lane == elected_lane);
   }
+  state.last_elect_pc = inst.pc;
+  state.last_elect_lane = elected_lane;
   if (elected_lane != kWarpLanes)
     state.write_uniform_register(leader->index, elected_lane);
   advance(inst, state);

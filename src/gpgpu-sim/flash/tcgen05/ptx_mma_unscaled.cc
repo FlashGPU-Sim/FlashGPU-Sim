@@ -1,7 +1,7 @@
 #include "../../gpu-sim.h"
 #include "operands.h"
 #include "ptx_internal.h"
-#include "sparse_mma.h"
+#include "ws_mma.h"
 class ptx_recognizer;
 typedef void *yyscan_t;
 #include "ptx.tab.h"
@@ -16,30 +16,43 @@ static void dense_unscaled_mma_ptx(const ptx_instruction *inst,
   const bool tmem_a = inst->operand_lookup(1).is_memory_operand();
   constexpr bool tf32 = std::is_same_v<T, uint32_t>;
   const bool integer = tcgen05_has_option(inst, TCGEN05_KIND_I8_OPTION);
+  const bool ws = tcgen05_has_option(inst, TCGEN05_WS_OPTION);
+  const auto collector = tcgen05_ws_collector_control_ptx(inst);
   const bool sparse = tcgen05_has_option(inst, TCGEN05_SP_OPTION);
   constexpr bool half = std::is_same_v<T, uint16_t>;
   const unsigned descriptor_operand = sparse ? 4 : 3;
   const auto raw = tcgen05_read_operand(inst, thread, descriptor_operand).u32;
   const auto desc =
-      sparse ? tcgen05_decode_sparse_unscaled_descriptor<T>(raw, group, integer)
-      : half ? tcgen05_decode_f16_mma_descriptor(raw, group)
+      ws ? tcgen05_decode_ws_descriptor<T>(raw, group, integer)
+      : sparse
+          ? tcgen05_decode_sparse_unscaled_descriptor<T>(raw, group, integer)
+      : half    ? tcgen05_decode_f16_mma_descriptor(raw, group)
       : integer ? tcgen05_decode_i8_mma_descriptor(raw, group)
       : tf32    ? tcgen05_decode_tf32_mma_descriptor(raw, group)
                 : tcgen05_decode_fp8_mma_descriptor(raw, group);
   const auto m = desc.m, n = desc.n, local_m = m / group;
   // PTX Layout C: sparse M128/CTA2 uses half of each datapath,
   // whereas dense M128/CTA2 folds the N halves (Layout B).
-  const bool folded = group == 2 && m == 128 && !sparse;
+  const bool folded = (group == 2 && m == 128 && !sparse) || (ws && m < 128);
   unsigned enable = descriptor_operand + 1;
   std::vector<uint32_t> disable_lanes(4 * group, 0);
   if (inst->operand_lookup(enable).is_vector()) {
+    assert(!ws);
     disable_lanes = tcgen05_read_disable_output_lanes(
         inst->operand_lookup(enable), thread, group);
     ++enable;
   }
-  assert(tf32 || half || inst->get_num_operands() == enable + 1);
+  assert(ws || tf32 || half || inst->get_num_operands() == enable + 1);
+  assert(!ws || inst->get_num_operands() == enable + 1 ||
+         inst->get_num_operands() == enable + 2);
+  const unsigned max_shift = ws ? tcgen05_ws_max_shift(raw) : 0;
+  const uint64_t ws_mask =
+      ws && inst->get_num_operands() == enable + 2
+          ? tcgen05_read_u64_operand(inst, thread, enable + 1).u64
+          : 0;
+  assert(!ws || tcgen05_ws_mask_supported(ws_mask, m, n, max_shift));
   const unsigned scale_input_d =
-      tcgen05_read_scale_input_d(inst, thread, enable);
+      ws ? 0 : tcgen05_read_scale_input_d(inst, thread, enable);
   const bool accumulate =
       tcgen05_read_enable_input_d(inst->operand_lookup(enable), thread);
   auto scope = [&](unsigned rank) {
@@ -71,7 +84,22 @@ static void dense_unscaled_mma_ptx(const ptx_instruction *inst,
     assert(ok);
     return values;
   };
-  const auto b = gather(2, n);
+  std::vector<T> b;
+  if (!ws || !collector.reuses())
+    b = gather(2, n + max_shift);
+  if (ws) {
+    const unsigned owner =
+        thread->get_tid().x +
+        thread->get_ntid().x *
+            (thread->get_tid().y + thread->get_ntid().y * thread->get_tid().z);
+    const bool valid = tm.ws_b(
+        scope(0), owner, collector,
+        {n, desc.k, desc.b_type, desc.transpose_b, max_shift, integer}, b);
+    assert(valid && "WS B reuse requires a compatible prior fill");
+    const bool selected = tcgen05_ws_select_b(ws_mask, m, n, desc.k, max_shift,
+                                              desc.transpose_b, b);
+    assert(selected);
+  }
   std::vector<uint32_t> input;
   if (accumulate)
     for (unsigned rank = 0; rank < group; ++rank) {
@@ -133,7 +161,7 @@ static void dense_unscaled_mma_ptx(const ptx_instruction *inst,
                                 : integer ? tcgen05_mma_kind::i8
                                 : tf32    ? tcgen05_mma_kind::tf32
                                           : tcgen05_mma_kind::fp8,
-                                desc, group, tmem_a);
+                                desc, group, tmem_a, ws, collector.reuses());
   tcgen05_account_shared(timing.mma, shared_reads.reads);
   const_cast<ptx_instruction *>(inst)->set_tcgen05_dyn_info(
       thread->get_laneid(), timing);

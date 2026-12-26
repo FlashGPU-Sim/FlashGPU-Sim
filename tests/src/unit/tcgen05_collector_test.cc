@@ -6,12 +6,12 @@
 using namespace flash_gpgpu_sim;
 using Op = tcgen05_collector_op;
 namespace {
-constexpr tcgen05_ws_half_signature shape{64, 16, 0, false};
+constexpr tcgen05_ws_signature shape{64, 16, 0, false};
 std::vector<uint16_t> data(unsigned value) {
   return std::vector<uint16_t>(1024, value);
 }
 TEST(Tcgen05Collector, SlotsAndOwnersDoNotAlias) {
-  tcgen05_ws_half_collectors state;
+  tcgen05_ws_collectors state;
   for (unsigned slot = 0; slot < 4; ++slot)
     for (unsigned owner : {0u, 32u}) {
       auto v = data(slot + owner);
@@ -25,7 +25,7 @@ TEST(Tcgen05Collector, SlotsAndOwnersDoNotAlias) {
     }
 }
 TEST(Tcgen05Collector, LastuseAndDiscardInvalidateOnlySelectedSlot) {
-  tcgen05_ws_half_collectors state;
+  tcgen05_ws_collectors state;
   auto v = data(3);
   ASSERT_TRUE(state.apply(0, {0, Op::fill}, shape, v));
   ASSERT_TRUE(state.apply(0, {1, Op::fill}, shape, v));
@@ -41,16 +41,16 @@ TEST(Tcgen05Collector, LastuseAndDiscardInvalidateOnlySelectedSlot) {
   EXPECT_EQ(v, data(7));
 }
 TEST(Tcgen05Collector, RejectsMissingIncompatibleAndMalformedInputs) {
-  tcgen05_ws_half_collectors state;
+  tcgen05_ws_collectors state;
   auto v = data(3);
   EXPECT_FALSE(state.apply(0, {0, Op::use}, shape, v));
   EXPECT_FALSE(state.apply(0, {4, Op::fill}, shape, v));
   ASSERT_TRUE(state.apply(0, {0, Op::fill}, shape, v));
   v = data(99);
-  for (auto other : {tcgen05_ws_half_signature{128, 16, 0, false},
-                     tcgen05_ws_half_signature{64, 32, 0, false},
-                     tcgen05_ws_half_signature{64, 16, 1, false},
-                     tcgen05_ws_half_signature{64, 16, 0, true}})
+  for (auto other : {tcgen05_ws_signature{128, 16, 0, false},
+                     tcgen05_ws_signature{64, 32, 0, false},
+                     tcgen05_ws_signature{64, 16, 1, false},
+                     tcgen05_ws_signature{64, 16, 0, true}})
     EXPECT_FALSE(state.apply(0, {0, Op::lastuse}, other, v));
   EXPECT_EQ(v, data(99));
   ASSERT_TRUE(state.apply(0, {0, Op::use}, shape, v));
@@ -62,13 +62,13 @@ TEST(Tcgen05Collector, RejectsMissingIncompatibleAndMalformedInputs) {
 TEST(Tcgen05Collector, CtaRetirementAndResetClearBanks) {
   tcgen05_tmem_manager_t memory;
   auto v = data(5);
-  ASSERT_TRUE(memory.ws_half_b({0, 0}, 0, {0, Op::fill}, shape, v));
-  ASSERT_TRUE(memory.ws_half_b({0, 1}, 0, {0, Op::fill}, shape, v));
+  ASSERT_TRUE(memory.ws_b({0, 0}, 0, {0, Op::fill}, shape, v));
+  ASSERT_TRUE(memory.ws_b({0, 1}, 0, {0, Op::fill}, shape, v));
   memory.clear_cta(0, 0);
-  EXPECT_FALSE(memory.ws_half_b({0, 0}, 0, {0, Op::use}, shape, v));
-  EXPECT_TRUE(memory.ws_half_b({0, 1}, 0, {0, Op::use}, shape, v));
+  EXPECT_FALSE(memory.ws_b({0, 0}, 0, {0, Op::use}, shape, v));
+  EXPECT_TRUE(memory.ws_b({0, 1}, 0, {0, Op::use}, shape, v));
   memory.reset();
-  EXPECT_FALSE(memory.ws_half_b({0, 1}, 0, {0, Op::use}, shape, v));
+  EXPECT_FALSE(memory.ws_b({0, 1}, 0, {0, Op::use}, shape, v));
 }
 TEST(Tcgen05Collector, NativeControlsAndContextGate) {
   for (unsigned slot = 0; slot < 4; ++slot)
@@ -84,12 +84,14 @@ TEST(Tcgen05Collector, NativeControlsAndContextGate) {
       EXPECT_EQ(control.slot, slot);
       EXPECT_EQ(control.op, op);
       sass::instruction inst;
-      inst.opcode = "UTCHMMA.WS";
       inst.operand_text =
           "gdesc[UR2]," + raw + ",tmem[UR6],tmem[URZ],idesc[UR8],UP0";
-      sass::parse_instruction_operands(inst);
-      ASSERT_TRUE(inst.operands_structured);
-      EXPECT_EQ(inst.operands[1].descriptor_register, 4u);
+      for (const char *opcode : {"UTCHMMA.WS", "UTCQMMA.WS", "UTCIMMA.WS"}) {
+        inst.opcode = opcode;
+        sass::parse_instruction_operands(inst);
+        ASSERT_TRUE(inst.operands_structured);
+        EXPECT_EQ(inst.operands[1].descriptor_register, 4u);
+      }
       if (raw != "gdesc[UR4]") {
         inst.opcode = "UTCHMMA";
         sass::parse_instruction_operands(inst);
@@ -145,8 +147,8 @@ TEST(Tcgen05WsMask, ReservedBitsAndShiftBounds) {
 
 TEST(Tcgen05WsMask, CollectorKeepsRawShiftWindowAcrossPerInstructionMasks) {
   for (bool transpose : {false, true}) {
-    tcgen05_ws_half_collectors state;
-    tcgen05_ws_half_signature signature{64, 16, 0, transpose, 32};
+    tcgen05_ws_collectors state;
+    tcgen05_ws_signature signature{64, 16, 0, transpose, 32};
     std::vector<uint16_t> raw(96 * 16);
     for (unsigned c = 0; c < 96; ++c)
       for (unsigned k = 0; k < 16; ++k)
@@ -172,7 +174,7 @@ TEST(Tcgen05WsMask, CollectorKeepsRawShiftWindowAcrossPerInstructionMasks) {
 }
 
 TEST(Tcgen05WsMask, RejectionDoesNotAlterOperandOrCollector) {
-  tcgen05_ws_half_collectors state;
+  tcgen05_ws_collectors state;
   auto values = data(17), previous = values;
   ASSERT_TRUE(state.apply(0, {0, Op::fill}, shape, values));
   EXPECT_FALSE(tcgen05_ws_select_b(1ull << 36, 64, 64, 16, 0, false, values));
@@ -201,4 +203,24 @@ TEST(Tcgen05WsMask, B200StartCountSaturatesWithinFirstSpan) {
       }
     }
   }
+}
+
+TEST(Tcgen05Collector, DatatypeWidthsAndIntegerDomainsCannotAlias) {
+  tcgen05_ws_collectors state;
+  std::vector<uint8_t> bytes(1024, 0x91);
+  auto signature = shape;
+  ASSERT_TRUE(state.apply(0, {2, Op::fill}, signature, bytes));
+  std::vector<uint32_t> words;
+  EXPECT_FALSE(state.apply(0, {2, Op::use}, signature, words));
+  signature.integer = true;
+  EXPECT_FALSE(state.apply(0, {2, Op::use}, signature, bytes));
+  signature.integer = false;
+  bytes.clear();
+  ASSERT_TRUE(state.apply(0, {2, Op::lastuse}, signature, bytes));
+  EXPECT_EQ(bytes, std::vector<uint8_t>(1024, 0x91));
+  words.assign(1024, 0x40123456);
+  ASSERT_TRUE(state.apply(0, {2, Op::fill}, signature, words));
+  words.clear();
+  ASSERT_TRUE(state.apply(0, {2, Op::lastuse}, signature, words));
+  EXPECT_EQ(words, std::vector<uint32_t>(1024, 0x40123456));
 }

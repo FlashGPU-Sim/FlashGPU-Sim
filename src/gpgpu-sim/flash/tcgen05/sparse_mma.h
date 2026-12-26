@@ -90,8 +90,8 @@ bool tcgen05_expand_sparse_a(const tcgen05_mma_descriptor_t &d,
     assert(metadata[rank].size() == 256);
     assert(tmem_a.empty() || tmem_a[rank].size() == 128 * packed_k);
     for (unsigned row = 0; row < local_m; ++row)
-      for (unsigned part = 0; part < (folded ? 2u : 1u); ++part) {
-        const unsigned physical = folded ? row + part * 64
+      for (unsigned part = 0; part < (folded ? 128u / local_m : 1u); ++part) {
+        const unsigned physical = folded ? row + part * local_m
                                   : local_m == 64
                                       ? row / 16 * 32 + row % 16 + origin
                                       : row;

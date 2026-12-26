@@ -16,24 +16,26 @@ struct tcgen05_ws_collector_control {
            op == tcgen05_collector_op::lastuse;
   }
 };
-struct tcgen05_ws_half_signature {
+struct tcgen05_ws_signature {
   unsigned n, k, format;
   bool transpose;
   unsigned max_shift = 0;
-  bool operator==(const tcgen05_ws_half_signature &other) const {
+  bool integer = false;
+  bool operator==(const tcgen05_ws_signature &other) const {
     return n == other.n && k == other.k && format == other.format &&
-           transpose == other.transpose && max_shift == other.max_shift;
+           transpose == other.transpose && max_shift == other.max_shift &&
+           integer == other.integer;
   }
 };
 
 // CTA-local banks, separated by the issuing thread. They cache unmodified
 // logical B values, before negation or any per-instruction arithmetic.
 // The owning TMEM scope clears these together with CTA retirement/reset.
-class tcgen05_ws_half_collectors {
+class tcgen05_ws_collectors {
 public:
+  template <typename T>
   bool apply(unsigned owner, tcgen05_ws_collector_control control,
-             tcgen05_ws_half_signature signature,
-             std::vector<uint16_t> &values) {
+             tcgen05_ws_signature signature, std::vector<T> &values) {
     if (control.slot >= 4 || signature.n == 0 || signature.k == 0)
       return false;
     auto found = banks_.find(owner);
@@ -41,9 +43,10 @@ public:
       if (found == banks_.end())
         return false;
       auto &entry = found->second[control.slot];
-      if (!entry.valid || !(entry.signature == signature))
+      if (!entry.valid || entry.bytes != sizeof(T) ||
+          !(entry.signature == signature))
         return false;
-      values = entry.values;
+      values.assign(entry.values.begin(), entry.values.end());
       if (control.op == tcgen05_collector_op::lastuse)
         entry = {};
       return true;
@@ -52,7 +55,8 @@ public:
         std::size_t(signature.n + signature.max_shift) * signature.k)
       return false;
     if (control.op == tcgen05_collector_op::fill) {
-      banks_[owner][control.slot] = {true, signature, values};
+      banks_[owner][control.slot] = {
+          true, signature, sizeof(T), {values.begin(), values.end()}};
       return true;
     }
     if (control.op != tcgen05_collector_op::discard)
@@ -65,8 +69,9 @@ public:
 private:
   struct entry {
     bool valid = false;
-    tcgen05_ws_half_signature signature{};
-    std::vector<uint16_t> values;
+    tcgen05_ws_signature signature{};
+    unsigned bytes = 0;
+    std::vector<uint32_t> values;
   };
   std::map<unsigned, std::array<entry, 4>> banks_;
 };
