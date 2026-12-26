@@ -18,6 +18,9 @@ struct tcgen05_mma_metadata {
   tcgen05_native_profile profile = tcgen05_native_profile::unknown;
   unsigned m = 0, n = 0, k = 0, group = 1;
   bool tmem_a = false, ws = false, sparse = false;
+  bool a_reuse = false; // A is served by the instruction collector, not memory.
+  bool a_shift =
+      false; // Fused TMEM writeback; timing not independently calibrated.
   unsigned shared_bytes[2][2] = {}; // peer rank, 128KiB address region
 };
 // Profile lookup is deliberately exact. Different accumulators, transpose,

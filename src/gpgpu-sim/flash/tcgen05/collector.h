@@ -8,13 +8,13 @@
 
 namespace flash_gpgpu_sim {
 enum class tcgen05_collector_op { discard, fill, use, lastuse };
+inline bool tcgen05_collector_reuses(tcgen05_collector_op op) {
+  return op == tcgen05_collector_op::use || op == tcgen05_collector_op::lastuse;
+}
 struct tcgen05_ws_collector_control {
   unsigned slot = 0;
   tcgen05_collector_op op = tcgen05_collector_op::discard;
-  bool reuses() const {
-    return op == tcgen05_collector_op::use ||
-           op == tcgen05_collector_op::lastuse;
-  }
+  bool reuses() const { return tcgen05_collector_reuses(op); }
 };
 struct tcgen05_ws_signature {
   unsigned n, k, format;
@@ -28,51 +28,80 @@ struct tcgen05_ws_signature {
   }
 };
 
-// CTA-local banks, separated by the issuing thread. They cache unmodified
-// logical B values, before negation or any per-instruction arithmetic.
-// The owning TMEM scope clears these together with CTA retirement/reset.
-class tcgen05_ws_collectors {
+// Raw operand banks, CTA-local and separated by issuing thread. The owning
+// TMEM scope clears both A and WS B banks at CTA retirement/reset.
+template <typename Signature, unsigned Slots> class tcgen05_operand_collectors {
 public:
   template <typename T>
-  bool apply(unsigned owner, tcgen05_ws_collector_control control,
-             tcgen05_ws_signature signature, std::vector<T> &values) {
-    if (control.slot >= 4 || signature.n == 0 || signature.k == 0)
+  bool apply(unsigned owner, unsigned slot, tcgen05_collector_op op,
+             Signature signature, std::size_t size, std::vector<T> &values) {
+    if (slot >= Slots || !size)
       return false;
     auto found = banks_.find(owner);
-    if (control.reuses()) {
+    if (tcgen05_collector_reuses(op)) {
       if (found == banks_.end())
         return false;
-      auto &entry = found->second[control.slot];
+      auto &entry = found->second[slot];
       if (!entry.valid || entry.bytes != sizeof(T) ||
           !(entry.signature == signature))
         return false;
       values.assign(entry.values.begin(), entry.values.end());
-      if (control.op == tcgen05_collector_op::lastuse)
+      if (op == tcgen05_collector_op::lastuse)
         entry = {};
       return true;
     }
-    if (values.size() !=
-        std::size_t(signature.n + signature.max_shift) * signature.k)
-      return false;
-    if (control.op == tcgen05_collector_op::fill) {
-      banks_[owner][control.slot] = {
+    if (op == tcgen05_collector_op::fill) {
+      if (values.size() != size)
+        return false;
+      banks_[owner][slot] = {
           true, signature, sizeof(T), {values.begin(), values.end()}};
       return true;
     }
-    if (control.op != tcgen05_collector_op::discard)
+    if (op != tcgen05_collector_op::discard)
       return false;
     if (found != banks_.end())
-      found->second[control.slot] = {};
+      found->second[slot] = {};
     return true;
   }
 
 private:
   struct entry {
     bool valid = false;
-    tcgen05_ws_signature signature{};
+    Signature signature{};
     unsigned bytes = 0;
     std::vector<uint32_t> values;
   };
-  std::map<unsigned, std::array<entry, 4>> banks_;
+  std::map<unsigned, std::array<entry, Slots>> banks_;
 };
+class tcgen05_ws_collectors {
+public:
+  template <typename T>
+  bool apply(unsigned owner, tcgen05_ws_collector_control control,
+             tcgen05_ws_signature signature, std::vector<T> &values) {
+    if (!signature.n || !signature.k ||
+        (!control.reuses() &&
+         values.size() !=
+             std::size_t(signature.n + signature.max_shift) * signature.k))
+      return false;
+    return banks_.apply(
+        owner, control.slot, control.op, signature,
+        std::size_t(signature.n + signature.max_shift) * signature.k, values);
+  }
+
+private:
+  tcgen05_operand_collectors<tcgen05_ws_signature, 4> banks_;
+};
+// A is stored before negation, scale multiplication or sparse expansion.
+// N, source address and transpose are deliberately not part of its identity:
+// source layouts are normalized to physical datapaths before filling the bank.
+struct tcgen05_a_signature {
+  unsigned m, k, group, format, origin;
+  bool folded, sparse, integer, compact;
+  bool operator==(const tcgen05_a_signature &b) const {
+    return m == b.m && k == b.k && group == b.group && format == b.format &&
+           origin == b.origin && folded == b.folded && sparse == b.sparse &&
+           integer == b.integer && compact == b.compact;
+  }
+};
+using tcgen05_a_collectors = tcgen05_operand_collectors<tcgen05_a_signature, 1>;
 } // namespace flash_gpgpu_sim

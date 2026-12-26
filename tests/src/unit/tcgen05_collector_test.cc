@@ -1,4 +1,5 @@
 #include <gtest/gtest.h>
+#include "gpgpu-sim/flash/tcgen05/a_collector.h"
 #include "gpgpu-sim/flash/sass/decode/operand_parser.h"
 #include "gpgpu-sim/flash/sass/decode/tcgen_collector.h"
 #include "gpgpu-sim/flash/tcgen05/tmem.h"
@@ -110,18 +111,24 @@ TEST(Tcgen05Collector, NativeControlsAndContextGate) {
 TEST(Tcgen05WsMask, PtxExamplesAndSegmentStartCounts) {
   const uint64_t base = (1ull << 39) | (2ull << 40) | (3ull << 48);
   // Bits written here in column order, from low to high, as in the manual.
-  const char *patterns[] = {"0000111", "1110000", "1100001", "0011100", "0001110"};
+  const char *patterns[] = {"0000111", "1110000", "1100001", "0011100",
+                            "0001110"};
   for (unsigned col = 0; col < 128; ++col)
-    EXPECT_EQ(tcgen05_ws_zero_column(base, 128, 128, col), patterns[0][col % 7] == '1');
+    EXPECT_EQ(tcgen05_ws_zero_column(base, 128, 128, col),
+              patterns[0][col % 7] == '1');
   for (unsigned col = 0; col < 128; ++col) {
     const auto raw = base | (1ull << 32);
     EXPECT_EQ(tcgen05_ws_zero_column(raw, 64, 128, col),
               patterns[col < 64 ? 1 : 0][(col % 64) % 7] == '1');
   }
-  const uint64_t raw = base | (3ull << 32) | (1ull << 8) | (2ull << 16) | (1ull << 24);
+  const uint64_t raw =
+      base | (3ull << 32) | (1ull << 8) | (2ull << 16) | (1ull << 24);
   for (unsigned col = 0; col < 128; ++col)
     EXPECT_EQ(tcgen05_ws_zero_column(raw, 32, 128, col),
-              patterns[col < 32 ? 1 : col < 64 ? 2 : col < 96 ? 3 : 4][(col % 32) % 7] == '1');
+              patterns[col < 32   ? 1
+                       : col < 64 ? 2
+                       : col < 96 ? 3
+                                  : 4][(col % 32) % 7] == '1');
   for (unsigned col = 0; col < 256; ++col)
     EXPECT_FALSE(tcgen05_ws_zero_column(raw & ~(1ull << 39), 64, 256, col));
 }
@@ -156,11 +163,13 @@ TEST(Tcgen05WsMask, CollectorKeepsRawShiftWindowAcrossPerInstructionMasks) {
     auto values = raw;
     ASSERT_TRUE(state.apply(0, {0, Op::fill}, signature, values));
     const uint64_t all_zero = (1ull << 39) | (255ull << 40) | (3ull << 32);
-    ASSERT_TRUE(tcgen05_ws_select_b(all_zero, 64, 64, 16, 32, transpose, values));
+    ASSERT_TRUE(
+        tcgen05_ws_select_b(all_zero, 64, 64, 16, 32, transpose, values));
     EXPECT_EQ(values, std::vector<uint16_t>(64 * 16));
     ASSERT_TRUE(state.apply(0, {0, Op::use}, signature, values));
     EXPECT_EQ(values, raw);
-    ASSERT_TRUE(tcgen05_ws_select_b(32ull << 56, 64, 64, 16, 32, transpose, values));
+    ASSERT_TRUE(
+        tcgen05_ws_select_b(32ull << 56, 64, 64, 16, 32, transpose, values));
     for (unsigned c = 0; c < 64; ++c)
       for (unsigned k = 0; k < 16; ++k)
         EXPECT_EQ(values[transpose ? k * 64 + c : c * 16 + k], 132 + c + k);
@@ -195,7 +204,8 @@ TEST(Tcgen05WsMask, B200StartCountSaturatesWithinFirstSpan) {
       for (unsigned start : {7u, 63u, 64u, 254u, 255u}) {
         uint64_t raw = (1ull << 39) | (2ull << 40) | (6ull << 48);
         for (unsigned part = 0; part < 128 / m; ++part)
-          raw |= (uint64_t(start) << (8 * part)) | (uint64_t(fs) << (32 + part));
+          raw |=
+              (uint64_t(start) << (8 * part)) | (uint64_t(fs) << (32 + part));
         for (unsigned part = 0; part < 128 / m; ++part)
           for (unsigned col = 0; col < 14; ++col)
             EXPECT_EQ(tcgen05_ws_zero_column(raw, m, 128, part * width + col),
@@ -223,4 +233,123 @@ TEST(Tcgen05Collector, DatatypeWidthsAndIntegerDomainsCannotAlias) {
   words.clear();
   ASSERT_TRUE(state.apply(0, {2, Op::lastuse}, signature, words));
   EXPECT_EQ(words, std::vector<uint32_t>(1024, 0x40123456));
+}
+
+TEST(Tcgen05ACollector, SharedNormalizationAndNIndependentReuse) {
+  for (unsigned group : {1u, 2u})
+    for (unsigned m : {64u * group, 128u * group})
+      for (bool sparse : {false, true})
+        for (bool transpose : {false, true}) {
+          auto d = tcgen05_mma_descriptor_t{};
+          d.m = m;
+          d.n = 32;
+          d.k = sparse ? 32 : 16;
+          d.sparse = sparse;
+          d.transpose_a = transpose;
+          const bool folded = group == 2 && m == 128 && !sparse;
+          const unsigned origin = !folded && m / group == 64 ? 16 : 0;
+          std::vector<uint16_t> shared(m * 16);
+          for (unsigned row = 0; row < m; ++row)
+            for (unsigned k = 0; k < 16; ++k)
+              shared[transpose ? k * m + row : row * 16 + k] = row * 16 + k;
+          tcgen05_tmem_manager_t memory;
+          auto op = Op::fill;
+          auto apply = [&](tcgen05_a_signature signature,
+                           std::vector<uint16_t> &v) {
+            return memory.a_collector({0, 0}, 3, op, signature, v);
+          };
+          std::vector<std::vector<uint16_t>> physical;
+          ASSERT_TRUE(tcgen05_collect_a(d, group, folded, origin, false, false,
+                                        op, shared, physical, apply));
+          const auto saved = physical;
+          d.n = 64;
+          d.transpose_a = false;
+          shared.clear();
+          physical.clear();
+          op = Op::use;
+          ASSERT_TRUE(tcgen05_collect_a(d, group, folded, origin, false, false,
+                                        op, shared, physical, apply));
+          EXPECT_EQ(saved, physical);
+          for (unsigned rank = 0; rank < group; ++rank)
+            for (unsigned row = 0; row < m / group; ++row) {
+              const unsigned p = folded ? row
+                                 : m / group == 64
+                                     ? row / 16 * 32 + row % 16 + origin
+                                     : row;
+              EXPECT_EQ(physical[rank][p * 16], (rank * m / group + row) * 16);
+              if (folded)
+                EXPECT_EQ(physical[rank][(p + 64) * 16],
+                          (rank * 64 + row) * 16);
+            }
+          op = Op::lastuse;
+          ASSERT_TRUE(tcgen05_collect_a(d, group, folded, origin, false, false,
+                                        op, shared, physical, apply));
+          EXPECT_FALSE(tcgen05_collect_a(d, group, folded, origin, false, false,
+                                         op, shared, physical, apply));
+        }
+}
+TEST(Tcgen05ACollector, OwnersDomainsLifecycleAndAversusBAreIndependent) {
+  tcgen05_tmem_manager_t memory;
+  tcgen05_a_signature signature{128, 16, 1, 0, 0, false, false, false, false};
+  std::vector<uint16_t> a(128 * 16, 17), b(64 * 16, 23), empty;
+  ASSERT_TRUE(memory.a_collector({0, 0}, 3, Op::fill, signature, a));
+  ASSERT_TRUE(memory.ws_b({0, 0}, 3, {0, Op::fill}, shape, b));
+  EXPECT_FALSE(memory.a_collector({0, 0}, 0, Op::use, signature, empty));
+  EXPECT_FALSE(memory.a_collector({0, 1}, 3, Op::use, signature, empty));
+  auto other = signature;
+  other.sparse = true;
+  EXPECT_FALSE(memory.a_collector({0, 0}, 3, Op::use, other, empty));
+  other = signature;
+  other.integer = true;
+  EXPECT_FALSE(memory.a_collector({0, 0}, 3, Op::use, other, empty));
+  std::vector<uint32_t> words;
+  EXPECT_FALSE(memory.a_collector({0, 0}, 3, Op::use, signature, words));
+  EXPECT_TRUE(memory.a_collector({0, 0}, 3, Op::use, signature, empty));
+  EXPECT_EQ(empty, a);
+  empty.clear();
+  EXPECT_TRUE(memory.a_collector({0, 0}, 3, Op::discard, signature, empty));
+  EXPECT_TRUE(memory.ws_b({0, 0}, 3, {0, Op::lastuse}, shape, empty));
+  EXPECT_EQ(empty, b);
+  EXPECT_FALSE(memory.a_collector({0, 0}, 3, Op::use, signature, empty));
+  ASSERT_TRUE(memory.a_collector({0, 0}, 3, Op::fill, signature, a));
+  memory.clear_cta(0, 0);
+  EXPECT_FALSE(memory.a_collector({0, 0}, 3, Op::use, signature, empty));
+  ASSERT_TRUE(memory.a_collector({0, 0}, 3, Op::fill, signature, a));
+  memory.reset();
+  EXPECT_FALSE(memory.a_collector({0, 0}, 3, Op::use, signature, empty));
+}
+TEST(Tcgen05ACollector, NativeOperandModifiersRemainVisibleToProjection) {
+  for (const char *base : {"gdesc[UR4]", "tmem[UR4]"})
+    for (const char *suffix : {"", ".A_KEEP", ".A_REUSE", ".A_REUSE.A_KEEP"}) {
+      auto text = std::string(base) + suffix;
+      Op op;
+      ASSERT_TRUE(sass::decode_a_collector_operand(text, op));
+      EXPECT_EQ(text, base);
+      sass::instruction inst;
+      inst.opcode = "UTCHMMA";
+      inst.operand_text = std::string(base) + suffix +
+                          ",gdesc[UR6],tmem[UR8],tmem[URZ],idesc[UR10],UP0";
+      sass::parse_instruction_operands(inst);
+      ASSERT_TRUE(inst.operands_structured);
+      EXPECT_EQ(inst.operands[0].text, std::string(base) + suffix);
+    }
+  for (const char *suffix :
+       {".A_KEEP.A_KEEP", ".B_KEEP", ".BUFFER1", ".A_REUSE.BAD"}) {
+    auto text = std::string("tmem[UR4]") + suffix;
+    Op op;
+    EXPECT_FALSE(sass::decode_a_collector_operand(text, op));
+  }
+}
+
+TEST(Tcgen05ACollector, FusedShiftLegalityMatchesPtxas) {
+  for (unsigned m : {32u, 64u, 128u, 256u})
+    for (bool tmem : {false, true})
+      for (auto op : {Op::discard, Op::fill, Op::use, Op::lastuse}) {
+        const bool expected = (m == 128 || m == 256) && tmem &&
+                              (op == Op::discard || op == Op::lastuse);
+        EXPECT_EQ(tcgen05_ashift_supported(m, tmem, false, false, op),
+                  expected);
+        EXPECT_FALSE(tcgen05_ashift_supported(m, tmem, true, false, op));
+        EXPECT_FALSE(tcgen05_ashift_supported(m, tmem, false, true, op));
+      }
 }

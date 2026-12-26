@@ -131,6 +131,16 @@ public:
                                                           signature, values);
   }
 
+  template <typename T>
+  bool a_collector(const tcgen05_tmem_scope_t &scope, unsigned owner,
+                   tcgen05_collector_op op, tcgen05_a_signature signature,
+                   std::vector<T> &values) {
+    std::lock_guard<tcgen05_tmem_spinlock_t> guard(m_mutex);
+    return get_or_create_scope(scope).a_collectors.apply(
+        owner, 0, op, signature,
+        std::size_t(signature.group) * 128 * signature.k, values);
+  }
+
   // Move eight words from row i+1 to row i in each of four 32-row regions.
   // Each region's last row is retained, matching B200 measurements.
   bool shift_down(const tcgen05_tmem_scope_t &scope, uint32_t address);
@@ -141,6 +151,7 @@ public:
 private:
   struct scope_state_t {
     tcgen05_ws_collectors ws_collectors;
+    tcgen05_a_collectors a_collectors;
     uint32_t last_allocation_ncols = 0;
     bool permit_relinquished = false;
     bool pending_pair = false;

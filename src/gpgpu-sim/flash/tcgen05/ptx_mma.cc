@@ -1,5 +1,6 @@
 #include "../../../trace.h"
 #include "../../gpu-sim.h"
+#include "a_collector.h"
 #include "ptx_internal.h"
 #include "scaled_mma.h"
 #include "ws_mask.h"
@@ -7,6 +8,26 @@ class ptx_recognizer;
 typedef void *yyscan_t;
 #include "ptx.tab.h"
 namespace flash_gpgpu_sim {
+tcgen05_collector_op tcgen05_a_collector_ptx(const ptx_instruction *inst) {
+  constexpr int first = TCGEN05_COLLECTOR_A_DISCARD_OPTION;
+  constexpr int last = TCGEN05_COLLECTOR_A_LASTUSE_OPTION;
+  static_assert(last - first == 3);
+  static const tcgen05_collector_op ops[] = {
+      tcgen05_collector_op::discard, tcgen05_collector_op::fill,
+      tcgen05_collector_op::use, tcgen05_collector_op::lastuse};
+  unsigned count = 0;
+  auto result = tcgen05_collector_op::discard;
+  for (int option : inst->get_options())
+    if (option >= first && option <= last) {
+      ++count;
+      result = ops[option - first];
+    }
+  assert(count <= 1 && "Only one A collector modifier is permitted");
+  assert((!count || !tcgen05_has_option(inst, TCGEN05_WS_OPTION)) &&
+         "WS MMA uses numbered B collectors, not A collectors");
+  return result;
+}
+
 tcgen05_ws_collector_control
 tcgen05_ws_collector_control_ptx(const ptx_instruction *inst) {
   constexpr int first = TCGEN05_COLLECTOR_B0_DISCARD_OPTION;
@@ -67,7 +88,11 @@ unsigned tcgen05_read_scale_input_d(const ptx_instruction *inst,
 
 static void tcgen05_mma_scaled_ptx(const ptx_instruction *inst,
                                    ptx_thread_info *thread, bool compact) {
+  assert(!tcgen05_has_option(inst, TCGEN05_ASHIFT_OPTION) &&
+         "SM100 block-scaled MMA has no fused A shift");
   tcgen05_shared_reads shared_reads;
+  const auto a_control = tcgen05_a_collector_ptx(inst);
+  const bool a_reuse = tcgen05_collector_reuses(a_control);
   const bool sparse = tcgen05_has_option(inst, TCGEN05_SP_OPTION);
   const unsigned descriptor_operand = sparse ? 4 : 3;
   assert(inst->get_num_operands() == (sparse ? 8 : 7));
@@ -135,8 +160,8 @@ static void tcgen05_mma_scaled_ptx(const ptx_instruction *inst,
     assert(ok);
     return values;
   };
-  const auto a =
-      tmem_a ? std::vector<uint8_t>{} : read_input(1, desc.m, desc.a_type);
+  const auto a = (tmem_a || a_reuse) ? std::vector<uint8_t>{}
+                                     : read_input(1, desc.m, desc.a_type);
   const auto b = read_input(2, desc.n, desc.b_type);
   std::vector<uint8_t> sa;
   std::vector<uint32_t> input;
@@ -155,32 +180,45 @@ static void tcgen05_mma_scaled_ptx(const ptx_instruction *inst,
   const auto sb = manager.read_mxf4_scale_matrix(
       scope(0), sfb, desc.n, desc.k / tcgen05_scale_k_span(desc),
       desc.b_scale_factor_id);
-  std::vector<uint32_t> output;
-  if (sparse || tmem_a) {
-    std::vector<std::vector<uint8_t>> physical(tmem_a ? group : 0);
+  std::vector<std::vector<uint8_t>> physical;
+  if (tmem_a && !a_reuse) {
+    physical.resize(group);
     const unsigned a_k = sparse ? desc.k / 2 : desc.k;
-    for (unsigned rank = 0; tmem_a && rank < group; ++rank)
+    for (unsigned rank = 0; rank < group; ++rank)
       physical[rank] = tcgen05_unpack_scaled_a(
           manager.read_matrix_words(scope(rank), aptr, 128,
                                     a_k / (compact ? 8 : 4)),
           desc.a_type, compact);
-    auto expanded_desc = desc;
-    if (sparse) {
-      const uint32_t meta =
-          tcgen05_eval_address(inst->operand_lookup(3), thread);
-      assert(!(meta >> 16));
-      std::vector<std::vector<uint32_t>> metadata(group);
-      for (unsigned rank = 0; rank < group; ++rank)
-        metadata[rank] = manager.read_matrix_words(scope(rank), meta, 128, 2);
-      std::vector<std::vector<uint8_t>> expanded;
-      const bool valid = tcgen05_expand_sparse_a(desc, a, physical, metadata,
-                                                 folded, 0, expanded, compact);
-      assert(valid && "Invalid sparse block-scaled MMA metadata indices");
-      physical = std::move(expanded);
-      expanded_desc.transpose_a = false;
-    }
-    output = tcgen05_scaled_tmem_compute(expanded_desc, compact, physical, b,
-                                         sa, sb, input, accumulate, folded);
+  }
+  const unsigned owner =
+      thread->get_tid().x +
+      thread->get_ntid().x *
+          (thread->get_tid().y + thread->get_ntid().y * thread->get_tid().z);
+  const bool cached = tcgen05_collect_a(
+      desc, group, folded, 0, false, compact, a_control, a, physical,
+      [&](tcgen05_a_signature signature, std::vector<uint8_t> &values) {
+        return manager.a_collector(scope(0), owner, a_control, signature,
+                                   values);
+      });
+  assert(cached && "A reuse requires a compatible prior fill");
+  auto compute_desc = desc;
+  if (sparse) {
+    const uint32_t meta = tcgen05_eval_address(inst->operand_lookup(3), thread);
+    assert(!(meta >> 16));
+    std::vector<std::vector<uint32_t>> metadata(group);
+    for (unsigned rank = 0; rank < group; ++rank)
+      metadata[rank] = manager.read_matrix_words(scope(rank), meta, 128, 2);
+    std::vector<std::vector<uint8_t>> expanded;
+    const bool valid = tcgen05_expand_sparse_a(desc, a, physical, metadata,
+                                               folded, 0, expanded, compact);
+    assert(valid && "Invalid sparse block-scaled MMA metadata indices");
+    physical = std::move(expanded);
+  }
+  std::vector<uint32_t> output;
+  if (!physical.empty()) {
+    compute_desc.transpose_a = false;
+    output = tcgen05_scaled_tmem_compute(compute_desc, compact, physical, b, sa,
+                                         sb, input, accumulate, folded);
   } else {
     output =
         tcgen05_scaled_compute(desc, compact, a, b, sa, sb, input, accumulate);
@@ -196,7 +234,8 @@ static void tcgen05_mma_scaled_ptx(const ptx_instruction *inst,
   timing.mma_work = 2ull * desc.m * desc.n * desc.k / (sparse ? 2 : 1);
   timing.mma = tcgen05_metadata(compact ? tcgen05_mma_kind::fp4
                                         : tcgen05_mma_kind::mixed,
-                                desc, group, tmem_a);
+                                desc, group, tmem_a, false, a_reuse);
+  timing.mma.a_reuse = a_reuse;
   tcgen05_account_shared(timing.mma, shared_reads.reads);
   const_cast<ptx_instruction *>(inst)->set_tcgen05_dyn_info(
       thread->get_laneid(), timing);

@@ -1,4 +1,5 @@
 #include "../../gpu-sim.h"
+#include "a_collector.h"
 #include "operands.h"
 #include "ptx_internal.h"
 #include "ws_mma.h"
@@ -17,6 +18,9 @@ static void dense_unscaled_mma_ptx(const ptx_instruction *inst,
   constexpr bool tf32 = std::is_same_v<T, uint32_t>;
   const bool integer = tcgen05_has_option(inst, TCGEN05_KIND_I8_OPTION);
   const bool ws = tcgen05_has_option(inst, TCGEN05_WS_OPTION);
+  const auto a_control = tcgen05_a_collector_ptx(inst);
+  const bool ashift = tcgen05_has_option(inst, TCGEN05_ASHIFT_OPTION);
+  const bool a_reuse = tcgen05_collector_reuses(a_control);
   const auto collector = tcgen05_ws_collector_control_ptx(inst);
   const bool sparse = tcgen05_has_option(inst, TCGEN05_SP_OPTION);
   constexpr bool half = std::is_same_v<T, uint16_t>;
@@ -31,6 +35,7 @@ static void dense_unscaled_mma_ptx(const ptx_instruction *inst,
       : tf32    ? tcgen05_decode_tf32_mma_descriptor(raw, group)
                 : tcgen05_decode_fp8_mma_descriptor(raw, group);
   const auto m = desc.m, n = desc.n, local_m = m / group;
+  assert(!ashift || tcgen05_ashift_supported(m, tmem_a, ws, false, a_control));
   // PTX Layout C: sparse M128/CTA2 uses half of each datapath,
   // whereas dense M128/CTA2 folds the N halves (Layout B).
   const bool folded = (group == 2 && m == 128 && !sparse) || (ws && m < 128);
@@ -107,48 +112,61 @@ static void dense_unscaled_mma_ptx(const ptx_instruction *inst,
           tm.read_accumulator(scope(rank), dst, local_m, n, folded);
       input.insert(input.end(), part.begin(), part.end());
     }
-  std::vector<uint32_t> output;
-  if (sparse) {
-    {
-      const uint32_t meta =
-          tcgen05_eval_address(inst->operand_lookup(3), thread);
-      assert((meta >> 16) == (dst >> 16));
-      std::vector<std::vector<uint32_t>> metadata(group);
-      std::vector<std::vector<T>> physical, expanded;
-      if (tmem_a)
-        physical.resize(group);
-      for (unsigned rank = 0; rank < group; ++rank) {
-        metadata[rank] =
-            tm.read_matrix_words(scope(rank), meta & 0xffff, 128, 2);
-        if (tmem_a)
-          physical[rank] = tcgen05_unpack_dense_a<T>(
-              tm.read_matrix_words(scope(rank), aptr & 0xffff, 128, 8),
-              desc.a_type);
-      }
-      const bool valid = tcgen05_expand_sparse_a(
-          desc, tmem_a ? std::vector<T>{} : gather(1, m), physical, metadata,
-          folded, dst >> 16, expanded);
-      assert(valid && "Invalid sparse MMA metadata indices");
-      auto expanded_desc = desc;
-      expanded_desc.transpose_a = false;
-      output = tcgen05_dense_unscaled_tmem_compute(expanded_desc, expanded, b,
-                                                   input, accumulate, folded,
-                                                   dst >> 16, scale_input_d);
-    }
-  } else if (tmem_a) {
-    std::vector<std::vector<T>> physical(group);
-    for (unsigned rank = 0; rank < group; ++rank)
-      physical[rank] = tcgen05_unpack_dense_a<T>(
-          tm.read_matrix_words(scope(rank), aptr & 0xffff, 128,
-                               desc.k * sizeof(T) / 4),
-          desc.a_type);
-    output = tcgen05_dense_unscaled_tmem_compute(desc, physical, b, input,
-                                                 accumulate, folded, aptr >> 16,
-                                                 scale_input_d);
-  } else {
-    output = tcgen05_dense_unscaled_compute(desc, gather(1, m), b, input,
-                                            accumulate, scale_input_d);
+  std::vector<T> a;
+  std::vector<std::vector<T>> physical;
+  if (!a_reuse) {
+    if (tmem_a) {
+      physical.resize(group);
+      for (unsigned rank = 0; rank < group; ++rank)
+        physical[rank] = tcgen05_unpack_dense_a<T>(
+            tm.read_matrix_words(scope(rank), aptr & 0xffff, 128,
+                                 desc.k * sizeof(T) / (sparse ? 8 : 4)),
+            desc.a_type);
+    } else
+      a = gather(1, m);
   }
+  if (!ws) {
+    const unsigned owner =
+        thread->get_tid().x +
+        thread->get_ntid().x *
+            (thread->get_tid().y + thread->get_ntid().y * thread->get_tid().z);
+    const bool valid = tcgen05_collect_a(
+        desc, group, folded, dst >> 16, integer, false, a_control, a, physical,
+        [&](tcgen05_a_signature signature, std::vector<T> &values) {
+          return tm.a_collector(scope(0), owner, a_control, signature, values);
+        });
+    assert(valid && "A reuse requires a compatible prior fill");
+  }
+  auto compute_desc = desc;
+  if (sparse) {
+    const uint32_t meta = tcgen05_eval_address(inst->operand_lookup(3), thread);
+    assert((meta >> 16) == (dst >> 16));
+    std::vector<std::vector<uint32_t>> metadata(group);
+    for (unsigned rank = 0; rank < group; ++rank)
+      metadata[rank] = tm.read_matrix_words(scope(rank), meta & 0xffff, 128, 2);
+    std::vector<std::vector<T>> expanded;
+    const bool valid = tcgen05_expand_sparse_a(desc, a, physical, metadata,
+                                               folded, dst >> 16, expanded);
+    assert(valid && "Invalid sparse MMA metadata indices");
+    physical = std::move(expanded);
+  }
+  std::vector<uint32_t> output;
+  if (!physical.empty()) {
+    compute_desc.transpose_a = false;
+    output = tcgen05_dense_unscaled_tmem_compute(compute_desc, physical, b,
+                                                 input, accumulate, folded,
+                                                 dst >> 16, scale_input_d);
+  } else {
+    output = tcgen05_dense_unscaled_compute(desc, a, b, input, accumulate,
+                                            scale_input_d);
+  }
+  // The multiply reads the original A image; shift changes backing TMEM for
+  // subsequent instructions. New fused-shift native probes qualify this order.
+  if (ashift)
+    for (unsigned rank = 0; rank < group; ++rank) {
+      const bool shifted = tm.shift_down(scope(rank), aptr);
+      assert(shifted);
+    }
   for (unsigned rank = 0; rank < group; ++rank) {
     const auto begin = output.begin() + rank * local_m * n;
     tm.write_accumulator(scope(rank), dst,
@@ -161,7 +179,10 @@ static void dense_unscaled_mma_ptx(const ptx_instruction *inst,
                                 : integer ? tcgen05_mma_kind::i8
                                 : tf32    ? tcgen05_mma_kind::tf32
                                           : tcgen05_mma_kind::fp8,
-                                desc, group, tmem_a, ws, collector.reuses());
+                                desc, group, tmem_a, ws,
+                                collector.reuses() || a_reuse || ashift);
+  timing.mma.a_reuse = a_reuse;
+  timing.mma.a_shift = ashift;
   tcgen05_account_shared(timing.mma, shared_reads.reads);
   const_cast<ptx_instruction *>(inst)->set_tcgen05_dyn_info(
       thread->get_laneid(), timing);

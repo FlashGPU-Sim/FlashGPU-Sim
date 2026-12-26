@@ -69,6 +69,42 @@ def forms():
     return result
 
 
+def a_collector_forms():
+    """SM100 collector A surface, separately from WS numbered B buffers."""
+    result = {}
+    for group in (1, 2):
+        for sparse in (False, True):
+            for kind, scale in (("f16", ""), ("tf32", ""), ("f8f6f4", ""),
+                                ("i8", ""), ("mxf8f6f4", "block32"),
+                                ("mxf4", "block32"), ("mxf4nvf4", "block16"),
+                                ("mxf4nvf4", "block32")):
+                op = f"tcgen05.mma.{'sp.' if sparse else ''}cta_group::{group}.kind::{kind}"
+                if scale:
+                    op += f".block_scale.{scale}"
+                suffix = "[%r5]," if sparse else ""
+                suffix += "%r2,"
+                if scale:
+                    suffix += "[%r3],[%r4],"
+                suffix += "%p;"
+                stem = f"g{group}_{kind}_{scale or 'unscaled'}_{'sp' if sparse else 'dense'}"
+                for control, a in (("fill", "%rd0"), ("fill", "[%r1]"),
+                                   ("use", "[%r1]"), ("lastuse", "[%r1]"),
+                                   ("discard", "[%r1]")):
+                    name = stem + "_a_" + control + ("_shared" if a == "%rd0" else "_tmem")
+                    result[name] = f"{op}.collector::a::{control} [%r0],{a},%rd1,{suffix}"
+                if not scale:
+                    result[stem + "_ashift"] = f"{op}.ashift [%r0],[%r1],%rd1,{suffix}"
+                    result[stem + "_ashift_lastuse"] = f"{op}.ashift.collector::a::lastuse [%r0],[%r1],%rd1,{suffix}"
+    for modifier, a in (("ashift.collector::a::fill", "[%r1]"),
+                        ("ashift.collector::a::use", "[%r1]"),
+                        ("ashift", "%rd0")):
+        name = "reject_" + modifier.replace("::", "_") + ("_shared" if a == "%rd0" else "_tmem")
+        result[name] = f"tcgen05.mma.cta_group::1.kind::f16.{modifier} [%r0],{a},%rd1,%r2,%p;"
+    result["reject_ws_a_collector"] = "tcgen05.mma.ws.cta_group::1.kind::f16.collector::a::fill [%r0],%rd0,%rd1,%r2,%p;"
+    result["reject_scaled_ashift"] = "tcgen05.mma.cta_group::1.kind::mxf4.block_scale.block32.ashift [%r0],[%r1],%rd1,%r2,[%r3],[%r4],%p;"
+    return result
+
+
 def ptx(body):
     loads = "\n".join(f"ld.param.b32 %r{i},[args+{i * 4}];" for i in range(7))
     zeros = "\n".join(f"mov.b32 %r{i},0;" for i in range(7, 15))
@@ -96,6 +132,7 @@ def main():
     parser.add_argument("output", type=Path)
     parser.add_argument("--cuda", type=Path,
                         default=Path(os.environ.get("CUDA_INSTALL_PATH", "/usr/local/cuda-13.3")))
+    parser.add_argument("--subset", choices=("base", "a-collector"), default="base")
     args = parser.parse_args()
     args.output.mkdir(parents=True, exist_ok=False)
     compiler = args.cuda / "bin/ptxas"
@@ -103,7 +140,9 @@ def main():
     (args.output / "compiler.txt").write_text(version)
     report = {"purpose": "COMPILE_ONLY_NOT_RUNNABLE", "target": "sm_100a",
               "compiler": version, "forms": {}}
-    for name, instruction in forms().items():
+    selected = forms() if args.subset == "base" else a_collector_forms()
+    report["subset"] = args.subset
+    for name, instruction in selected.items():
         source = args.output / (name + ".ptx")
         binary = source.with_suffix(".cubin")
         source.write_text(ptx(instruction))

@@ -72,3 +72,21 @@ The WS-type follow-up adds `Tcgen05WsTypes.*` (8 tests / 29 launches). These
 include nonzero issuing-lane TF32 collectors whose B storage changes after
 fill, sparse metadata and integer saturation. Native correctness is pending;
 local PTX/SASS numerical passes do not constitute timing calibration.
+
+`compile_forms.py OUTPUT --subset a-collector` separately inventories 192
+SM100 A-collector/fused-shift forms and five expected rejections. The runnable
+`Tcgen05ACollector.*` matrix uses 31 launches to test shared/TMEM A, dense/sparse,
+CTA1/2, transpose and unscaled/block-scaled datatypes. It overwrites A after
+fill and independently changes B, sparse indices and SFA, rather than testing
+only a same-input fill/use chain. A and WS B use one common typed bank backend;
+per-thread and per-CTA lifetimes are covered by backend tests.
+
+`Tcgen05AShift.*` adds ten native probes for fused shift, including lastuse,
+paired CTAs and sparse datatypes. Each checks original MMA output, every shifted
+A word (including the four 32-row boundaries), and a subsequent MMA. The fused
+implementation provisionally uses the retained standalone SHIFT row movement;
+this is **not** a native qualification of fused ordering or boundaries. A/D
+aliasing is not covered. A reuse and fused shift have explicit timing metadata;
+reuse/shift do not select a measured recurrence profile and no new delay was
+fitted. Fill retains the normal operand-read path as a timing approximation,
+not a measured fill-specific profile. B200 measurements of the new forms are still required.

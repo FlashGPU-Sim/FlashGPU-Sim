@@ -3,6 +3,10 @@ namespace flash_gpgpu_sim {
 namespace sass {
 namespace functional_detail {
 void register_tcgen_mma_semantics(frontend &target) {
+  for (const char *opcode :
+       {"UTCHMMA.ASHIFT", "UTCHMMA.2CTA.ASHIFT", "UTCQMMA.ASHIFT",
+        "UTCQMMA.2CTA.ASHIFT", "UTCIMMA.ASHIFT", "UTCIMMA.2CTA.ASHIFT"})
+    target.register_semantics(opcode, half_mma);
   target.register_semantics("UTCIMMA", half_mma);
   target.register_semantics("UTCIMMA.2CTA", half_mma);
   target.register_semantics("UTCHMMA", half_mma);

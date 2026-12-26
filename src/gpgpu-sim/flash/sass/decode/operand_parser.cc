@@ -511,6 +511,21 @@ void parse_instruction_operands(instruction &inst) {
         parsed.text = text;
       }
     }
+    if (parsed.kind == operand_kind::kOpaque && inst.operands.empty() &&
+        (inst.opcode.rfind("UTCHMMA", 0) == 0 ||
+         inst.opcode.rfind("UTCQMMA", 0) == 0 ||
+         inst.opcode.rfind("UTCIMMA", 0) == 0 ||
+         inst.opcode.rfind("UTCOMMA", 0) == 0)) {
+      auto base = text;
+      tcgen05_collector_op control;
+      if (decode_a_collector_operand(base, control)) {
+        parsed = parse_operand(base);
+        if (parsed.kind != operand_kind::kGmmaDescriptor &&
+            parsed.kind != operand_kind::kMemoryAddress)
+          parsed = {};
+        parsed.text = text;
+      }
+    }
     inst.operands.push_back(parsed);
     if (inst.operands.back().kind == operand_kind::kOpaque)
       inst.operands_structured = false;

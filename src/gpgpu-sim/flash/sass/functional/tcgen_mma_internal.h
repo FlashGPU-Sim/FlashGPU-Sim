@@ -47,7 +47,9 @@ step_result unscaled_mma(const instruction &, warp_state &, execution_context &,
                          uint32_t destination, const operand &ar,
                          const operand &br, const uint32_t *disable_lanes,
                          unsigned scale_input_d,
-                         tcgen05_ws_collector_control = {}, uint64_t = 0);
+                         tcgen05_ws_collector_control = {}, uint64_t = 0,
+                         tcgen05_collector_op = tcgen05_collector_op::discard,
+                         bool ashift = false);
 step_result half_mma(const instruction &, warp_state &, execution_context &);
 step_result mixed_mma(const instruction &, warp_state &, execution_context &);
 step_result fp4_mma(const instruction &, warp_state &, execution_context &);

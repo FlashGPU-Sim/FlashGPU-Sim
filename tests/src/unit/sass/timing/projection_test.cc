@@ -1609,3 +1609,20 @@ TEST(SassTimingProjectionTest, ReviewDiscardedWideConversionDoesNotWriteUniformR
   EXPECT_EQ(inst.incount, 1u);
 }
 } // namespace
+
+TEST(SassTimingProjectionTest, ACollectorAndShiftMmaRetainAddressDependencies) {
+  for (const char *op : {"UTCHMMA", "UTCHMMA.ASHIFT", "UTCHMMA.2CTA.ASHIFT",
+                         "UTCQMMA.ASHIFT", "UTCIMMA.2CTA.ASHIFT"})
+    for (const char *suffix : {"", ".A_KEEP", ".A_REUSE", ".A_REUSE.A_KEEP"}) {
+      const auto source = official_instruction(0, op,
+          std::string("tmem[UR2]") + suffix + ",gdesc[UR4],tmem[UR6],tmem[UR12],idesc[UR8],UP0");
+      ASSERT_TRUE(source.operands_structured);
+      const timing_instruction projected(source);
+      std::vector<unsigned> sources;
+      for (unsigned i=0;i<projected.incount;++i) sources.push_back(projected.arch_reg.src[i]);
+      for (unsigned reg : {2u,4u,5u,6u,8u,12u})
+        EXPECT_NE(std::find(sources.begin(),sources.end(),257u+reg),sources.end());
+      EXPECT_EQ(projected.tcgen05_info.operation,inst_t::tcgen05_static_info_t::MMA);
+      EXPECT_EQ(projected.tcgen05_info.cta_group,std::string(op).find("2CTA") == std::string::npos ? 1u : 2u);
+    }
+}

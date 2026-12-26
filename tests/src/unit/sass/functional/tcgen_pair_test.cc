@@ -1,6 +1,6 @@
 #include "../test_support.h"
-#include "gpgpu-sim/flash/sass/tcgen_owner.h"
 #include "gpgpu-sim/flash/sass/functional/tmem.h"
+#include "gpgpu-sim/flash/sass/tcgen_owner.h"
 namespace {
 using flash_gpgpu_sim::sass::functional_cluster_state;
 using flash_gpgpu_sim::sass::functional_tcgen_state;
@@ -108,11 +108,11 @@ TEST(Tcgen05PairAdapter, InvalidCommitOwnerDoesNotArrive) {
   EXPECT_EQ(f.run().status, step_status::kUnsupported);
   EXPECT_EQ(f.cta[0].mbarrier_pending_arrivals(128), 1u);
 }
-TEST(Tcgen05PairAdapter, RemoteUnicastSignalsOnlyTargetAndPreservesTimingRoute) {
+TEST(Tcgen05PairAdapter,
+     RemoteUnicastSignalsOnlyTargetAndPreservesTimingRoute) {
   for (unsigned issuer : {0u, 1u, 2u, 3u}) {
     PairFixture f("UTCBAR", "[UR0], URZ", issuer);
-    for (auto &cta : f.cta)
-      ASSERT_TRUE(cta.initialize_mbarrier(128, 1));
+    for (auto &cta : f.cta) ASSERT_TRUE(cta.initialize_mbarrier(128, 1));
     const unsigned target = issuer ^ 1u;
     f.state.write_uniform_register(0, (target << 24) | 128);
     ASSERT_EQ(f.run().status, step_status::kAdvanced);
@@ -121,7 +121,8 @@ TEST(Tcgen05PairAdapter, RemoteUnicastSignalsOnlyTargetAndPreservesTimingRoute) 
     EXPECT_EQ(f.context.mbarrier_effects[0].multicast_mask, 1u << target);
   }
 }
-TEST(Tcgen05PairAdapter, ShiftTouchesOnlyItsPairedCtasAndKeepsRegionBoundaries) {
+TEST(Tcgen05PairAdapter,
+     ShiftTouchesOnlyItsPairedCtasAndKeepsRegionBoundaries) {
   PairFixture f("UTCSHIFT.2CTA.DOWN", "tmem[UR0]", 3);
   f.state.write_uniform_register(0, 64u << 16);
   for (unsigned cta = 0; cta < 4; ++cta) {
@@ -132,7 +133,8 @@ TEST(Tcgen05PairAdapter, ShiftTouchesOnlyItsPairedCtasAndKeepsRegionBoundaries) 
   }
   ASSERT_EQ(f.run().status, step_status::kAdvanced);
   for (unsigned cta = 0; cta < 4; ++cta) {
-    const auto values = f.cta[cta].tcgen->memory.read_matrix_words({0,0},0,128,8);
+    const auto values =
+        f.cta[cta].tcgen->memory.read_matrix_words({0, 0}, 0, 128, 8);
     for (unsigned row = 0; row < 128; ++row)
       for (unsigned col = 0; col < 8; ++col) {
         const unsigned src = cta >= 2 && row % 32 < 31 ? row + 1 : row;
@@ -144,9 +146,9 @@ TEST(Tcgen05PairAdapter, InvalidPeerShiftDoesNotModifyFirstTarget) {
   PairFixture f("UTCSHIFT.2CTA.DOWN", "tmem[UR0]");
   f.cta[0].tcgen->allocated = 1;
   std::vector<uint32_t> image(32 * 8, 7);
-  f.cta[0].tcgen->memory.write_matrix_words({0,0},0,image,32,8);
+  f.cta[0].tcgen->memory.write_matrix_words({0, 0}, 0, image, 32, 8);
   EXPECT_EQ(f.run().status, step_status::kUnsupported);
-  EXPECT_EQ(f.cta[0].tcgen->memory.read_matrix_words({0,0},0,32,8), image);
+  EXPECT_EQ(f.cta[0].tcgen->memory.read_matrix_words({0, 0}, 0, 32, 8), image);
 }
 
 TEST(Tcgen05PairAdapter, OverCompletingWarpDoesNotPartiallyStore) {
@@ -200,8 +202,8 @@ TEST(Tcgen05PairAdapter, MmaRejectsTruncatedMaskAndReservedWsDescriptor) {
       "UTCHMMA.WS",
       "gdesc[UR0],gdesc[UR2],tmem[UR4],tmem[UR5],idesc[UR6],UR12,!UP0");
   f.state.write_uniform_register(6, (4u << 24) | (8u << 17) | 0x10);
-  f.state.write_uniform_register(
-      13, 1u << 4);  // Descriptor bit 36 is reserved.
+  f.state.write_uniform_register(13,
+                                 1u << 4);  // Descriptor bit 36 is reserved.
   auto result = f.run();
   EXPECT_EQ(result.status, step_status::kUnsupported);
   EXPECT_NE(result.detail.find("invalid WS B zero-column descriptor"),
@@ -288,20 +290,65 @@ TEST(Tcgen05PairAdapter, AdjacentElectOwnsUniformCommitAndCollectorStream) {
   f.state.write_predicate(3, 1, true);
   f.state.write_uniform_register(0, 128);
   ASSERT_TRUE(f.cta[0].initialize_mbarrier(128, 1));
-  ASSERT_EQ(f.sass.step("elected_owner", f.state, f.context).status, step_status::kAdvanced);
+  ASSERT_EQ(f.sass.step("elected_owner", f.state, f.context).status,
+            step_status::kAdvanced);
   EXPECT_EQ(f.state.last_elect_lane, 3u);
-  for (const char *op : {"UTCHMMA.WS", "UTCQMMA.WS", "UTCIMMA.WS", "UTCOMMA", "UTCCP", "UTCSHIFT.DOWN", "UTCBAR"}) {
+  for (const char *op : {"UTCHMMA.WS", "UTCQMMA.WS", "UTCIMMA.WS", "UTCOMMA",
+                         "UTCCP", "UTCSHIFT.DOWN", "UTCBAR"}) {
     auto inst = official_instruction(16, op, "");
     EXPECT_EQ(tcgen05_owner_lane(inst, f.state), 3u);
     EXPECT_EQ(tcgen05_elected_mask(inst, f.state, 0xffffffffu), 8u);
     EXPECT_EQ(tcgen05_elected_mask(inst, f.state, 0u), 0u);
     inst.pc = 32;
-    EXPECT_EQ(tcgen05_owner_lane(inst, f.state), 0u); // no stale election
+    EXPECT_EQ(tcgen05_owner_lane(inst, f.state), 0u);  // no stale election
   }
   for (const char *op : {"LDTM", "STTM", "FFMA", "UTCATOMSWS.FIND_AND_SET"})
-    EXPECT_EQ(tcgen05_elected_mask(official_instruction(16, op, ""), f.state, 0xffffffffu), 0xffffffffu);
-  ASSERT_EQ(f.sass.step("elected_owner", f.state, f.context).status, step_status::kAdvanced);
+    EXPECT_EQ(tcgen05_elected_mask(official_instruction(16, op, ""), f.state,
+                                   0xffffffffu),
+              0xffffffffu);
+  ASSERT_EQ(f.sass.step("elected_owner", f.state, f.context).status,
+            step_status::kAdvanced);
   EXPECT_TRUE(f.context.mbarrier_effects[3].valid);
   EXPECT_FALSE(f.context.mbarrier_effects[0].valid);
 }
-} // namespace
+}  // namespace
+
+TEST(Tcgen05PairAdapter, ACollectorReuseChargesOnlyCurrentBSharedRead) {
+  PairFixture f("NOP", "");
+  kernel image;
+  image.name = "a_collector_resource";
+  image.arch = architecture::kSm100;
+  image.instruction_bytes = 16;
+  image.instructions = {
+      official_instruction(
+          0, "UTCHMMA",
+          "gdesc[UR0].A_KEEP,gdesc[UR2],tmem[UR4],tmem[URZ],idesc[UR6],UP0"),
+      official_instruction(
+          16, "UTCHMMA",
+          "gdesc[UR0].A_REUSE,gdesc[UR2],tmem[UR4],tmem[URZ],idesc[UR6],UP0")};
+  f.sass.add_kernel(std::move(image));
+  f.cta[0].tcgen->allocated = 0xffff;
+  const uint64_t ad = (1ull << 46) | (16ull << 32) | (8ull << 16);
+  const uint64_t bd = ad | 256u;
+  f.state.write_uniform_register(0, uint32_t(ad));
+  f.state.write_uniform_register(1, ad >> 32);
+  f.state.write_uniform_register(2, uint32_t(bd));
+  f.state.write_uniform_register(3, bd >> 32);
+  f.state.write_uniform_register(6, (8u << 24) | (2u << 17) | 0x10);
+  ASSERT_EQ(f.sass.step("a_collector_resource", f.state, f.context).status,
+            step_status::kAdvanced);
+  unsigned bytes = 0;
+  for (const auto &read : f.context.tcgen_mma_effect.shared_reads)
+    bytes += read.bytes;
+  EXPECT_EQ(bytes, 128u * 16 * 2 + 16u * 16 * 2);
+  EXPECT_FALSE(f.context.tcgen_mma_effect.timing.a_reuse);
+  ASSERT_EQ(f.sass.step("a_collector_resource", f.state, f.context).status,
+            step_status::kAdvanced);
+  bytes = 0;
+  for (const auto &read : f.context.tcgen_mma_effect.shared_reads)
+    bytes += read.bytes;
+  EXPECT_EQ(bytes, 16u * 16 * 2);
+  EXPECT_TRUE(f.context.tcgen_mma_effect.timing.a_reuse);
+  EXPECT_EQ(f.context.tcgen_mma_effect.timing.profile,
+            flash_gpgpu_sim::tcgen05_native_profile::unknown);
+}

@@ -1,4 +1,7 @@
+#include "../../tcgen05/a_collector.h"
 #include "../../tcgen05/scaled_mma.h"
+#include "../decode/tcgen_collector.h"
+#include "../tcgen_owner.h"
 #include "tcgen_mma_internal.h"
 namespace flash_gpgpu_sim {
 namespace sass {
@@ -21,9 +24,14 @@ static step_result scaled_mma(const instruction &inst, warp_state &state,
        context.cluster->memories.size() < (context.cga_cta_id & ~1u) + 2))
     return unsupported(inst, "paired scaled MMA requires two resident CTAs");
   operand ar, br, dr, sr, metadata;
+  auto a_operand = inst.operands[0];
+  tcgen05_collector_op a_control;
+  if (!decode_a_collector_operand(a_operand.text, a_control))
+    return unsupported(inst, "invalid scaled A collector control");
+  const bool a_reuse = tcgen05_collector_reuses(a_control);
   uint32_t destination = 0, a_address = 0;
-  const bool tmem_a = tmem_address(inst.operands[0], state, a_address);
-  if ((!tmem_a && !wrapped_uniform(inst.operands[0], "gdesc", ar)) ||
+  const bool tmem_a = tmem_address(a_operand, state, a_address);
+  if ((!tmem_a && !wrapped_uniform(a_operand, "gdesc", ar)) ||
       !wrapped_uniform(inst.operands[1], "gdesc", br) ||
       !tmem_address(inst.operands[2], state, destination) ||
       !wrapped_uniform(inst.operands[3], "tmem", metadata) ||
@@ -95,7 +103,7 @@ static step_result scaled_mma(const instruction &inst, warp_state &state,
           return unsupported(inst, "scaled MMA A exceeds allocation");
   }
   mma_shared_reads shared_reads;
-  std::vector<uint8_t> a(m * mma_k), b(n * mma_k);
+  std::vector<uint8_t> a, b;
   auto read_input = [&](const tcgen05_shared_descriptor_t &sd, unsigned rows,
                         unsigned k, uint8_t format, bool transpose,
                         std::vector<uint8_t> &values) {
@@ -109,7 +117,8 @@ static step_result scaled_mma(const instruction &inst, warp_state &state,
         },
         transpose);
   };
-  if ((!tmem_a && !read_input(ad, m, a_k, desc.a_type, desc.transpose_a, a)) ||
+  if ((!tmem_a && !a_reuse &&
+       !read_input(ad, m, a_k, desc.a_type, desc.transpose_a, a)) ||
       !read_input(bd, n, mma_k, desc.b_type, desc.transpose_b, b))
     return unsupported(inst, "scaled MMA inputs outside mapped shared memory");
   std::vector<uint8_t> sa;
@@ -133,31 +142,41 @@ static step_result scaled_mma(const instruction &inst, warp_state &state,
           read_accumulator(*tmem[rank], destination, local_m, n, folded);
       input.insert(input.end(), part.begin(), part.end());
     }
-  std::vector<uint32_t> output;
-  if (sparse || tmem_a) {
-    std::vector<std::vector<uint8_t>> physical(tmem_a ? group : 0);
-    for (unsigned rank = 0; tmem_a && rank < group; ++rank)
+  std::vector<std::vector<uint8_t>> physical;
+  if (tmem_a && !a_reuse) {
+    physical.resize(group);
+    for (unsigned rank = 0; rank < group; ++rank)
       physical[rank] = tcgen05_unpack_scaled_a(
           tmem[rank]->memory.read_matrix_words({0, 0}, a_address, 128,
                                                a_k / (compact ? 8 : 4)),
           desc.a_type, compact);
-    auto expanded_desc = desc;
-    if (sparse) {
-      std::vector<std::vector<uint32_t>> metadata_words(group);
-      for (unsigned rank = 0; rank < group; ++rank)
-        metadata_words[rank] =
-            tmem[rank]->memory.read_matrix_words({0, 0}, meta, 128, 2);
-      std::vector<std::vector<uint8_t>> expanded;
-      if (!tcgen05_expand_sparse_a(desc, tmem_a ? std::vector<uint8_t>{} : a,
-                                   physical, metadata_words, folded, 0,
-                                   expanded, compact))
-        return unsupported(inst,
-                           "invalid sparse block-scaled metadata indices");
-      physical = std::move(expanded);
-      expanded_desc.transpose_a = false;
-    }
-    output = tcgen05_scaled_tmem_compute(expanded_desc, compact, physical, b,
-                                         sa, sb, input, accumulate, folded);
+  }
+  const unsigned owner =
+      context.warp_id * kWarpLanes + tcgen05_owner_lane(inst, state);
+  if (!tcgen05_collect_a(
+          desc, group, folded, 0, false, compact, a_control, a, physical,
+          [&](tcgen05_a_signature signature, std::vector<uint8_t> &values) {
+            return tmem[0]->memory.a_collector({0, 0}, owner, a_control,
+                                               signature, values);
+          }))
+    return unsupported(inst, "A reuse requires a compatible prior fill");
+  auto compute_desc = desc;
+  if (sparse) {
+    std::vector<std::vector<uint32_t>> metadata_words(group);
+    for (unsigned rank = 0; rank < group; ++rank)
+      metadata_words[rank] =
+          tmem[rank]->memory.read_matrix_words({0, 0}, meta, 128, 2);
+    std::vector<std::vector<uint8_t>> expanded;
+    if (!tcgen05_expand_sparse_a(desc, a, physical, metadata_words, folded, 0,
+                                 expanded, compact))
+      return unsupported(inst, "invalid sparse block-scaled metadata indices");
+    physical = std::move(expanded);
+  }
+  std::vector<uint32_t> output;
+  if (!physical.empty()) {
+    compute_desc.transpose_a = false;
+    output = tcgen05_scaled_tmem_compute(compute_desc, compact, physical, b, sa,
+                                         sb, input, accumulate, folded);
   } else {
     output =
         tcgen05_scaled_compute(desc, compact, a, b, sa, sb, input, accumulate);
@@ -172,7 +191,8 @@ static step_result scaled_mma(const instruction &inst, warp_state &state,
                               desc.k, group, compact};
   context.tcgen_mma_effect.timing = tcgen05_metadata(
       compact ? tcgen05_mma_kind::fp4 : tcgen05_mma_kind::mixed, desc, group,
-      tmem_a);
+      tmem_a, false, a_reuse);
+  context.tcgen_mma_effect.timing.a_reuse = a_reuse;
   context.tcgen_mma_effect.tmem_a = tmem_a;
   context.tcgen_mma_effect.shared_reads = std::move(shared_reads.reads);
   advance(inst, state);

@@ -6,7 +6,7 @@ namespace sass {
 namespace functional_detail {
 static step_result half_mma_scaled(const instruction &inst, warp_state &state,
                                    execution_context &context,
-                                   unsigned scale_input_d) {
+                                   unsigned scale_input_d, bool ashift) {
   const bool ws = inst.opcode == "UTCHMMA.WS" || inst.opcode == "UTCQMMA.WS" ||
                   inst.opcode == "UTCIMMA.WS";
   const unsigned group =
@@ -28,13 +28,18 @@ static step_result half_mma_scaled(const instruction &inst, warp_state &state,
        context.cluster->memories.size() < (context.cga_cta_id & ~1u) + 2))
     return unsupported(inst, "paired half MMA requires two resident CTAs");
   operand ar, br, dr, metadata;
+  operand a_operand = inst.operands[0];
+  tcgen05_collector_op a_control;
+  if (!decode_a_collector_operand(a_operand.text, a_control) ||
+      (ws && a_control != tcgen05_collector_op::discard))
+    return unsupported(inst, "invalid A collector control");
   operand b_operand = inst.operands[1];
   tcgen05_ws_collector_control collector;
   if (ws && !decode_ws_collector_operand(b_operand.text, collector))
     return unsupported(inst, "invalid WS B collector control");
   uint32_t destination = 0, a_address = 0;
-  const bool tmem_a = tmem_address(inst.operands[0], state, a_address);
-  if ((!tmem_a && !wrapped_uniform(inst.operands[0], "gdesc", ar)) ||
+  const bool tmem_a = tmem_address(a_operand, state, a_address);
+  if ((!tmem_a && !wrapped_uniform(a_operand, "gdesc", ar)) ||
       !wrapped_uniform(b_operand, "gdesc", br) ||
       !tmem_address(inst.operands[2], state, destination) ||
       !wrapped_uniform(inst.operands[3], "tmem", metadata) ||
@@ -64,11 +69,30 @@ static step_result half_mma_scaled(const instruction &inst, warp_state &state,
   }
   return unscaled_mma(inst, state, context, idesc, tmem_a, a_address,
                       destination, ar, br, disable_lanes.data(), scale_input_d,
-                      collector, ws_mask);
+                      collector, ws_mask, a_control, ashift);
 }
 
 step_result half_mma(const instruction &inst, warp_state &state,
                      execution_context &context) {
+  const auto suffix = inst.opcode.find(".ASHIFT");
+  if (suffix != std::string::npos) {
+    if (suffix + 7 != inst.opcode.size())
+      return unsupported(inst, "invalid fused A shift opcode");
+    auto normalized = inst;
+    normalized.opcode.erase(suffix);
+    unsigned scale = 0;
+    if (!normalized.operands.empty() &&
+        normalized.operands.back().kind == operand_kind::kImmediate) {
+      const auto value = normalized.operands.back().immediate;
+      if ((normalized.opcode != "UTCHMMA" &&
+           normalized.opcode != "UTCHMMA.2CTA") ||
+          value < 0 || value > 15)
+        return unsupported(inst, "invalid shifted MMA scale-input-d");
+      scale = unsigned(value);
+      normalized.operands.pop_back();
+    }
+    return half_mma_scaled(normalized, state, context, scale, true);
+  }
   if (!inst.operands.empty() &&
       inst.operands.back().kind == operand_kind::kImmediate) {
     const auto shift = inst.operands.back().immediate;
@@ -80,9 +104,9 @@ step_result half_mma(const instruction &inst, warp_state &state,
       return unsupported(inst, "invalid MMA scale-input-d immediate");
     auto normalized = inst;
     normalized.operands.pop_back();
-    return half_mma_scaled(normalized, state, context, unsigned(shift));
+    return half_mma_scaled(normalized, state, context, unsigned(shift), false);
   }
-  return half_mma_scaled(inst, state, context, 0);
+  return half_mma_scaled(inst, state, context, 0, false);
 }
 } // namespace functional_detail
 } // namespace sass
