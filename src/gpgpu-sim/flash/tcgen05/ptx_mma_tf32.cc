@@ -16,13 +16,12 @@ void tcgen05_mma_tf32_ptx(const ptx_instruction *inst,
   unsigned enable = 4;
   std::vector<uint32_t> disable_lanes(4 * group, 0);
   if (inst->operand_lookup(4).is_vector()) {
-    assert(inst->get_num_operands() == 6);
     disable_lanes = tcgen05_read_disable_output_lanes(inst->operand_lookup(4),
                                                       thread, group);
     enable = 5;
-  } else {
-    assert(inst->get_num_operands() == 5);
   }
+  const unsigned scale_input_d =
+      tcgen05_read_scale_input_d(inst, thread, enable);
   const bool accumulate =
       tcgen05_read_enable_input_d(inst->operand_lookup(enable), thread);
   auto scope = [&](unsigned rank) {
@@ -64,11 +63,13 @@ void tcgen05_mma_tf32_ptx(const ptx_instruction *inst,
     for (unsigned rank = 0; rank < group; ++rank)
       physical[rank] =
           tm.read_matrix_words(scope(rank), aptr & 0xffff, 128, desc.k);
-    output = tcgen05_mma_tf32_tmem_a_compute_words(
-        desc, physical, b, input, accumulate, folded, aptr >> 16);
+    output = tcgen05_mma_tf32_tmem_a_compute_words(desc, physical, b, input,
+                                                   accumulate, folded,
+                                                   aptr >> 16, scale_input_d);
   } else {
-    output = tcgen05_mma_tf32_compute_words(
-        m, n, gather(1, m), b, input, accumulate, desc.negate_a, desc.negate_b);
+    output = tcgen05_mma_tf32_compute_words(m, n, gather(1, m), b, input,
+                                            accumulate, desc.negate_a,
+                                            desc.negate_b, scale_input_d);
   }
   for (unsigned rank = 0; rank < group; ++rank) {
     const auto begin = output.begin() + rank * local_m * n;

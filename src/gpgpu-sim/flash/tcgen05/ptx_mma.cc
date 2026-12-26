@@ -52,6 +52,19 @@ std::vector<uint32_t> tcgen05_read_disable_output_lanes(const operand_info &op,
   return tcgen05_read_vector_words(op, thread);
 }
 
+// Optional immediate after enable-input-d; never a register or a WS mask.
+unsigned tcgen05_read_scale_input_d(const ptx_instruction *inst,
+                                    ptx_thread_info *thread, unsigned enable) {
+  assert(inst->get_num_operands() == enable + 1 ||
+         inst->get_num_operands() == enable + 2);
+  if (inst->get_num_operands() == enable + 1)
+    return 0;
+  assert(inst->operand_lookup(enable + 1).is_literal());
+  const auto shift = tcgen05_read_operand(inst, thread, enable + 1).u32;
+  assert(shift <= 15 && "MMA scale-input-d must be an immediate in [0,15]");
+  return shift;
+}
+
 static void tcgen05_mma_mixed_ptx(const ptx_instruction *inst,
                                   ptx_thread_info *thread) {
   tcgen05_shared_reads shared_reads;
@@ -279,14 +292,13 @@ void handle_tcgen05_mma_inst(const ptx_instruction *pI,
   unsigned enable_input_d_operand = 4;
   std::vector<uint32_t> disable_lanes(4 * group, 0);
   if (pI->operand_lookup(4).is_vector()) {
-    assert(pI->get_num_operands() == 6 && "MMA scale-input-d is not qualified");
+    assert(!ws && "WS uses a zero-column mask, not output-lane masks");
     disable_lanes =
         tcgen05_read_disable_output_lanes(pI->operand_lookup(4), thread, group);
     enable_input_d_operand = 5;
-  } else {
-    assert((pI->get_num_operands() == 5 || ws) &&
-           "MMA scale-input-d is not qualified");
   }
+  const unsigned scale_input_d =
+      ws ? 0 : tcgen05_read_scale_input_d(pI, thread, enable_input_d_operand);
   const operand_info &enable_input_d_op =
       pI->operand_lookup(enable_input_d_operand);
 
@@ -405,10 +417,10 @@ void handle_tcgen05_mma_inst(const ptx_instruction *pI,
           target_scope(rank), a_tmem_address & 0xffff, 128, mma_desc.k);
     output = tcgen05_mma_f16_tmem_a_compute_words(
         mma_desc, physical_a, b_values, input_d, enable_input_d, folded,
-        a_tmem_address >> 16);
+        a_tmem_address >> 16, scale_input_d);
   } else {
-    output = tcgen05_mma_f16_compute_words(mma_desc, a_values, b_values,
-                                           input_d, enable_input_d);
+    output = tcgen05_mma_f16_compute_words(
+        mma_desc, a_values, b_values, input_d, enable_input_d, scale_input_d);
   }
   for (unsigned rank = 0; rank < group; ++rank) {
     const auto begin = output.begin() + rank * local_m * mma_desc.n;

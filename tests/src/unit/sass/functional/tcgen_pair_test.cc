@@ -251,3 +251,21 @@ TEST(Tcgen05PairAdapter, Fp8RejectsTruncatedMaskBeforeSideEffects) {
   EXPECT_EQ(f.state.pc, 0u);
   EXPECT_FALSE(f.context.tcgen_mma_effect.valid);
 }
+
+TEST(Tcgen05PairAdapter, RejectsIllegalScaleInputDWithoutSideEffects) {
+  for (const char *operands :
+       {"gdesc[UR0], gdesc[UR2], tmem[UR4], tmem[UR5], idesc[UR6], UPT, 0x10",
+        "gdesc[UR0], gdesc[UR2], tmem[UR4], tmem[UR5], idesc[UR6], UPT, -0x1",
+        "gdesc[UR0], gdesc[UR2], tmem[UR4], tmem[UR5], idesc[UR6], UPT, 0x1, "
+        "0x1"}) {
+    PairFixture f("UTCHMMA", operands);
+    const auto result = f.run();
+    EXPECT_EQ(result.status, step_status::kUnsupported);
+    EXPECT_NE(result.detail.find("scale-input-d"), std::string::npos);
+    EXPECT_EQ(f.cta[0].tcgen->allocated, 0u);
+  }
+  PairFixture ws(
+      "UTCHMMA.WS",
+      "gdesc[UR0], gdesc[UR2], tmem[UR4], tmem[UR5], idesc[UR6], UPT, 0x1");
+  EXPECT_EQ(ws.run().status, step_status::kUnsupported);
+}

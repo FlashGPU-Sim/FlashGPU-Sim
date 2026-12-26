@@ -4,7 +4,7 @@
 
 // Distinct CTA/cluster values and physical TMEM halves expose Layout B
 // aliasing.
-template <unsigned M, unsigned N, bool TmemA, bool Masked>
+template <unsigned M, unsigned N, bool TmemA, bool Masked, unsigned Shift = 0>
 __global__ __cluster_dims__(2, 1, 1) void paired_tf32_mma(float *out) {
   __shared__ __align__(16) unsigned a[M / 2 * 8], b[N / 2 * 8];
   __shared__ __align__(8) unsigned long long barrier;
@@ -64,9 +64,9 @@ __global__ __cluster_dims__(2, 1, 1) void paired_tf32_mma(float *out) {
       "{ .reg .pred p; setp.ne.u32 p,%4,0; "                        \
       "tcgen05.mma.cta_group::2.kind::tf32 [%0]," A                 \
       ",%2,%3,"                                                     \
-      "{%5,%6,%7,%8,%8,%7,%6,%5},p; }" ::"r"(tmem),                 \
+      "{%5,%6,%7,%8,%8,%7,%6,%5},p,%9; }" ::"r"(tmem),              \
       CONSTRAINT(VALUE), "l"(bd), "r"(desc), "r"(round), "r"(mask), \
-      "r"(mask << 1), "r"(mask << 2), "r"(mask << 3)                \
+      "r"(mask << 1), "r"(mask << 2), "r"(mask << 3), "n"(Shift)    \
       : "memory")
       if constexpr (TmemA) {
         ISSUE_TF32("[%1]", "r", tmem + 64);
@@ -117,7 +117,8 @@ __global__ __cluster_dims__(2, 1, 1) void paired_tf32_mma(float *out) {
   }
 }
 
-template <unsigned M, unsigned N, bool TmemA, bool Masked = false>
+template <unsigned M, unsigned N, bool TmemA, bool Masked = false,
+          unsigned Shift = 0>
 void check_tf32_pair() {
   float *dst = nullptr;
   ASSERT_EQ(cudaMalloc(&dst, 2 * M * N * sizeof(float)), cudaSuccess);
@@ -129,7 +130,8 @@ void check_tf32_pair() {
   attr.val.clusterDim = {2, 1, 1};
   cfg.attrs = &attr;
   cfg.numAttrs = 1;
-  ASSERT_EQ(cudaLaunchKernelEx(&cfg, paired_tf32_mma<M, N, TmemA, Masked>, dst),
+  ASSERT_EQ(cudaLaunchKernelEx(
+                &cfg, paired_tf32_mma<M, N, TmemA, Masked, Shift>, dst),
             cudaSuccess);
   ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
   std::vector<float> values(2 * M * N);
@@ -146,7 +148,8 @@ void check_tf32_pair() {
       const float dot = -20.0f * (rank + 1) * (row % 4 + 1) * (row / M + 1) *
                         (col / (N / 2) + 1) *
                         (TmemA && M == 128 ? col / (N / 2) + 1 : 1);
-      EXPECT_EQ(values[row * N + col], (masked ? 1 : 2) * dot)
+      EXPECT_EQ(values[row * N + col],
+                (masked ? 1.0f : 1.0f + 1.0f / (1u << Shift)) * dot)
           << M << ':' << N << ':' << TmemA << ':' << row << ':' << col;
     }
   ASSERT_EQ(cudaFree(dst), cudaSuccess);
@@ -158,4 +161,9 @@ TEST(Tcgen05Pair, Tf32SharedFoldedAndFullLayouts) {
 TEST(Tcgen05Pair, Tf32TmemPhysicalImagesAndMasks) {
   check_tf32_pair<128, 32, true, true>();
   check_tf32_pair<256, 64, true, true>();
+}
+
+TEST(Tcgen05Pair, Tf32ScaleInputDWithMasks) {
+  check_tf32_pair<128, 16, false, true, 1>();
+  check_tf32_pair<256, 32, true, true, 15>();
 }

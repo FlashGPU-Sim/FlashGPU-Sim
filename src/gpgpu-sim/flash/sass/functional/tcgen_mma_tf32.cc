@@ -6,7 +6,7 @@ step_result tf32_mma(const instruction &inst, warp_state &state,
                      execution_context &context, uint32_t idesc, bool tmem_a,
                      uint32_t a_address, uint32_t destination,
                      const operand &ar, const operand &br,
-                     const uint32_t *disable_lanes) {
+                     const uint32_t *disable_lanes, unsigned scale_input_d) {
   const unsigned group = inst.opcode == "UTCHMMA.2CTA" ? 2 : 1;
   if ((inst.opcode != "UTCHMMA" && inst.opcode != "UTCHMMA.2CTA") ||
       !tcgen05_tf32_descriptor_supported(idesc, group))
@@ -81,10 +81,12 @@ step_result tf32_mma(const instruction &inst, warp_state &state,
       physical[rank] = tmem[rank]->memory.read_matrix_words(
           {0, 0}, a_address & 0xffff, 128, desc.k);
     output = tcgen05_mma_tf32_tmem_a_compute_words(
-        desc, physical, b, input, accumulate, folded, a_address >> 16);
+        desc, physical, b, input, accumulate, folded, a_address >> 16,
+        scale_input_d);
   } else {
     output = tcgen05_mma_tf32_compute_words(m, n, a, b, input, accumulate,
-                                            desc.negate_a, desc.negate_b);
+                                            desc.negate_a, desc.negate_b,
+                                            scale_input_d);
   }
   // Read all A/D partitions before writing; they may alias across N halves.
   for (unsigned rank = 0; rank < group; ++rank) {

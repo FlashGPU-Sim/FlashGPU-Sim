@@ -784,3 +784,38 @@ TEST(Tcgen05Mma, WsMaximumShiftDoesNotEnableOrdinaryMmaBits) {
         base | (code << 30) | (1u << 29), 1, true));
   }
 }
+
+TEST(Tcgen05Mma, ScaleInputDScalesAccumulatorBeforeAddingProduct) {
+  tcgen05_mma_descriptor_t d{};
+  d.m = 64;
+  d.n = 8;
+  d.k = 16;
+  std::vector<uint16_t> a(d.m * d.k, 0x3c00), b(d.n * d.k, 0x4000);
+  for (unsigned dtype : {0u, 1u}) {
+    d.d_type = dtype;
+    const auto input_word =
+        dtype ? tcgen05_f32_to_bits(32768.0f) : uint32_t(0x7800);
+    std::vector<uint32_t> input(d.m * d.n, input_word);
+    for (unsigned shift : {0u, 1u, 15u}) {
+      const auto output =
+          tcgen05_mma_f16_compute_words(d, a, b, input, true, shift);
+      const float expected = 32.0f + 32768.0f / (1u << shift);
+      EXPECT_EQ(output.front(), dtype ? tcgen05_f32_to_bits(expected)
+                                      : uint32_t(tcgen05_f32_to_f16(expected)));
+      const auto overwrite =
+          tcgen05_mma_f16_compute_words(d, a, b, {}, false, shift);
+      EXPECT_EQ(overwrite.front(), dtype ? tcgen05_f32_to_bits(32.0f)
+                                         : uint32_t(tcgen05_f32_to_f16(32.0f)));
+    }
+  }
+  const std::vector<uint32_t> ta(64 * 8, tcgen05_f32_to_bits(1.0f));
+  const std::vector<uint32_t> tb(8 * 8, tcgen05_f32_to_bits(2.0f));
+  const std::vector<uint32_t> input(64 * 8, tcgen05_f32_to_bits(32768.0f));
+  EXPECT_EQ(tcgen05_mma_tf32_compute_words(64, 8, ta, tb, input, true, false,
+                                           false, 15)
+                .front(),
+            tcgen05_f32_to_bits(17.0f));
+  EXPECT_DEATH(tcgen05_mma_tf32_compute_words(64, 8, ta, tb, input, true, false,
+                                              false, 16),
+               "scale_input_d");
+}

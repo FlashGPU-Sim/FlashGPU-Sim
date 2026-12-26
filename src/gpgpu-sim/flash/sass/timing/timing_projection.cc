@@ -1157,10 +1157,10 @@ void populate_registers(const instruction &source, timing_instruction &target) {
       append_register(sources, operand_kind::kUniformRegister,
                       source.operands[index].descriptor_register + 1, false);
     // Dense MMA's optional mask is an implicit group of four words per CTA.
-    if ((base == "UTCHMMA" ||
-         (base == "UTCQMMA" &&
-          source.operands[index].kind == operand_kind::kUniformRegister)) &&
-        source.operands.size() == 7 && index == 5) {
+    // A trailing scale-input-d immediate is independent of this mask. Use
+    // the operand type, so an unmasked scaled MMA's predicate is not a UR span.
+    if ((base == "UTCHMMA" || base == "UTCQMMA") && index == 5 &&
+        source.operands[index].kind == operand_kind::kUniformRegister) {
       const auto &mask = source.operands[index];
       const unsigned words = source.opcode == "UTCHMMA.WS"         ? 2
                              : has_modifier(source.opcode, "2CTA") ? 8

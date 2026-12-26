@@ -45,7 +45,7 @@ inline void write_accumulator(functional_tcgen_state &tm, uint32_t base,
 step_result tf32_mma(const instruction &, warp_state &, execution_context &,
                      uint32_t idesc, bool tmem_a, uint32_t a_address,
                      uint32_t destination, const operand &ar, const operand &br,
-                     const uint32_t *disable_lanes);
+                     const uint32_t *disable_lanes, unsigned scale_input_d);
 step_result half_mma(const instruction &, warp_state &, execution_context &);
 step_result mixed_mma(const instruction &, warp_state &, execution_context &);
 step_result fp4_mma(const instruction &, warp_state &, execution_context &);

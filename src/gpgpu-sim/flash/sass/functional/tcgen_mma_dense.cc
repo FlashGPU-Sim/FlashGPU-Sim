@@ -4,8 +4,9 @@
 namespace flash_gpgpu_sim {
 namespace sass {
 namespace functional_detail {
-step_result half_mma(const instruction &inst, warp_state &state,
-                     execution_context &context) {
+static step_result half_mma_scaled(const instruction &inst, warp_state &state,
+                                   execution_context &context,
+                                   unsigned scale_input_d) {
   const bool ws = inst.opcode == "UTCHMMA.WS";
   const unsigned group = inst.opcode == "UTCHMMA.2CTA" ? 2 : 1;
   if ((inst.operands.size() != 6 && inst.operands.size() != 7) ||
@@ -60,7 +61,7 @@ step_result half_mma(const instruction &inst, warp_state &state,
   const unsigned af = (idesc >> 7) & 7, bf = (idesc >> 10) & 7;
   if (af == 2 || bf == 2)
     return tf32_mma(inst, state, context, idesc, tmem_a, a_address, destination,
-                    ar, br, disable_lanes.data());
+                    ar, br, disable_lanes.data(), scale_input_d);
   if (!tcgen05_f16_descriptor_supported(idesc, group, ws))
     return unsupported(inst,
                        "unqualified dense F16/BF16 instruction descriptor");
@@ -152,14 +153,16 @@ step_result half_mma(const instruction &inst, warp_state &state,
     }
   std::vector<uint32_t> output;
   if (!tmem_a) {
-    output = tcgen05_mma_f16_compute_words(desc, a, b, input, accumulate);
+    output = tcgen05_mma_f16_compute_words(desc, a, b, input, accumulate,
+                                           scale_input_d);
   } else {
     std::vector<std::vector<uint16_t>> physical_a(group);
     for (unsigned rank = 0; rank < group; ++rank)
       physical_a[rank] = tmem[rank]->memory.read_matrix_packed_u16(
           {0, 0}, a_address & 0xffff, 128, 16);
     output = tcgen05_mma_f16_tmem_a_compute_words(
-        desc, physical_a, b, input, accumulate, folded, a_address >> 16);
+        desc, physical_a, b, input, accumulate, folded, a_address >> 16,
+        scale_input_d);
   }
   for (unsigned rank = 0; rank < group; ++rank) {
     const auto begin = output.begin() + rank * local_m * n;
@@ -183,6 +186,22 @@ step_result half_mma(const instruction &inst, warp_state &state,
   return {step_status::kAdvanced, {}};
 }
 
+step_result half_mma(const instruction &inst, warp_state &state,
+                     execution_context &context) {
+  if (!inst.operands.empty() &&
+      inst.operands.back().kind == operand_kind::kImmediate) {
+    const auto shift = inst.operands.back().immediate;
+    if (inst.opcode == "UTCHMMA.WS" || shift < 0 || shift > 15 ||
+        (inst.operands.size() != 7 && inst.operands.size() != 8) ||
+        inst.operands[inst.operands.size() - 2].kind !=
+            operand_kind::kUniformPredicate)
+      return unsupported(inst, "invalid MMA scale-input-d immediate");
+    auto normalized = inst;
+    normalized.operands.pop_back();
+    return half_mma_scaled(normalized, state, context, unsigned(shift));
+  }
+  return half_mma_scaled(inst, state, context, 0);
+}
 } // namespace functional_detail
 } // namespace sass
 } // namespace flash_gpgpu_sim

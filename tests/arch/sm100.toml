@@ -75,6 +75,7 @@ sources = [
   "tcgen05/mma_commit_test.cu",
   "tcgen05/mma_dense_test.cu",
   "tcgen05/mma_mask_test.cu",
+  "tcgen05/mma_scale_d_test.cu",
   "tcgen05/mma_ws_collector_test.cu",
   "tcgen05/mma_pair_test.cu",
   "tcgen05/mma_pair_tf32_test.cu",
