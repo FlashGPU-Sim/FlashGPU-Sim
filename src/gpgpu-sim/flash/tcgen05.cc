@@ -276,6 +276,36 @@ static void tcgen05_write_vector_words(const operand_info &dst,
   }
 }
 
+static tcgen05_tmem_scope_t allocation_peer(const ptx_instruction *inst,
+                                            ptx_thread_info *thread) {
+  const auto targets = tcgen05_ptx_targets(inst, thread);
+  for (const auto &target : targets)
+    if (target.sm_id != thread->get_hw_sid() ||
+        target.cta_slot != thread->get_hw_ctaid())
+      return {target.sm_id, target.cta_slot, 2};
+  assert(false && "Paired allocation requires peer");
+  return {};
+}
+
+bool tcgen05_allocation_ready(const ptx_instruction *inst,
+                              ptx_thread_info *thread) {
+  const auto opcode = inst->get_opcode();
+  if ((opcode != TCGEN05_ALLOC_OP && opcode != TCGEN05_DEALLOC_OP) ||
+      !thread->predicate_allows(*inst))
+    return true;
+  const auto scope = tcgen05_tmem_scope(inst, thread);
+  const auto peer =
+      scope.cta_group == 2 ? allocation_peer(inst, thread) : scope;
+  auto &manager = thread->get_gpu()->get_tcgen05_tmem_manager();
+  const auto ncols = tcgen05_read_operand(inst, thread, 1).u32;
+  if (opcode == TCGEN05_DEALLOC_OP)
+    return scope.cta_group == 1 ||
+           manager.prepare_dealloc(
+               scope, tcgen05_read_operand(inst, thread, 0).u32, ncols, peer);
+  return manager.prepare_alloc(scope, ncols,
+                               scope.cta_group == 2 ? &peer : nullptr);
+}
+
 void handle_tcgen05_alloc_inst(const ptx_instruction *pI,
                                ptx_thread_info *thread) {
   if (!tcgen05_is_warp_leader(thread))
@@ -289,7 +319,9 @@ void handle_tcgen05_alloc_inst(const ptx_instruction *pI,
   flash_gpgpu_sim::tcgen05_tmem_manager_t &manager =
       thread->get_gpu()->get_tcgen05_tmem_manager();
   flash_gpgpu_sim::tcgen05_tmem_scope_t scope = tcgen05_tmem_scope(pI, thread);
-  uint32_t base = manager.alloc(scope, ncols);
+  const auto peer = scope.cta_group == 2 ? allocation_peer(pI, thread) : scope;
+  uint32_t base =
+      manager.alloc(scope, ncols, scope.cta_group == 2 ? &peer : nullptr);
   if (GPTRACE_CORE(TCGEN05, thread->get_hw_sid())) {
     GPPRINTF_GPU_CORE(thread->get_gpu(), thread->get_hw_sid(), TCGEN05,
                       "alloc line=%u tid=%u lane=%u scope=(%u,%u,%u) "
@@ -520,7 +552,11 @@ void handle_tcgen05_cp_inst(const ptx_instruction *pI,
   std::vector<uint32_t> addresses;
   const uint64_t descriptor = tcgen05_read_u64_operand(pI, thread, 1).u64;
   const bool valid = tcgen05_copy_addresses(descriptor, shape, addresses);
-  assert(valid && "unsupported TMEM copy descriptor");
+  if (!valid) {
+    fprintf(stderr, "TCGen05 CP: invalid descriptor 0x%016llx at PTX line %u\n",
+            static_cast<unsigned long long>(descriptor), pI->source_line());
+    panic("unsupported TMEM copy descriptor");
+  }
   const auto targets = tcgen05_ptx_targets(pI, thread);
   std::vector<std::vector<uint32_t>> images(targets.size());
   for (unsigned rank = 0; rank < targets.size(); ++rank) {

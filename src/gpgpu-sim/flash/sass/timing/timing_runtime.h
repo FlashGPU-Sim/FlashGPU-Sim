@@ -11,6 +11,7 @@ class kernel_info_t;
 class memory_space;
 
 namespace flash_gpgpu_sim {
+class tcgen05_tmem_manager_t;
 namespace sass {
 
 struct timing_step_result {
@@ -34,7 +35,8 @@ public:
   timing_runtime(const timing_runtime &) = delete;
   timing_runtime &operator=(const timing_runtime &) = delete;
 
-  void bind(kernel_info_t &launch, ::memory_space *global_memory);
+  void bind(kernel_info_t &launch, ::memory_space *global_memory,
+            tcgen05_tmem_manager_t *capacity = nullptr);
   void start_cta(unsigned hardware_cta_id, unsigned first_hardware_warp,
                  unsigned warp_count, uint64_t linear_cta_id);
   bool uses_paired_allocator() const;

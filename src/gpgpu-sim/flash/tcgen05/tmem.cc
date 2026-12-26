@@ -8,14 +8,8 @@ namespace {
 
 constexpr uint32_t kTcgen05TmemColumnMask = 0xffff;
 constexpr uint32_t kTcgen05TmemColumnCount = kTcgen05TmemColumnMask + 1;
-constexpr uint32_t kTcgen05TmemMinAllocColumns = 32;
-constexpr uint32_t kTcgen05TmemMaxAllocColumns = 512;
 constexpr uint32_t kTcgen05TmemLaneMask = 0xffff;
 constexpr unsigned kTcgen05TmemLaneShift = 16;
-
-bool is_power_of_two(uint32_t value) {
-  return value != 0 && (value & (value - 1)) == 0;
-}
 
 } // namespace
 
@@ -85,7 +79,7 @@ bool tcgen05_tmem_manager_t::shift_down(const tcgen05_tmem_scope_t &scope,
   const auto a = tcgen05_decode_tmem_address(address);
   auto it = m_scopes.find(scope);
   if (a.lane >= 128 || a.lane % 32 || it == m_scopes.end() ||
-      !find_accessible_allocation_containing(it->second, address, 8))
+      !find_allocation_containing(it->second, address, 8))
     return false;
   auto &words = it->second.words;
   // B200 observes four independent 32-row regions, regardless of the aligned
@@ -101,77 +95,6 @@ bool tcgen05_tmem_manager_t::shift_down(const tcgen05_tmem_scope_t &scope,
             value;
       }
   return true;
-}
-
-void tcgen05_tmem_manager_t::init_native_backing(
-    const tcgen05_tmem_scope_t &scope, uint32_t ncols) {
-  std::lock_guard<tcgen05_tmem_spinlock_t> lock(m_mutex);
-  auto &state = get_or_create_scope(scope);
-  assert(state.allocations.empty() && state.words.empty());
-  assert(ncols == 512);
-  state.allocations.emplace(0, allocation_t{0, ncols});
-  state.next_base = ncols;
-}
-
-uint32_t tcgen05_tmem_manager_t::alloc(const tcgen05_tmem_scope_t &scope,
-                                       uint32_t ncols) {
-  std::lock_guard<tcgen05_tmem_spinlock_t> lock(m_mutex);
-  scope_state_t &state = get_or_create_scope(scope);
-  assert(!state.permit_relinquished &&
-         "TCGen05 TMEM alloc after relinquish_alloc_permit is illegal");
-  assert(ncols >= kTcgen05TmemMinAllocColumns &&
-         ncols <= kTcgen05TmemMaxAllocColumns &&
-         "TCGen05 TMEM allocation ncols must be in [32, 512]");
-  assert(is_power_of_two(ncols) &&
-         "TCGen05 TMEM allocation ncols must be a power of two");
-  assert((state.last_allocation_ncols == 0 ||
-          ncols <= state.last_allocation_ncols) &&
-         "TCGen05 TMEM allocation ncols must not increase within a CTA");
-  assert(state.next_base <= kTcgen05TmemColumnCount - ncols &&
-         "TCGen05 TMEM allocation address overflow");
-
-  uint32_t base = state.next_base;
-  state.next_base += ncols;
-  state.last_allocation_ncols = ncols;
-  auto inserted = state.allocations.emplace(base, allocation_t{base, ncols});
-  assert(inserted.second && "TCGen05 TMEM allocation base already exists");
-  return base;
-}
-
-void tcgen05_tmem_manager_t::dealloc(const tcgen05_tmem_scope_t &scope,
-                                     uint32_t base, uint32_t ncols) {
-  std::lock_guard<tcgen05_tmem_spinlock_t> lock(m_mutex);
-  scope_state_t *state = &get_or_create_scope(scope);
-  assert(ncols >= kTcgen05TmemMinAllocColumns &&
-         ncols <= kTcgen05TmemMaxAllocColumns &&
-         "TCGen05 TMEM deallocation ncols must be in [32, 512]");
-  assert(is_power_of_two(ncols) &&
-         "TCGen05 TMEM deallocation ncols must be a power of two");
-  uint32_t base_column = tcgen05_decode_tmem_address(base).column;
-  auto it = state->allocations.find(base_column);
-  assert(it != state->allocations.end() &&
-         "TCGen05 TMEM dealloc of unknown base");
-  assert(it->second.ncols == ncols &&
-         "TCGen05 TMEM dealloc size does not match allocation");
-
-  // Functional simulation can replay warp-specialized code out of the real
-  // hardware order. Keep retired ranges addressable until CTA teardown so
-  // late-replayed TCGen05 ops do not fail after a producer warp deallocates.
-  state->retired_allocations[base_column] = it->second;
-  state->allocations.erase(it);
-}
-
-void tcgen05_tmem_manager_t::relinquish_alloc_permit(
-    const tcgen05_tmem_scope_t &scope) {
-  std::lock_guard<tcgen05_tmem_spinlock_t> lock(m_mutex);
-  get_or_create_scope(scope).permit_relinquished = true;
-}
-
-bool tcgen05_tmem_manager_t::permit_relinquished(
-    const tcgen05_tmem_scope_t &scope) const {
-  std::lock_guard<tcgen05_tmem_spinlock_t> lock(m_mutex);
-  const scope_state_t *state = find_scope(scope);
-  return state && state->permit_relinquished;
 }
 
 bool tcgen05_tmem_manager_t::has_allocation(const tcgen05_tmem_scope_t &scope,
@@ -205,8 +128,7 @@ void tcgen05_tmem_manager_t::write_words(const tcgen05_tmem_scope_t &scope,
   std::lock_guard<tcgen05_tmem_spinlock_t> lock(m_mutex);
   assert(!values.empty() && "TCGen05 TMEM write must be non-empty");
   scope_state_t &state = get_or_create_scope(scope);
-  assert(find_accessible_allocation_containing(state, address, values.size()) !=
-             nullptr &&
+  assert(find_allocation_containing(state, address, values.size()) != nullptr &&
          "TCGen05 TMEM write outside allocation");
 
   tcgen05_tmem_address_t decoded = tcgen05_decode_tmem_address(address);
@@ -223,8 +145,7 @@ tcgen05_tmem_manager_t::read_words(const tcgen05_tmem_scope_t &scope,
   assert(nwords > 0 && "TCGen05 TMEM read must be non-empty");
   const scope_state_t *state = find_scope(scope);
   assert(state && "TCGen05 TMEM read from unknown scope");
-  assert(find_accessible_allocation_containing(*state, address, nwords) !=
-             nullptr &&
+  assert(find_allocation_containing(*state, address, nwords) != nullptr &&
          "TCGen05 TMEM read outside allocation");
 
   std::vector<uint32_t> result(nwords, 0);
@@ -247,8 +168,7 @@ void tcgen05_tmem_manager_t::write_matrix_words(
   assert(values.size() == static_cast<size_t>(rows) * columns &&
          "TCGen05 TMEM matrix write size does not match shape");
   scope_state_t &state = get_or_create_scope(scope);
-  assert(find_accessible_allocation_containing(state, address, columns) !=
-             nullptr &&
+  assert(find_allocation_containing(state, address, columns) != nullptr &&
          "TCGen05 TMEM matrix write outside allocation");
 
   tcgen05_tmem_address_t decoded = tcgen05_decode_tmem_address(address);
@@ -270,8 +190,7 @@ tcgen05_tmem_manager_t::read_matrix_words(const tcgen05_tmem_scope_t &scope,
          "TCGen05 TMEM matrix read must be non-empty");
   const scope_state_t *state = find_scope(scope);
   assert(state && "TCGen05 TMEM matrix read from unknown scope");
-  assert(find_accessible_allocation_containing(*state, address, columns) !=
-             nullptr &&
+  assert(find_allocation_containing(*state, address, columns) != nullptr &&
          "TCGen05 TMEM matrix read outside allocation");
 
   std::vector<uint32_t> result(rows * columns, 0);
@@ -297,8 +216,7 @@ std::vector<uint16_t> tcgen05_tmem_manager_t::read_matrix_packed_u16(
   uint32_t word_columns = (columns + 1) / 2;
   const scope_state_t *state = find_scope(scope);
   assert(state && "TCGen05 TMEM matrix read from unknown scope");
-  assert(find_accessible_allocation_containing(*state, address, word_columns) !=
-             nullptr &&
+  assert(find_allocation_containing(*state, address, word_columns) != nullptr &&
          "TCGen05 TMEM matrix read outside allocation");
 
   std::vector<uint32_t> words(rows * word_columns, 0);
@@ -398,7 +316,7 @@ std::vector<uint8_t> tcgen05_tmem_manager_t::read_mxf4_scale_matrix(
       tcgen05_decode_tmem_address(address & 0x00ffffff);
   uint32_t word_columns = (logical_rows + kDataPathsPerSubpartition - 1) /
                           kDataPathsPerSubpartition;
-  assert(find_accessible_allocation_containing(
+  assert(find_allocation_containing(
              *state, tcgen05_encode_tmem_address(base.lane, base.column),
              word_columns) != nullptr &&
          "TCGen05 MXFP4 scale read outside allocation");
@@ -423,22 +341,6 @@ std::vector<uint8_t> tcgen05_tmem_manager_t::read_mxf4_scale_matrix(
     }
   }
   return result;
-}
-
-void tcgen05_tmem_manager_t::clear_cta(unsigned sm_id, unsigned cta_id) {
-  std::lock_guard<tcgen05_tmem_spinlock_t> lock(m_mutex);
-  for (auto it = m_scopes.begin(); it != m_scopes.end();) {
-    if (it->first.sm_id == sm_id && it->first.cta_id == cta_id) {
-      it = m_scopes.erase(it);
-    } else {
-      ++it;
-    }
-  }
-}
-
-void tcgen05_tmem_manager_t::reset() {
-  std::lock_guard<tcgen05_tmem_spinlock_t> lock(m_mutex);
-  m_scopes.clear();
 }
 
 tcgen05_tmem_manager_t::scope_state_t &
@@ -469,31 +371,6 @@ tcgen05_tmem_manager_t::find_allocation_containing(const scope_state_t &state,
     uint64_t alloc_end = alloc_begin + allocation.ncols;
     if (begin >= alloc_begin && end <= alloc_end)
       return &allocation;
-  }
-  return nullptr;
-}
-
-const tcgen05_tmem_manager_t::allocation_t *
-tcgen05_tmem_manager_t::find_accessible_allocation_containing(
-    const scope_state_t &state, uint32_t address, uint32_t nwords) const {
-  const allocation_t *allocation =
-      find_allocation_containing(state, address, nwords);
-  if (allocation)
-    return allocation;
-
-  if (nwords == 0)
-    return nullptr;
-  uint64_t begin = tcgen05_decode_tmem_address(address).column;
-  uint64_t end = begin + nwords;
-  if (end > kTcgen05TmemColumnCount)
-    return nullptr;
-
-  for (const auto &entry : state.retired_allocations) {
-    const allocation_t &retired = entry.second;
-    uint64_t alloc_begin = retired.base;
-    uint64_t alloc_end = alloc_begin + retired.ncols;
-    if (begin >= alloc_begin && end <= alloc_end)
-      return &retired;
   }
   return nullptr;
 }

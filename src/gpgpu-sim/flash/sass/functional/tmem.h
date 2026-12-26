@@ -5,6 +5,8 @@ namespace sass {
 struct functional_tcgen_state {
   tcgen05_tmem_manager_t memory;
   uint32_t allocated = 0;
+  tcgen05_tmem_manager_t *capacity = nullptr;
+  tcgen05_tmem_scope_t scope{};
   functional_tcgen_state() { memory.init_native_backing({0, 0}, 512); }
   bool contains(uint32_t address, unsigned words) const {
     const auto a = tcgen05_decode_tmem_address(address);

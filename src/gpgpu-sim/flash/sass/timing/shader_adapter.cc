@@ -199,7 +199,8 @@ public:
         end_thread / core_.m_config->warp_size +
         ((end_thread % core_.m_config->warp_size) != 0 ? 1 : 0);
     const unsigned warp_count = end_warp - start_warp;
-    runtime_.bind(kernel, core_.m_cluster->get_gpu()->get_global_memory());
+    runtime_.bind(kernel, core_.m_cluster->get_gpu()->get_global_memory(),
+                  &core_.m_gpu->get_tcgen05_tmem_manager());
     runtime_.start_cta(cta_id, start_warp, warp_count, ctaid);
     core_.bind_frontend_shared_memory(cta_id, runtime_.shared_memory(cta_id));
 

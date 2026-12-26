@@ -35,6 +35,7 @@
 #include "../../gpu-sim.h"
 #include "../../shader.h"
 #include "../../stat-tool.h"
+#include "../tcgen05.h"
 #include "execution_frontend.h"
 
 namespace flash_gpgpu_sim {
@@ -194,7 +195,16 @@ public:
     return core_.shader_core_ctx::get_cta_warp_id(warp_id);
   }
 
-  bool can_issue(unsigned) override { return true; }
+  bool can_issue(unsigned warp) override {
+    unsigned pc, rpc;
+    core_.m_simt_stack[warp]->get_pdom_stack_top_info(&pc, &rpc);
+    const auto *inst = dynamic_cast<const ptx_instruction *>(fetch(warp, pc));
+    if (!inst || (inst->get_opcode() != TCGEN05_ALLOC_OP &&
+                  inst->get_opcode() != TCGEN05_DEALLOC_OP))
+      return true;
+    auto *thread = core_.m_thread[warp * core_.m_config->warp_size];
+    return thread && tcgen05_allocation_ready(inst, thread);
+  }
   void release_cta(unsigned) override {}
   void reset() override {}
   void complete_barrier_wait(unsigned) override {}

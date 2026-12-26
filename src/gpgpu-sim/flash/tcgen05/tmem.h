@@ -55,7 +55,8 @@ struct tcgen05_tmem_scope_t {
   bool operator<(const tcgen05_tmem_scope_t &other) const {
     if (sm_id != other.sm_id)
       return sm_id < other.sm_id;
-    // One physical TMEM per CTA: ld/st have no cta_group qualifier.
+    // Storage ownership is per CTA; capacity is shared by all CTAs on an SM.
+    // LD/ST have no cta_group qualifier.
     return cta_id < other.cta_id;
   }
 };
@@ -68,7 +69,19 @@ public:
   };
 
   void init_native_backing(const tcgen05_tmem_scope_t &scope, uint32_t ncols);
-  uint32_t alloc(const tcgen05_tmem_scope_t &scope, uint32_t ncols);
+  uint32_t alloc(const tcgen05_tmem_scope_t &scope, uint32_t ncols,
+                 const tcgen05_tmem_scope_t *peer = nullptr);
+  bool prepare_alloc(const tcgen05_tmem_scope_t &scope, uint32_t ncols,
+                     const tcgen05_tmem_scope_t *peer);
+  bool prepare_dealloc(const tcgen05_tmem_scope_t &scope, uint32_t base,
+                       uint32_t ncols, const tcgen05_tmem_scope_t &peer);
+  bool can_alloc(const tcgen05_tmem_scope_t &scope, uint32_t ncols,
+                 const tcgen05_tmem_scope_t *peer = nullptr) const;
+  // Native allocation is one instruction for both CTAs; PTX invokes alloc
+  // collectively once per CTA and consumes the peer reservation on arrival.
+  bool try_alloc_native(const tcgen05_tmem_scope_t &scope, uint32_t ncols,
+                        uint32_t &base, const tcgen05_tmem_scope_t *peer);
+  void free_native(const tcgen05_tmem_scope_t &scope, uint32_t keep_blocks);
   void dealloc(const tcgen05_tmem_scope_t &scope, uint32_t base,
                uint32_t ncols);
   void relinquish_alloc_permit(const tcgen05_tmem_scope_t &scope);
@@ -124,11 +137,15 @@ public:
 private:
   struct scope_state_t {
     tcgen05_ws_half_collectors ws_collectors;
-    uint32_t next_base = 0;
     uint32_t last_allocation_ncols = 0;
     bool permit_relinquished = false;
+    bool pending_pair = false;
+    allocation_t pair_receipt{};
+    uint32_t requested_pair_columns = 0;
+    bool requested_pair_free = false;
+    bool pending_pair_free = false;
+    allocation_t free_receipt{};
     std::map<uint32_t, allocation_t> allocations;
-    std::map<uint32_t, allocation_t> retired_allocations;
     std::map<uint32_t, uint32_t> words;
   };
 
@@ -137,9 +154,14 @@ private:
   const allocation_t *find_allocation_containing(const scope_state_t &state,
                                                  uint32_t address,
                                                  uint32_t nwords) const;
-  const allocation_t *find_accessible_allocation_containing(
-      const scope_state_t &state, uint32_t address, uint32_t nwords) const;
 
+  uint32_t free_base(const tcgen05_tmem_scope_t &scope, uint32_t ncols,
+                     const tcgen05_tmem_scope_t *peer) const;
+  void reserve(scope_state_t &state, const tcgen05_tmem_scope_t &scope,
+               uint32_t base, uint32_t ncols);
+  void release(scope_state_t &state, const tcgen05_tmem_scope_t &scope,
+               uint32_t base, uint32_t ncols);
+  std::map<unsigned, uint32_t> m_physical_used;
   std::map<tcgen05_tmem_scope_t, scope_state_t> m_scopes;
   mutable tcgen05_tmem_spinlock_t m_mutex;
 };

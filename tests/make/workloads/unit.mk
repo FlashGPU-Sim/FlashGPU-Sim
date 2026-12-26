@@ -55,7 +55,8 @@ TEST_GROUP_EXTRA_OBJECTS_sm100_unit := \
 	$(OBJ_DIR)/sm100/support/tcgen05/descriptor.cu.o \
 	$(OBJ_DIR)/sm100/support/tcgen05/mma.cu.o \
 	$(OBJ_DIR)/sm100/support/tcgen05/timing.cu.o \
-	$(OBJ_DIR)/sm100/support/tcgen05/tmem.cu.o
+	$(OBJ_DIR)/sm100/support/tcgen05/tmem.cu.o \
+	$(OBJ_DIR)/sm100/support/tcgen05/tmem_allocation.cu.o
 
 TEST_GROUP_EXTRA_OBJECTS_sm120_unit := \
 	$(OBJ_DIR)/sm120/support/instruction-stream-buffer.cc.o \

@@ -26,6 +26,7 @@ tcgen05_op_t tcgen05_timing_op(const warp_inst_t *inst,
                                unsigned lane = 0);
 
 // PTX functional execution handlers.
+bool tcgen05_allocation_ready(const ptx_instruction *, ptx_thread_info *);
 
 void handle_tcgen05_alloc_inst(const ptx_instruction *inst,
                                ptx_thread_info *thread);

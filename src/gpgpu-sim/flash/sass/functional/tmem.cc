@@ -205,14 +205,30 @@ step_result allocate(const instruction &inst, warp_state &state,
       peer = p.get();
     }
     bool found = false;
-    for (unsigned base = 0; base + blocks <= 16; base += blocks) {
-      if (!((tmem.allocated | (peer ? peer->allocated : 0)) & (mask << base))) {
-        tmem.allocated |= mask << base;
+    if (tmem.capacity) {
+      if (peer && peer->capacity != tmem.capacity)
+        return unsupported(inst,
+                           "Paired allocation requires common capacity pool");
+      uint32_t base = 0;
+      found = tmem.capacity->try_alloc_native(tmem.scope, blocks * 32, base,
+                                              peer ? &peer->scope : nullptr);
+      if (found) {
+        tmem.allocated |= mask << (base / 32);
         if (peer)
-          peer->allocated |= mask << base;
-        state.write_uniform_register(inst.operands[1].index, base);
-        found = true;
-        break;
+          peer->allocated |= mask << (base / 32);
+        state.write_uniform_register(inst.operands[1].index, base / 32);
+      }
+    } else {
+      for (unsigned base = 0; base + blocks <= 16; base += blocks) {
+        if (!((tmem.allocated | (peer ? peer->allocated : 0)) &
+              (mask << base))) {
+          tmem.allocated |= mask << base;
+          if (peer)
+            peer->allocated |= mask << base;
+          state.write_uniform_register(inst.operands[1].index, base);
+          found = true;
+          break;
+        }
       }
     }
     state.write_uniform_predicate(inst.operands[0].index, found);
@@ -231,6 +247,8 @@ step_result free_blocks(const instruction &inst, warp_state &state,
     auto &tmem = storage(context);
     const uint32_t mask = state.read_uniform_register(inst.operands[1].index);
     const uint32_t prior = tmem.allocated;
+    if (tmem.capacity)
+      tmem.capacity->free_native(tmem.scope, mask);
     tmem.allocated &= mask;
     state.write_uniform_register(inst.operands[0].index, prior);
   }

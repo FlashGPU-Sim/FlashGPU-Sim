@@ -70,18 +70,16 @@ TEST(Tcgen05TmemTest, DeallocReleasesRange) {
   EXPECT_EQ(manager.allocation_count(kScope0), 0u);
 }
 
-TEST(Tcgen05TmemTest, RetiredAllocationRemainsAccessibleUntilCtaClear) {
+TEST(Tcgen05TmemTest, DeallocationRejectsStaleAccessAndReusesColumns) {
   tcgen05_tmem_manager_t manager;
-  uint32_t base = manager.alloc(kScope0, 32);
-
-  manager.write_words(kScope0, base, sequence(0x20, 8));
-  manager.dealloc(kScope0, base, 32);
-  manager.write_words(kScope0, base + 2, {0xaa, 0xbb});
-
-  EXPECT_FALSE(manager.has_allocation(kScope0, base));
-  EXPECT_FALSE(manager.contains_range(kScope0, base, 1));
-  EXPECT_EQ(manager.read_words(kScope0, base, 4),
-            std::vector<uint32_t>({0x20, 0x21, 0xaa, 0xbb}));
+  for (unsigned round = 0; round < 40; ++round) {
+    const auto base = manager.alloc(kScope0, 64);
+    EXPECT_EQ(base, 0u);
+    EXPECT_EQ(manager.read_words(kScope0, base, 1)[0], 0u);
+    manager.write_words(kScope0, base, {round + 1});
+    manager.dealloc(kScope0, base, 64);
+    EXPECT_DEATH(manager.read_words(kScope0, base, 1), "outside allocation");
+  }
 }
 
 TEST(Tcgen05TmemTest, RelinquishPermitIsIdempotentForNow) {
@@ -420,4 +418,91 @@ TEST(Tcgen05TmemTest, ShiftValidatesBeforeChangingStorage) {
                                ? row + 1 : row;
       EXPECT_EQ(actual[row * 32 + col], image[src * 32 + col]);
     }
+}
+
+TEST(Tcgen05TmemTest, PhysicalCapacityIsSharedByCtasAndIndependentAcrossSms) {
+  tcgen05_tmem_manager_t manager;
+  const tcgen05_tmem_scope_t peer_sm{1, 0};
+  auto a = manager.alloc(kScope0, 256);
+  auto b = manager.alloc(kScope1, 256);
+  EXPECT_NE(a, b);
+  EXPECT_FALSE(manager.can_alloc({0, 2}, 32));
+  EXPECT_TRUE(manager.can_alloc(peer_sm, 512));
+  manager.dealloc(kScope0, a, 256);
+  EXPECT_TRUE(manager.can_alloc({0, 2}, 256));
+  EXPECT_EQ(manager.alloc({0, 2}, 256), a);
+}
+
+TEST(Tcgen05TmemTest, PairChoosesCommonFreeColumnsAfterUnequalHistory) {
+  tcgen05_tmem_manager_t manager;
+  const tcgen05_tmem_scope_t peer{1, 0, 2};
+  const auto prefix = manager.alloc(kScope1, 64);
+  const auto a = manager.alloc(kScopeGroup2, 32, &peer);
+  const auto b = manager.alloc(peer, 32, &kScopeGroup2);
+  EXPECT_EQ(a, b);
+  EXPECT_EQ(a, prefix + 64);
+  EXPECT_EQ(manager.allocation_count(kScope0), 1u);
+  EXPECT_EQ(manager.allocation_count(peer), 1u);
+  manager.dealloc(kScope0, a, 32);
+  manager.dealloc(peer, b, 32);
+}
+
+TEST(Tcgen05TmemTest, NativePairFailureDoesNotPartiallyReserve) {
+  tcgen05_tmem_manager_t manager;
+  const tcgen05_tmem_scope_t peer{1, 0};
+  manager.alloc({1, 1}, 512);
+  uint32_t base;
+  EXPECT_FALSE(manager.try_alloc_native(kScope0, 32, base, &peer));
+  EXPECT_EQ(manager.allocation_count(kScope0), 0u);
+  EXPECT_TRUE(manager.can_alloc(kScope1, 512));
+  manager.clear_cta(1, 1);
+  ASSERT_TRUE(manager.try_alloc_native(kScope0, 32, base, &peer));
+  EXPECT_EQ(base, 0u);
+  manager.free_native(kScope0, ~1u);
+  manager.free_native(peer, ~1u);
+  EXPECT_TRUE(manager.can_alloc(kScope0, 512));
+  EXPECT_TRUE(manager.can_alloc(peer, 512));
+}
+
+TEST(Tcgen05TmemTest, RetiringOneCtaDoesNotReleaseAnotherCtasCapacity) {
+  tcgen05_tmem_manager_t manager;
+  manager.alloc(kScope0, 256);
+  const auto base = manager.alloc(kScope1, 256);
+  manager.clear_cta(0, 0);
+  EXPECT_TRUE(manager.has_allocation(kScope1, base));
+  EXPECT_FALSE(manager.can_alloc({0, 2}, 512));
+  EXPECT_EQ(manager.alloc({0, 2}, 256), 0u);
+  manager.reset();
+  EXPECT_TRUE(manager.can_alloc(kScope0, 512));
+}
+
+TEST(Tcgen05TmemTest, PtxPairRendezvousReservesOnceAndWaitsForBothFrees) {
+  tcgen05_tmem_manager_t manager;
+  const tcgen05_tmem_scope_t peer{1, 0, 2};
+  EXPECT_FALSE(manager.prepare_alloc(kScopeGroup2, 256, &peer));
+  EXPECT_EQ(manager.allocation_count(kScopeGroup2), 0u);
+  ASSERT_TRUE(manager.prepare_alloc(peer, 256, &kScopeGroup2));
+  ASSERT_TRUE(manager.prepare_alloc(kScopeGroup2, 256, &peer));
+  auto a = manager.alloc(kScopeGroup2, 256, &peer);
+  auto b = manager.alloc(peer, 256, &kScopeGroup2);
+  EXPECT_EQ(a, b);
+  EXPECT_FALSE(manager.prepare_dealloc(kScopeGroup2, a, 256, peer));
+  EXPECT_TRUE(manager.has_allocation(kScopeGroup2, a));
+  ASSERT_TRUE(manager.prepare_dealloc(peer, b, 256, kScopeGroup2));
+  manager.dealloc(peer, b, 256);
+  ASSERT_TRUE(manager.prepare_dealloc(kScopeGroup2, a, 256, peer));
+  manager.dealloc(kScopeGroup2, a, 256);
+  EXPECT_FALSE(manager.prepare_alloc(peer, 256, &kScopeGroup2));
+  EXPECT_TRUE(manager.prepare_alloc(kScopeGroup2, 256, &peer));
+}
+
+TEST(Tcgen05TmemTest, AdmissionReservationCannotBeStolenBeforeInstructionIssue) {
+  tcgen05_tmem_manager_t manager;
+  ASSERT_TRUE(manager.prepare_alloc(kScope0, 512, nullptr));
+  EXPECT_FALSE(manager.prepare_alloc(kScope1, 32, nullptr));
+  ASSERT_TRUE(manager.prepare_alloc(kScope0, 512, nullptr));
+  EXPECT_EQ(manager.alloc(kScope0, 512), 0u);
+  manager.dealloc(kScope0, 0, 512);
+  ASSERT_TRUE(manager.prepare_alloc(kScope1, 32, nullptr));
+  EXPECT_EQ(manager.alloc(kScope1, 32), 0u);
 }

@@ -22,6 +22,7 @@
 #include "../../tensormap.h"
 #include "../decode/sassir_decoder.h"
 #include "../functional/functional.h"
+#include "../functional/tmem.h"
 #include "../runtime/runtime_adapter.h"
 
 namespace flash_gpgpu_sim {
@@ -414,6 +415,7 @@ public:
 
   const core_config *config_ = nullptr;
   unsigned shader_id_ = 0;
+  tcgen05_tmem_manager_t *capacity_ = nullptr;
   unsigned named_barrier_release_latency_ = 0;
   kernel_info_t *launch_ = nullptr;
   unsigned launch_uid_ = 0;
@@ -433,8 +435,9 @@ bool timing_runtime::uses_paired_allocator() const {
          impl_->image_ && impl_->image_->uses_paired_allocator();
 }
 
-void timing_runtime::bind(kernel_info_t &launch,
-                          ::memory_space *global_memory) {
+void timing_runtime::bind(kernel_info_t &launch, ::memory_space *global_memory,
+                          tcgen05_tmem_manager_t *capacity) {
+  impl_->capacity_ = capacity;
   if (global_memory == nullptr)
     panic("SASS timing launch has no global memory");
   // The allocator can reuse a destroyed kernel_info_t address for a new
@@ -471,6 +474,9 @@ void timing_runtime::start_cta(unsigned hardware_cta_id,
       *impl_->image_, *impl_->launch_, impl_->global_memory_,
       first_hardware_warp, warp_count, linear_cta_id, cta_id,
       impl_->shader_id_);
+  cta->cta.tcgen = std::make_shared<functional_tcgen_state>();
+  cta->cta.tcgen->capacity = impl_->capacity_;
+  cta->cta.tcgen->scope = {impl_->shader_id_, hardware_cta_id};
   if (impl_->launch_->is_cluster_launch()) {
     const auto shape = impl_->launch_->get_cluster_dim(),
                grid = impl_->launch_->get_grid_dim();
