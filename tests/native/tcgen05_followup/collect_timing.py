@@ -8,6 +8,23 @@ import shutil
 from collect_correctness import run, stamp, verify_package, write_json, digest
 
 
+def allocation_samples_valid(log):
+    rows = [list(map(int, line.split(','))) for line in log.read_text().splitlines()
+            if re.fullmatch(r'\d+(?:,\d+){10}', line)]
+    grids = sorted({r[1] for r in rows})
+    if len(grids) != 2 or grids[1] != 4 * grids[0] or grids[0] == 0:
+        return False
+    for columns in (128, 256, 512):
+        for grid in grids:
+            group = [r for r in rows if r[:2] == [columns, grid]]
+            if (len(group) != grid * 3 or
+                {(r[4], r[5]) for r in group} != {(cta, n) for cta in range(grid) for n in range(3)} or
+                any(r[6] % columns or r[6] + columns > 512 or
+                    not (r[7] <= r[8] <= r[9] <= r[10]) or r[9] - r[8] < r[2] for r in group)):
+                return False
+    return len(rows) == sum(grid * 9 for grid in grids)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("output", type=Path)
@@ -66,10 +83,17 @@ def main():
                     entry["ncu_sha256"] = digest(profile)
                     entry["csv_export"] = run([ncu, "--import", str(profile), "--page", "raw", "--csv"],
                                                work / "full.csv", env, 120)
+            native_ok = all(r["passed"] for r in entry["native"])
+            profile_ok = (index < 10 or (bool(entry.get("ncu_sha256")) and
+                          entry.get("csv_export", {}).get("returncode") == 0))
+            entry["status"] = ("PASS" if native_ok and profile_ok else
+                               "NATIVE_FAILED" if not native_ok else "PROFILE_INCOMPLETE")
             write_json(target, report)
             print(index, "native_pass=", all(r["passed"] for r in entry["native"]), flush=True)
         report["allocation"] = run([str(root / "allocation_pressure")], out / "allocation.csv", env, 180)
-        if report["allocation"]["returncode"] == 0:
+        report["allocation"]["passed"] = (report["allocation"]["returncode"] == 0 and
+                                            allocation_samples_valid(out / "allocation.csv"))
+        if report["allocation"]["passed"]:
             report["allocation_ncu"] = run([ncu, "--set", "full", "--clock-control", "base", "--cache-control", "all",
                 "--export", str(out / "allocation-full"), str(root / "allocation_pressure")],
                 out / "allocation-ncu.log", env, 900)
@@ -79,8 +103,12 @@ def main():
                     out / "allocation-full.csv", env, 120)
                 report["allocation_ncu_sha256"] = digest(profile)
         run(["nvidia-smi", "-q"], out / "gpu-after.txt", env, 30)
-        report["status"] = "COLLECTED_REVIEW_REQUIRED"
-        return 0
+        report["failed_cases"] = [r["case"] for r in report["cases"] if r["status"] != "PASS"]
+        report["allocation_complete"] = (report["allocation"]["passed"] and
+            bool(report.get("allocation_ncu_sha256")) and report.get("allocation_csv", {}).get("returncode") == 0)
+        failed = bool(report["failed_cases"]) or not report["allocation_complete"]
+        report["status"] = "COMPLETE_WITH_FAILURES" if failed else "COLLECTED_REVIEW_REQUIRED"
+        return int(failed)
     except (Exception, KeyboardInterrupt) as error:
         report.update(status="FAILED", error=repr(error))
         raise

@@ -95,12 +95,20 @@ def main():
                     entry["ncu_sha256"] = digest(rep)
                     entry["csv_export"] = run([ncu, "--import", str(rep), "--page", "raw", "--csv"],
                         work / "full.csv", env, 120)
+            native_ok = all(x["passed"] for x in entry["native"])
+            profile_ok = (int(row["iterations"]) != 256 or
+                (bool(entry.get("ncu_sha256")) and entry.get("csv_export", {}).get("returncode") == 0))
+            entry["status"] = ("PASS" if native_ok and profile_ok else
+                               "NATIVE_FAILED" if not native_ok else "PROFILE_INCOMPLETE")
             write_json(target, report)
             print(name, row["case"], "native_pass=", all(x["passed"] for x in entry["native"]),
                   "ncu_returncode=", entry.get("ncu", {}).get("returncode"), flush=True)
-        report["status"] = "COLLECTED_REVIEW_REQUIRED"
+        report["failed_cases"] = [x["binary"] + ":" + x["case"]["case"]
+                                  for x in report["cases"] if x["status"] != "PASS"]
+        report["status"] = ("COLLECTED_REVIEW_REQUIRED" if not report["failed_cases"]
+                            else "COMPLETE_WITH_FAILURES")
         report["gpu_after"] = run(["nvidia-smi", "-q"], out / "gpu-after.txt", env, 30)
-        return 0
+        return int(bool(report["failed_cases"]))
     except (Exception, KeyboardInterrupt) as error:
         report.update(status="INTERRUPTED" if isinstance(error, KeyboardInterrupt) else "FAILED", error=repr(error))
         raise
