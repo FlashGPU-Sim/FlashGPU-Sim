@@ -3260,9 +3260,25 @@ __host__ cudaError_t CUDARTAPI cudaMemset2D(void *mem, size_t pitch, int c,
   if (g_debug_execution >= 3) {
     announce_call(__my_func__);
   }
-  cuda_not_implemented(__my_func__, __LINE__);
-  return g_last_cudaError = cudaErrorUnknown;
+  if (width == 0 || height == 0) {
+    return g_last_cudaError = cudaSuccess;
+  }
+  if (mem == NULL || pitch < width) {
+    return g_last_cudaError = cudaErrorInvalidValue;
+  }
+  // The simulator executes synchronously, so a pitched memset is a
+  // sequence of row memsets; bytes in [width, pitch) of each row are
+  // left untouched, as the API requires.
+  for (size_t row = 0; row < height; row++) {
+    cudaError_t error =
+        cudaMemsetInternal((char *)mem + row * pitch, c, width);
+    if (error != cudaSuccess) {
+      return error;
+    }
+  }
+  return g_last_cudaError = cudaSuccess;
 }
+
 
 /*******************************************************************************
  *                                                                              *
@@ -4705,14 +4721,38 @@ cudaPointerGetAttributes(cudaPointerAttributes *attributes, const void *ptr) {
   return g_last_cudaError = cudaErrorUnknown;
 }
 
+namespace {
+// Peer access between distinct simulated devices is not modelled:
+// the simulator presents the configured device chain, and direct
+// peer mappings between its members do not exist.  Queries therefore
+// report "cannot access" for every valid distinct pair, and enabling
+// peer access fails with cudaErrorPeerAccessUnsupported instead of
+// silently pretending a mapping was created.
+bool flash_valid_device(int device) {
+  int count = 0;
+  if (cudaGetDeviceCountInternal(&count) != cudaSuccess) return false;
+  return device >= 0 && device < count;
+}
+std::set<int> &flash_valid_devices() {
+  static std::set<int> devices;
+  return devices;
+}
+}  // namespace
+
 __host__ cudaError_t CUDARTAPI cudaDeviceCanAccessPeer(int *canAccessPeer,
                                                        int device,
                                                        int peerDevice) {
   if (g_debug_execution >= 3) {
     announce_call(__my_func__);
   }
-  cuda_not_implemented(__my_func__, __LINE__);
-  return g_last_cudaError = cudaErrorUnknown;
+  if (canAccessPeer == NULL) {
+    return g_last_cudaError = cudaErrorInvalidValue;
+  }
+  if (!flash_valid_device(device) || !flash_valid_device(peerDevice)) {
+    return g_last_cudaError = cudaErrorInvalidDevice;
+  }
+  *canAccessPeer = 0;
+  return g_last_cudaError = cudaSuccess;
 }
 
 __host__ cudaError_t CUDARTAPI cudaDeviceEnablePeerAccess(int peerDevice,
@@ -4720,17 +4760,62 @@ __host__ cudaError_t CUDARTAPI cudaDeviceEnablePeerAccess(int peerDevice,
   if (g_debug_execution >= 3) {
     announce_call(__my_func__);
   }
-  cuda_not_implemented(__my_func__, __LINE__);
-  return g_last_cudaError = cudaErrorUnknown;
+  if (flags != 0) {
+    return g_last_cudaError = cudaErrorInvalidValue;
+  }
+  if (!flash_valid_device(peerDevice)) {
+    return g_last_cudaError = cudaErrorInvalidDevice;
+  }
+  int current = 0;
+  cudaGetDeviceInternal(&current);
+  if (peerDevice == current) {
+    return g_last_cudaError = cudaErrorInvalidDevice;
+  }
+  return g_last_cudaError = cudaErrorPeerAccessUnsupported;
+}
+
+__host__ cudaError_t CUDARTAPI cudaDeviceDisablePeerAccess(int peerDevice) {
+  if (g_debug_execution >= 3) {
+    announce_call(__my_func__);
+  }
+  if (!flash_valid_device(peerDevice)) {
+    return g_last_cudaError = cudaErrorInvalidDevice;
+  }
+  int current = 0;
+  cudaGetDeviceInternal(&current);
+  if (peerDevice == current) {
+    return g_last_cudaError = cudaErrorInvalidDevice;
+  }
+  // Peer access can never have been enabled (see above).
+  return g_last_cudaError = cudaErrorPeerAccessNotEnabled;
 }
 
 cudaError_t CUDARTAPI cudaSetValidDevices(int *device_arr, int len) {
   if (g_debug_execution >= 3) {
     announce_call(__my_func__);
   }
-  cuda_not_implemented(__my_func__, __LINE__);
-  return g_last_cudaError = cudaErrorUnknown;
+  if (device_arr == NULL || len <= 0) {
+    return g_last_cudaError = cudaErrorInvalidValue;
+  }
+  for (int i = 0; i < len; i++) {
+    if (!flash_valid_device(device_arr[i])) {
+      return g_last_cudaError = cudaErrorInvalidDevice;
+    }
+  }
+  flash_valid_devices().clear();
+  for (int i = 0; i < len; i++) {
+    flash_valid_devices().insert(device_arr[i]);
+  }
+  // If the active device is not in the valid set, the runtime picks
+  // the first valid device; mirror that.
+  int current = 0;
+  cudaGetDeviceInternal(&current);
+  if (flash_valid_devices().count(current) == 0) {
+    return cudaSetDeviceInternal(device_arr[0]);
+  }
+  return g_last_cudaError = cudaSuccess;
 }
+
 
 cudaError_t CUDARTAPI cudaSetDeviceFlags(int flags) {
   if (g_debug_execution >= 3) {
