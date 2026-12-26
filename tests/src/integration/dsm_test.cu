@@ -522,6 +522,12 @@ __global__ void dsm_mapa_after_peer_exit_kernel(volatile int *ready) {
     ready[0] = 1;
     __threadfence_system();
     mbarrier_try_wait_local(&bar, 0);
+    // With zero-latency DSM transport the arrive can be delivered before
+    // the producer CTA has retired; give it time to exit so the mapa
+    // below really targets a gone CTA.
+    const unsigned long long start = clock64();
+    while (clock64() - start < 20000ull) {
+    }
     (void)mapa_u64(smem, /*rank=*/0);
     return;
   }
@@ -932,6 +938,7 @@ struct StV3Module {
     std::remove((dir + "/k.ptx").c_str());
     std::remove((dir + "/k.ptxinfo").c_str());
     std::remove((dir + "/k.ptxas").c_str());
+    std::remove((dir + "/k.sass").c_str());
     rmdir(dir.c_str());
   }
 };
@@ -954,6 +961,7 @@ bool load_st_v3_module(StV3Module *loaded, std::string *error) {
   const std::string ptx_path = loaded->dir + "/k.ptx";
   const std::string info_path = loaded->dir + "/k.ptxinfo";
   const std::string cubin_path = loaded->dir + "/k.cubin";
+  const std::string sass_path = loaded->dir + "/k.sass";
   {
     std::ifstream in(src);
     if (!in) {
@@ -971,12 +979,29 @@ bool load_st_v3_module(StV3Module *loaded, std::string *error) {
             "ptxas info    : Used 40 registers, 128 bytes smem, 0 bytes "
             "cmem[0], 0 bytes lmem\n";
     std::ofstream cubin(cubin_path);
-    if (!ptx || !info || !cubin) {
+    // ptxas rejects st.v3, so SASS-guided reorder cannot generate a guide
+    // for this module. Supply a synthetic guide with no rule-covered
+    // anchors; the scheduler then falls back to plain reorder.
+    std::ofstream sass(sass_path);
+    sass << ".section .text.dsm_v3_remote\n"
+            "//## File \"k.ptx\", line 1\n"
+            "/*0000*/ NOP ;\n";
+    if (!ptx || !info || !cubin || !sass) {
       *error = "failed to write sidecar PTX";
       return false;
     }
   }
-  if (cuModuleLoad(&loaded->module, cubin_path.c_str()) != CUDA_SUCCESS) {
+  const char *prev_guide = std::getenv("GPGPUSIM_SASS_PTXLINE_GUIDE");
+  const std::string prev_guide_value = prev_guide ? prev_guide : "";
+  setenv("GPGPUSIM_SASS_PTXLINE_GUIDE", sass_path.c_str(), 1);
+  const CUresult load_result =
+      cuModuleLoad(&loaded->module, cubin_path.c_str());
+  if (prev_guide) {
+    setenv("GPGPUSIM_SASS_PTXLINE_GUIDE", prev_guide_value.c_str(), 1);
+  } else {
+    unsetenv("GPGPUSIM_SASS_PTXLINE_GUIDE");
+  }
+  if (load_result != CUDA_SUCCESS) {
     *error = "cuModuleLoad failed for " + cubin_path;
     return false;
   }
