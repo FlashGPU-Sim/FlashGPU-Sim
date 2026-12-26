@@ -7,8 +7,8 @@
 #include <string>
 #include "gpgpu-sim/flash/frontend/launch_types.h"
 
-#ifdef FLASH_GPGPU_SIM_OMP
 #include <mutex>
+#ifdef FLASH_GPGPU_SIM_OMP
 #include <shared_mutex>
 #endif
 
@@ -164,10 +164,44 @@ public:
   dim3 get_cta_dim() const { return m_block_dim; }
 
   void increment_cta_id() {
+    std::lock_guard<std::mutex> lock(m_next_cta_mutex);
     step_next_cta(m_next_cta, m_grid_dim, m_cluster_dim, m_is_cluster_launch);
     m_next_tid.x = 0;
     m_next_tid.y = 0;
     m_next_tid.z = 0;
+  }
+
+  // Cluster Launch Control: atomically cancel the next not-yet-issued
+  // CTA cluster (a single CTA for ordinary launches) and report its
+  // first CTA id. Canceled CTAs are skipped by the issue cursor and
+  // never run. Returns false when no cluster remains to cancel: the
+  // grid is exhausted, or the next CTA belongs to a partially issued
+  // cluster that has already started (later clusters then remain for
+  // normal issue or a later request). Safe to call concurrently from
+  // functional execution on multiple SMs.
+  bool try_cancel_next_cluster(dim3 *first_ctaid) {
+    std::lock_guard<std::mutex> lock(m_next_cta_mutex);
+    if (no_more_ctas_to_run()) return false;
+    unsigned ctas_to_skip = 1;
+    if (m_is_cluster_launch) {
+      const unsigned cx = m_cluster_dim.x ? m_cluster_dim.x : 1u;
+      const unsigned cy = m_cluster_dim.y ? m_cluster_dim.y : 1u;
+      const unsigned cz = m_cluster_dim.z ? m_cluster_dim.z : 1u;
+      if ((m_next_cta.x % cx) != 0 || (m_next_cta.y % cy) != 0 ||
+          (m_next_cta.z % cz) != 0) {
+        return false;
+      }
+      ctas_to_skip = cx * cy * cz;
+    }
+    *first_ctaid = m_next_cta;
+    for (unsigned i = 0; i < ctas_to_skip && !no_more_ctas_to_run(); i++) {
+      step_next_cta(m_next_cta, m_grid_dim, m_cluster_dim,
+                    m_is_cluster_launch);
+    }
+    m_next_tid.x = 0;
+    m_next_tid.y = 0;
+    m_next_tid.z = 0;
+    return true;
   }
   dim3 get_next_cta_id() const { return m_next_cta; }
   unsigned get_next_cta_id_single() const {
@@ -251,6 +285,8 @@ private:
   dim3 m_block_dim;
   dim3 m_next_cta;
   dim3 m_next_tid;
+  // Serializes issue-cursor advances (CTA issue vs. CLC cancellation).
+  std::mutex m_next_cta_mutex;
 
   unsigned m_num_cores_running;
 

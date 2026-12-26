@@ -1330,6 +1330,8 @@ static std::list<operand_info> check_operands(
       (opcode == FMA_OP) ||
       (opcode == WGMMA_MMA_ASYNC_OP) ||
       (opcode == WGMMA_MMA_ASYNC_SP_OP) ||
+      (opcode == CLC_QUERY_IS_CANCELED_OP) ||
+      (opcode == CLC_QUERY_GET_FIRST_CTAID_OP) ||
       (opcode == DP4A_OP) || (opcode == VMIN_OP) || (opcode == VMAX_OP)) {
     // just make sure these do not have have const operands...
     if (!g_warn_literal_operands_two_type_inst) {
@@ -1764,6 +1766,10 @@ ptx_instruction::ptx_instruction(
       case BULK_GROUP_OPTION:
       case CLUSTER_OPTION:
       case MULTICAST_CLUSTER_OPTION:
+      case CLC_MULTICAST_ALL_OPTION:
+      case CLC_DIM_X_OPTION:
+      case CLC_DIM_Y_OPTION:
+      case CLC_DIM_Z_OPTION:
       case M8N8_OPTION:
       case MBARRIER_INIT_OPTION:
       case TRANS_OPTION:

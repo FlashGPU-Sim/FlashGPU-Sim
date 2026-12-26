@@ -58,6 +58,7 @@ class ptx_recognizer;
 #include "../gpgpu-sim/gpu-sim.h"
 #include "../gpgpu-sim/shader.h"
 #include "../gpgpu-sim/flash/elect.h"
+#include "../gpgpu-sim/flash/cluster_launch_control.h"
 #include "../gpgpu-sim/flash/mbarrier.h"
 #include "../gpgpu-sim/flash/ld_st_matrix.h"
 #include "../gpgpu-sim/flash/tcgen05.h"
@@ -563,11 +564,16 @@ ptx_reg_t ptx_thread_info::get_operand_value(const operand_info &op,
       else if (op.get_operand_lohi() == 2)
         result.u64 = (result.u64 >> 16) & 0xFFFF;
     } else if (opType == BB128_TYPE) {
-      // b128
-      result.u128.lowest = get_reg(op.vec_symbol(0)).u32;
-      result.u128.low = get_reg(op.vec_symbol(1)).u32;
-      result.u128.high = get_reg(op.vec_symbol(2)).u32;
-      result.u128.highest = get_reg(op.vec_symbol(3)).u32;
+      if (!op.is_vector()) {
+        // Scalar .b128 register (e.g. a CLC response handle in %rq).
+        result = get_reg(op.get_symbol());
+      } else {
+        // PTXPlus b128 vector of four .b32 registers.
+        result.u128.lowest = get_reg(op.vec_symbol(0)).u32;
+        result.u128.low = get_reg(op.vec_symbol(1)).u32;
+        result.u128.high = get_reg(op.vec_symbol(2)).u32;
+        result.u128.highest = get_reg(op.vec_symbol(3)).u32;
+      }
     } else {
       // bb64 or ff64
       result.bits.ls = get_reg(op.vec_symbol(0)).u32;
@@ -910,8 +916,11 @@ void ptx_thread_info::set_operand_value(const operand_info &dst,
 
       set_reg(predName, predValue);
       set_reg(regName, setValue);
+    } else if (type == BB128_TYPE && !dst.is_vector()) {
+      // Scalar .b128 register (e.g. a CLC response handle in %rq).
+      set_reg(dst.get_symbol(), data);
     } else if (type == BB128_TYPE) {
-      // b128 stuff here.
+      // PTXPlus b128 vector of four .b32 registers.
       ptx_reg_t setValue2, setValue3, setValue4;
       setValue.u64 = 0;
       setValue2.u64 = 0;
@@ -1906,6 +1915,18 @@ void fence_impl(const ptx_instruction *pI, ptx_thread_info *thread) {
 void griddepcontrol_impl(const ptx_instruction *pI, ptx_thread_info *thread) {
   (void)pI;
   (void)thread;
+}
+
+void clc_try_cancel_impl(const ptx_instruction *pI, ptx_thread_info *thread) {
+  handle_clc_try_cancel_inst(pI, thread);
+}
+
+void clc_is_canceled_impl(const ptx_instruction *pI, ptx_thread_info *thread) {
+  handle_clc_query_is_canceled_inst(pI, thread);
+}
+
+void clc_first_ctaid_impl(const ptx_instruction *pI, ptx_thread_info *thread) {
+  handle_clc_query_get_first_ctaid_inst(pI, thread);
 }
 
 void elect_impl(const ptx_instruction *pI, core_t *core, warp_inst_t &inst) {
@@ -4908,6 +4929,58 @@ void mov_impl(const ptx_instruction *pI, ptx_thread_info *thread) {
     data.u64 = (lo.u32 & 0xffffffffull) | ((hi.u64 & 0xffffffffull) << 32);
     thread->set_operand_value(dst, data, i_type, thread, pI);
     return;
+  }
+
+  if (i_type == BB128_TYPE && (src1.is_vector() || dst.is_vector())) {
+    if (src1.is_vector() && !dst.is_vector()) {
+      ptx_reg_t packed;
+      const unsigned nelem = src1.get_vect_nelem();
+      if (nelem == 2) {
+        ptx_reg_t halves[2];
+        thread->get_vector_operand_values(src1, halves, 2);
+        packed.u128.lowest = halves[0].u32;
+        packed.u128.low = static_cast<uint32_t>(halves[0].u64 >> 32);
+        packed.u128.high = halves[1].u32;
+        packed.u128.highest = static_cast<uint32_t>(halves[1].u64 >> 32);
+      } else if (nelem == 4) {
+        ptx_reg_t words[4];
+        thread->get_vector_operand_values(src1, words, 4);
+        packed.u128.lowest = words[0].u32;
+        packed.u128.low = words[1].u32;
+        packed.u128.high = words[2].u32;
+        packed.u128.highest = words[3].u32;
+      } else {
+        printf("Execution error: mov.b128 pack expects 2 or 4 components\n");
+        assert(0);
+      }
+      thread->set_operand_value(dst, packed, i_type, thread, pI);
+      return;
+    }
+    if (dst.is_vector() && !src1.is_vector()) {
+      ptx_reg_t packed =
+          thread->get_operand_value(src1, dst, i_type, thread, 1);
+      const unsigned nelem = dst.get_vect_nelem();
+      if (nelem == 2) {
+        ptx_reg_t halves[2];
+        halves[0].u64 = packed.u128.lowest |
+                        (static_cast<uint64_t>(packed.u128.low) << 32);
+        halves[1].u64 = packed.u128.high |
+                        (static_cast<uint64_t>(packed.u128.highest) << 32);
+        thread->set_vector_operand_values(dst, halves, 2);
+      } else if (nelem == 4) {
+        ptx_reg_t words[4];
+        words[0].u32 = packed.u128.lowest;
+        words[1].u32 = packed.u128.low;
+        words[2].u32 = packed.u128.high;
+        words[3].u32 = packed.u128.highest;
+        thread->set_vector_operand_values(dst, words, 4);
+      } else {
+        printf("Execution error: mov.b128 unpack expects 2 or 4 components\n");
+        assert(0);
+      }
+      return;
+    }
+    // Vector-to-vector .b128 falls through to the generic path below.
   }
 
   if ((src1.is_vector() || dst.is_vector()) && (i_type != BB64_TYPE) &&
