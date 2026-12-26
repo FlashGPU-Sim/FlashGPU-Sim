@@ -1752,6 +1752,9 @@ ptx_instruction::ptx_instruction(
       case RELAXED_OPTION:
       case ACQUIRE_OPTION:
       case GPU_OPTION:
+      case EVICT_OPTION:
+      case ALIAS_OPTION:
+      case L1_OPTION:
       case L2_CACHE_HINT_OPTION:
       case L2_OPTION:
       case ALIGNED_OPTION:

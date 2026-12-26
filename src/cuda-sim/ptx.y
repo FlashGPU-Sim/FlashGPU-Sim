@@ -276,6 +276,9 @@ class ptx_recognizer;
 %token	GPU_OPTION;
 %token	L2_CACHE_HINT_OPTION;
 %token	L2_OPTION;
+%token	EVICT_OPTION;
+%token	ALIAS_OPTION;
+%token	L1_OPTION;
 %token	ALIGNED_OPTION;
 %token	B1024_TYPE;
 %token	GENERIC_OPTION;
@@ -729,6 +732,9 @@ option: type_spec
 	| GPU_OPTION { recognizer->add_option(GPU_OPTION); }
 	| L2_CACHE_HINT_OPTION { recognizer->add_option(L2_CACHE_HINT_OPTION); }
 	| L2_OPTION { recognizer->add_option(L2_OPTION); }
+	| EVICT_OPTION { recognizer->add_option(EVICT_OPTION); }
+	| ALIAS_OPTION { recognizer->add_option(ALIAS_OPTION); }
+	| L1_OPTION { recognizer->add_option(L1_OPTION); }
 	| ALIGNED_OPTION { recognizer->add_option(ALIGNED_OPTION); }
 	| B1024_TYPE { recognizer->add_option(B1024_TYPE); }
 	| GENERIC_OPTION { recognizer->add_option(GENERIC_OPTION); }
