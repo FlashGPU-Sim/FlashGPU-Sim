@@ -512,6 +512,16 @@ $(OBJ_DIR)/sm120/core/packed_fma_rounding_test.cc.o: \
   ../src/gpgpu-sim/flash/frontend/launch_types.h \
   ../src/gpgpusim_entrypoint.h ../src/abstract_hardware_model.h $(UNIT_MK)
 
+# PTX handler tests drive the functional simulator directly and need
+# the same include paths as ptx_mad_test.
+$(OBJ_DIR)/sm120/core/ptx_%_test.cc.o: \
+  INCLUDES += -I.. -I../libcuda -I$(UNIT_SIM_BUILD_DIR)/cuda-sim
+$(OBJ_DIR)/sm120/core/ptx_%_test.cc.o: \
+  $(wildcard ../libcuda/*.h) $(wildcard ../src/gpgpu-sim/*.h) \
+  ../src/kernel_info.h ../src/cuda-sim/ptx_sim.h ../src/cuda-sim/ptx_ir.h \
+  ../src/gpgpu-sim/flash/frontend/launch_types.h \
+  ../src/gpgpusim_entrypoint.h ../src/abstract_hardware_model.h $(UNIT_MK)
+
 $(OBJ_DIR)/sm120/core/ptx_mad_test.cc.o: \
   INCLUDES += -I.. -I../libcuda -I$(UNIT_SIM_BUILD_DIR)/cuda-sim
 $(OBJ_DIR)/sm120/core/ptx_mad_test.cc.o: \

@@ -331,6 +331,7 @@ breakaddr  TC; yylval->int_value = BREAKADDR_OP; return OPCODE;
 \.ptr TC; return PTR_DIRECTIVE; /* Added for new OpenCL genrated code */
 
 "%clock" TC; yylval->int_value = CLOCK_REG; return SPECIAL_REGISTER;
+"%clock_hi" TC; yylval->int_value = CLOCK_HI_REG; return SPECIAL_REGISTER;
 "%halfclock" TC; yylval->int_value = HALFCLOCK_ID; return SPECIAL_REGISTER;
 "%clock64" TC; yylval->int_value = CLOCK64_REG; return SPECIAL_REGISTER;
 "%globaltimer" TC; yylval->int_value = GLOBALTIMER_REG; return SPECIAL_REGISTER;
@@ -359,12 +360,27 @@ breakaddr  TC; yylval->int_value = BREAKADDR_OP; return OPCODE;
 "%ntid"  TC; yylval->int_value = NTID_REG; return SPECIAL_REGISTER;
 "%nsmid"  TC; yylval->int_value = NSMID_REG; return SPECIAL_REGISTER;
 "%nwarpid"  TC; yylval->int_value = NWARPID_REG; return SPECIAL_REGISTER;
-"%pm"[0-3]  TC; {
+"%pm"[0-7]"_64"  TC; {
+  unsigned reg = 0;
+  sscanf(yytext+3,"%u",&reg);
+  yylval->int_value = (static_cast<long long>(reg) << 16) + PM64_REG;
+  return SPECIAL_REGISTER;
+}
+"%pm"[0-7]  TC; {
   unsigned reg = 0;
   sscanf(yytext+3,"%u",&reg);
   yylval->int_value = (static_cast<long long>(reg) << 16) + PM_REG;
   return SPECIAL_REGISTER;
 }
+"%reserved_smem_offset_begin" TC; yylval->int_value = RESERVED_SMEM_OFFSET_REG; return SPECIAL_REGISTER;
+"%reserved_smem_offset_end" TC; yylval->int_value = (1LL << 16) + RESERVED_SMEM_OFFSET_REG; return SPECIAL_REGISTER;
+"%reserved_smem_offset_cap" TC; yylval->int_value = (2LL << 16) + RESERVED_SMEM_OFFSET_REG; return SPECIAL_REGISTER;
+"%reserved_smem_offset_"[0-1] TC; yylval->int_value = (3LL << 16) + RESERVED_SMEM_OFFSET_REG; return SPECIAL_REGISTER;
+"%current_graph_exec" TC; yylval->int_value = CURRENT_GRAPH_EXEC_REG; return SPECIAL_REGISTER;
+"%perctamemoryoffset" TC; yylval->int_value = PERCTA_MEMORY_OFFSET_REG; return SPECIAL_REGISTER;
+"%perctamemorysize" TC; yylval->int_value = PERCTA_MEMORY_SIZE_REG; return SPECIAL_REGISTER;
+"%locality_domain_id" TC; yylval->int_value = LOCALITY_DOMAIN_ID_REG; return SPECIAL_REGISTER;
+"%locality_domain_supplemental_sm" TC; yylval->int_value = LOCALITY_DOMAIN_SUPPLEMENTAL_SM_REG; return SPECIAL_REGISTER;
 "%smid"  TC; yylval->int_value = SMID_REG; return SPECIAL_REGISTER;
 "%tid"  TC; yylval->int_value = TID_REG; return SPECIAL_REGISTER;
 "%warpid"  TC; yylval->int_value = WARPID_REG; return SPECIAL_REGISTER;
