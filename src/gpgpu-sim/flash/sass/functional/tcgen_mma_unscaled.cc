@@ -11,14 +11,21 @@ dense_unscaled_mma(const instruction &inst, warp_state &state,
                    const operand &br, const uint32_t *disable_lanes,
                    unsigned scale_input_d) {
   constexpr bool tf32 = std::is_same_v<T, uint32_t>;
+  const bool integer =
+      inst.opcode == "UTCIMMA" || inst.opcode == "UTCIMMA.2CTA";
   const unsigned group =
-      (inst.opcode == "UTCHMMA.2CTA" || inst.opcode == "UTCQMMA.2CTA") ? 2 : 1;
+      (inst.opcode == "UTCHMMA.2CTA" || inst.opcode == "UTCQMMA.2CTA" ||
+       inst.opcode == "UTCIMMA.2CTA")
+          ? 2
+          : 1;
   if (inst.opcode == "UTCHMMA.WS" ||
-      !(tf32 ? tcgen05_tf32_descriptor_supported(idesc, group)
-             : tcgen05_fp8_descriptor_supported(idesc, group)))
+      !(integer ? tcgen05_i8_descriptor_supported(idesc, group)
+        : tf32  ? tcgen05_tf32_descriptor_supported(idesc, group)
+                : tcgen05_fp8_descriptor_supported(idesc, group)))
     return unsupported(inst, "unqualified unscaled MMA descriptor");
-  const auto desc = tf32 ? tcgen05_decode_tf32_mma_descriptor(idesc, group)
-                         : tcgen05_decode_fp8_mma_descriptor(idesc, group);
+  const auto desc = integer ? tcgen05_decode_i8_mma_descriptor(idesc, group)
+                    : tf32  ? tcgen05_decode_tf32_mma_descriptor(idesc, group)
+                            : tcgen05_decode_fp8_mma_descriptor(idesc, group);
   const auto m = desc.m, n = desc.n, local_m = m / group;
   const bool folded = group == 2 && m == 128;
   if (!tcgen05_mma_tmem_alignment_supported(local_m, folded, destination,
@@ -108,7 +115,9 @@ dense_unscaled_mma(const instruction &inst, warp_state &state,
   }
   context.tcgen_mma_effect = {true, !tf32, m, n, desc.k, group};
   context.tcgen_mma_effect.timing =
-      tcgen05_metadata(tf32 ? tcgen05_mma_kind::tf32 : tcgen05_mma_kind::fp8,
+      tcgen05_metadata(integer ? tcgen05_mma_kind::i8
+                       : tf32  ? tcgen05_mma_kind::tf32
+                               : tcgen05_mma_kind::fp8,
                        desc, group, tmem_a);
   context.tcgen_mma_effect.tmem_a = tmem_a;
   context.tcgen_mma_effect.shared_reads = std::move(shared_reads.reads);
@@ -121,7 +130,8 @@ step_result unscaled_mma(const instruction &inst, warp_state &state,
                          const operand &ar, const operand &br,
                          const uint32_t *disable_lanes,
                          unsigned scale_input_d) {
-  if (inst.opcode == "UTCQMMA" || inst.opcode == "UTCQMMA.2CTA")
+  if (inst.opcode == "UTCQMMA" || inst.opcode == "UTCQMMA.2CTA" ||
+      inst.opcode == "UTCIMMA" || inst.opcode == "UTCIMMA.2CTA")
     return dense_unscaled_mma<uint8_t>(inst, state, context, idesc, tmem_a,
                                        a_address, destination, ar, br,
                                        disable_lanes, scale_input_d);

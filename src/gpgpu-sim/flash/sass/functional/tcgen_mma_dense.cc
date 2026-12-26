@@ -9,7 +9,10 @@ static step_result half_mma_scaled(const instruction &inst, warp_state &state,
                                    unsigned scale_input_d) {
   const bool ws = inst.opcode == "UTCHMMA.WS";
   const unsigned group =
-      (inst.opcode == "UTCHMMA.2CTA" || inst.opcode == "UTCQMMA.2CTA") ? 2 : 1;
+      (inst.opcode == "UTCHMMA.2CTA" || inst.opcode == "UTCQMMA.2CTA" ||
+       inst.opcode == "UTCIMMA.2CTA")
+          ? 2
+          : 1;
   if ((inst.operands.size() != 6 && inst.operands.size() != 7) ||
       !context.cta || !context.memory)
     return unsupported(inst,
@@ -60,7 +63,8 @@ static step_result half_mma_scaled(const instruction &inst, warp_state &state,
   const unsigned m = ((idesc >> 24) & 31) * 16;
   const unsigned n = ((idesc >> 17) & 63) * 8;
   const unsigned af = (idesc >> 7) & 7, bf = (idesc >> 10) & 7;
-  if (inst.opcode == "UTCQMMA" || inst.opcode == "UTCQMMA.2CTA" || af == 2 ||
+  if (inst.opcode == "UTCIMMA" || inst.opcode == "UTCIMMA.2CTA" ||
+      inst.opcode == "UTCQMMA" || inst.opcode == "UTCQMMA.2CTA" || af == 2 ||
       bf == 2)
     return unscaled_mma(inst, state, context, idesc, tmem_a, a_address,
                         destination, ar, br, disable_lanes.data(),

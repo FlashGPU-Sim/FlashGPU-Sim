@@ -43,6 +43,7 @@ struct tcgen05_shared_descriptor_t {
 
 struct tcgen05_mma_descriptor_t {
   bool sparse;
+  bool saturate = false;
   uint8_t sparsity_selector;
   uint8_t d_type;
   uint8_t a_type;

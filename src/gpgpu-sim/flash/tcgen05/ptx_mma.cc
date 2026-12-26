@@ -190,7 +190,8 @@ void handle_tcgen05_mma_inst(const ptx_instruction *pI,
   const uint64_t ws_mask = ws && pI->get_num_operands() == 6
                                ? tcgen05_read_u64_operand(pI, thread, 5).u64
                                : 0;
-  if (tcgen05_has_option(pI, TCGEN05_KIND_F8F6F4_OPTION)) {
+  if (tcgen05_has_option(pI, TCGEN05_KIND_F8F6F4_OPTION) ||
+      tcgen05_has_option(pI, TCGEN05_KIND_I8_OPTION)) {
     tcgen05_mma_unscaled_ptx(pI, thread);
     return;
   }

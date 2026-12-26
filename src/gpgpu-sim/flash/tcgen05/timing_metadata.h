@@ -4,7 +4,7 @@
 #include <vector>
 
 namespace flash_gpgpu_sim {
-enum class tcgen05_mma_kind { half, tf32, fp8, mixed, fp4 };
+enum class tcgen05_mma_kind { half, tf32, fp8, mixed, fp4, i8 };
 enum class tcgen05_native_profile : unsigned {
   unknown = 0,
   bf16_f32 = 1,

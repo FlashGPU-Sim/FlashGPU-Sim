@@ -1,4 +1,5 @@
 #pragma once
+#include "integer_mma.h"
 #include "mma.h"
 #include "mma_tmem.h"
 #include "operands.h"
@@ -6,7 +7,8 @@
 
 namespace flash_gpgpu_sim {
 // Frontends retain physical words until this common, endian-independent unpack.
-// TF32 uses one element per word; dense FP8 uses four byte containers.
+// TF32 uses one element per word; small floats and I8 use byte containers.
+// Integer u8/s8 have the same whole-byte layouts as format codes 0/1.
 template <typename T>
 std::vector<T> tcgen05_unpack_dense_a(const std::vector<uint32_t> &words,
                                       uint8_t format) {
@@ -51,6 +53,8 @@ tcgen05_dense_unscaled_compute(const tcgen05_mma_descriptor_t &desc,
   } else {
     static_assert(std::is_same_v<T, uint8_t>);
     assert(scale_input_d == 0);
+    if (desc.d_type == 2)
+      return tcgen05_mma_i8_compute_words(desc, a, b, input, accumulate);
     // Arithmetic only: identity factors do not introduce scale-memory traffic.
     auto input_f32 = input;
     if (accumulate && desc.d_type == TCGEN05_MMA_TYPE_FIELD_F16)

@@ -250,7 +250,7 @@ bool orders_deferred_cta_barrier(const instruction &inst, architecture arch) {
       (base == "UGETNEXTWORKID" || base == "LDTM" || base == "STTM" ||
        base == "UMEMSETS" || base == "UTCATOMSWS" || base == "UTCCP" ||
        base == "UTCSHIFT" || base == "UTCBAR" || base == "UTCHMMA" ||
-       base == "UTCQMMA" || base == "UTCOMMA" ||
+       base == "UTCQMMA" || base == "UTCOMMA" || base == "UTCIMMA" ||
        inst.opcode.rfind("SYNCS.PHASECHK", 0) == 0))
     return true;
   // Publishing an mbarrier arrival/completion is a shared-state side effect.

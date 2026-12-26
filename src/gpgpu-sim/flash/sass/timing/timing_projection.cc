@@ -201,9 +201,10 @@ bool has_destination(const std::string &base) {
          base != "FENCE" && base != "UTMALDG" && base != "UTMASTG" &&
          base != "UTMAREDG" && base != "UTMAPF" && base != "UBLKCP" &&
          base != "UBLKRED" && base != "UTCCP" && base != "UTCHMMA" &&
-         base != "UTCQMMA" && base != "UTCOMMA" && base != "UTCBAR" &&
-         base != "UTCSHIFT" && base != "STTM" && base != "UVIRTCOUNT" &&
-         base != "LDGSTS" && base != "LDGDEPBAR" && base != "STAS";
+         base != "UTCQMMA" && base != "UTCOMMA" && base != "UTCIMMA" &&
+         base != "UTCBAR" && base != "UTCSHIFT" && base != "STTM" &&
+         base != "UVIRTCOUNT" && base != "LDGSTS" && base != "LDGDEPBAR" &&
+         base != "STAS";
 }
 
 // Native output lists can contain a value and carry/status predicates. Keep
@@ -529,7 +530,8 @@ void classify(const instruction &source, const timing_profile &profile,
 
   using tcinfo = inst_t::tcgen05_static_info_t;
   if (base == "UTCHMMA" || base == "UTCQMMA" || base == "UTCOMMA" ||
-      base == "UTCCP" || base == "UTCBAR" || base == "UTCSHIFT") {
+      base == "UTCIMMA" || base == "UTCCP" || base == "UTCBAR" ||
+      base == "UTCSHIFT") {
     target.tcgen05_info.operation = base == "UTCCP"      ? tcinfo::COPY
                                     : base == "UTCSHIFT" ? tcinfo::SHIFT
                                     : base == "UTCBAR"   ? tcinfo::COMMIT
@@ -1151,7 +1153,7 @@ void populate_registers(const instruction &source, timing_instruction &target) {
                             term.index + 1, false);
     }
     if ((base == "UTCCP" || base == "UTCHMMA" || base == "UTCQMMA" ||
-         base == "UTCOMMA") &&
+         base == "UTCOMMA" || base == "UTCIMMA") &&
         source.operands[index].kind == operand_kind::kGmmaDescriptor &&
         source.operands[index].descriptor_register != kZeroUniformRegister)
       append_register(sources, operand_kind::kUniformRegister,
@@ -1159,7 +1161,8 @@ void populate_registers(const instruction &source, timing_instruction &target) {
     // Dense MMA's optional mask is an implicit group of four words per CTA.
     // A trailing scale-input-d immediate is independent of this mask. Use
     // the operand type, so an unmasked scaled MMA's predicate is not a UR span.
-    if ((base == "UTCHMMA" || base == "UTCQMMA") && index == 5 &&
+    if ((base == "UTCHMMA" || base == "UTCQMMA" || base == "UTCIMMA") &&
+        index == 5 &&
         source.operands[index].kind == operand_kind::kUniformRegister) {
       const auto &mask = source.operands[index];
       const unsigned words = source.opcode == "UTCHMMA.WS"         ? 2

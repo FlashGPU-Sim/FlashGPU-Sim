@@ -1412,7 +1412,8 @@ TEST(SassTcgenTiming, Narrow16DpStoresPreservePayloadAndTimingClass) {
 }  // namespace
 
 TEST(SassTimingProjectionTest, TcgenMmaReadsAllDescriptorAndScaleRegisters) {
-  for (const char *op : {"UTCQMMA", "UTCOMMA"}) {
+  for (const char *op :
+       {"UTCQMMA", "UTCOMMA", "UTCOMMA.4X", "UTCOMMA.2CTA.4X"}) {
     const auto inst = official_instruction(
         0, op,
         "gdesc[UR2],gdesc[UR4],tmem[UR6],tmem[URZ],idesc[UR8],tmem[UR10],UP0");
@@ -1445,15 +1446,22 @@ TEST(SassTimingProjectionTest, TmemCopyUsesCommonShapeTimingIndices) {
 }
 
 TEST(SassTimingProjectionTest, DenseMmaProjectsWholeOutputMaskGroup) {
-  for (unsigned words : {2u, 4u, 8u}) {
+  for (const auto &entry :
+       {std::make_pair("UTCHMMA.WS", 2u), std::make_pair("UTCHMMA", 4u),
+        std::make_pair("UTCHMMA.2CTA", 8u), std::make_pair("UTCIMMA", 4u),
+        std::make_pair("UTCIMMA.2CTA", 8u)}) {
+    const unsigned words = entry.second;
     const timing_instruction inst(official_instruction(
-        0,
-        words == 2   ? "UTCHMMA.WS"
-        : words == 8 ? "UTCHMMA.2CTA"
-                     : "UTCHMMA",
+        0, entry.first,
         "gdesc[UR0],gdesc[UR2],tmem[UR4],tmem[UR5],idesc[UR6],UR12,!UP1"));
+    EXPECT_EQ(inst.outcount, 0u);
+    EXPECT_EQ(inst.op, TENSOR_CORE_OP);
+    EXPECT_EQ(inst.tcgen05_info.operation, inst_t::tcgen05_static_info_t::MMA);
+    EXPECT_EQ(inst.tcgen05_info.cta_group, words == 8 ? 2u : 1u);
     const std::vector<int> sources(inst.arch_reg.src,
                                    inst.arch_reg.src + inst.incount);
+    for (int reg : {257, 258, 259, 260})
+      EXPECT_NE(std::find(sources.begin(), sources.end(), reg), sources.end());
     for (unsigned i = 0; i < words; ++i)
       EXPECT_NE(std::find(sources.begin(), sources.end(), 257 + 12 + i),
                 sources.end());

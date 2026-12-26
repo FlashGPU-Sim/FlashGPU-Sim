@@ -15,9 +15,11 @@ static void dense_unscaled_mma_ptx(const ptx_instruction *inst,
   const auto targets = tcgen05_ptx_targets(inst, thread);
   const bool tmem_a = inst->operand_lookup(1).is_memory_operand();
   constexpr bool tf32 = std::is_same_v<T, uint32_t>;
+  const bool integer = tcgen05_has_option(inst, TCGEN05_KIND_I8_OPTION);
   const auto raw = tcgen05_read_operand(inst, thread, 3).u32;
-  const auto desc = tf32 ? tcgen05_decode_tf32_mma_descriptor(raw, group)
-                         : tcgen05_decode_fp8_mma_descriptor(raw, group);
+  const auto desc = integer ? tcgen05_decode_i8_mma_descriptor(raw, group)
+                    : tf32  ? tcgen05_decode_tf32_mma_descriptor(raw, group)
+                            : tcgen05_decode_fp8_mma_descriptor(raw, group);
   const auto m = desc.m, n = desc.n, local_m = m / group;
   const bool folded = group == 2 && m == 128;
   unsigned enable = 4;
@@ -91,9 +93,10 @@ static void dense_unscaled_mma_ptx(const ptx_instruction *inst,
   }
   inst_t::tcgen05_dyn_info_t timing;
   timing.mma_work = 2ull * m * n * desc.k;
-  timing.mma =
-      tcgen05_metadata(tf32 ? tcgen05_mma_kind::tf32 : tcgen05_mma_kind::fp8,
-                       desc, group, tmem_a);
+  timing.mma = tcgen05_metadata(integer ? tcgen05_mma_kind::i8
+                                : tf32  ? tcgen05_mma_kind::tf32
+                                        : tcgen05_mma_kind::fp8,
+                                desc, group, tmem_a);
   tcgen05_account_shared(timing.mma, shared_reads.reads);
   const_cast<ptx_instruction *>(inst)->set_tcgen05_dyn_info(
       thread->get_laneid(), timing);

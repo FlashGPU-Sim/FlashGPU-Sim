@@ -3,6 +3,8 @@ namespace flash_gpgpu_sim {
 namespace sass {
 namespace functional_detail {
 void register_tcgen_mma_semantics(frontend &target) {
+  target.register_semantics("UTCIMMA", half_mma);
+  target.register_semantics("UTCIMMA.2CTA", half_mma);
   target.register_semantics("UTCHMMA", half_mma);
   target.register_semantics("UTCHMMA.2CTA", half_mma);
   target.register_semantics("UTCHMMA.WS", half_mma);
