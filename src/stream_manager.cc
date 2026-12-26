@@ -66,11 +66,22 @@ bool CUstream_st::busy() {
 
 void CUstream_st::synchronize() {
   // called by host thread
+  unsigned int wait_amount = 100;
+  unsigned int wait_cap = 100000;  // 100ms
   bool done = false;
   do {
     pthread_mutex_lock(&m_lock);
-    done = m_operations.empty();
+    // Also exit if the simulation thread terminated with operations
+    // still queued, as gpgpu_context::synchronize does.
+    done = m_operations.empty() ||
+           GPGPU_Context()->the_gpgpusim->g_sim_done;
     pthread_mutex_unlock(&m_lock);
+    if (!done) {
+      // sleep to prevent CPU hog by empty spin, as in stream_manager::push
+      usleep(wait_amount);
+      wait_amount *= 2;
+      if (wait_amount > wait_cap) wait_amount = wait_cap;
+    }
   } while (!done);
 }
 
@@ -143,6 +154,11 @@ bool stream_operation::do_operation(gpgpu_sim *gpu) {
     case stream_memcpy_device_to_device:
       if (g_debug_execution >= 3) printf("memcpy device-to-device\n");
       gpu->memcpy_gpu_to_gpu(m_device_address_dst, m_device_address_src, m_cnt);
+      m_stream->record_next_done();
+      break;
+    case stream_memset:
+      if (g_debug_execution >= 3) printf("memset\n");
+      gpu->gpu_memset(m_device_address_dst, m_memset_value, m_cnt);
       m_stream->record_next_done();
       break;
     case stream_memcpy_to_symbol:
@@ -231,6 +247,9 @@ void stream_operation::print(FILE *fp) const {
       break;
     case stream_memcpy_host_to_device:
       fprintf(fp, "memcpy host-to-device");
+      break;
+    case stream_memset:
+      fprintf(fp, "memset");
       break;
     case stream_memcpy_to_symbol:
       fprintf(fp, "memcpy to symbol");

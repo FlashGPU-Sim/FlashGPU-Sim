@@ -87,6 +87,7 @@ enum stream_operation_type {
   stream_memcpy_host_to_device,
   stream_memcpy_device_to_host,
   stream_memcpy_device_to_device,
+  stream_memset,
   stream_memcpy_to_symbol,
   stream_memcpy_from_symbol,
   stream_kernel_launch,
@@ -187,12 +188,29 @@ class stream_operation {
     m_sim_mode = false;
     m_done = false;
   }
+  stream_operation(size_t device_address_dst, int value, size_t cnt,
+                   struct CUstream_st *stream) {
+    m_kernel = NULL;
+    m_type = stream_memset;
+    m_device_address_src = 0;
+    m_device_address_dst = device_address_dst;
+    m_host_address_src = NULL;
+    m_host_address_dst = NULL;
+    m_memset_value = value;
+    m_cnt = cnt;
+    m_stream = stream;
+    m_sim_mode = false;
+    m_done = false;
+  }
 
   bool is_kernel() const { return m_type == stream_kernel_launch; }
   bool is_mem() const {
     return m_type == stream_memcpy_host_to_device ||
            m_type == stream_memcpy_device_to_host ||
-           m_type == stream_memcpy_host_to_device;
+           m_type == stream_memcpy_device_to_device ||
+           m_type == stream_memset ||
+           m_type == stream_memcpy_to_symbol ||
+           m_type == stream_memcpy_from_symbol;
   }
   bool is_noop() const { return m_type == stream_no_op; }
   bool is_done() const { return m_done; }
@@ -213,6 +231,7 @@ class stream_operation {
   void *m_host_address_dst;
   const void *m_host_address_src;
   size_t m_cnt;
+  int m_memset_value = 0;
 
   const char *m_symbol;
   size_t m_offset;
