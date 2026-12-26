@@ -45,8 +45,8 @@ row movement.
 | TF32 / dense FP8 | Group 1 TF32 shared/TMEM A and FP8 shared A, including supported swizzles and masks | Group 2 TF32/FP8 and non-block-scaled FP6/FP4 are not qualified execution paths |
 | Block-scaled MMA | Shared padded K32 mixed formats, compact block32 MXFP4 K64, common scale addressing/arithmetic; selected paired FP4×FP8 launches | Mixed-format arithmetic tests do not prove launches for every datatype pair; mixed transpose/TMEM A, paired compact FP4, NVFP4/block16 remain outside this subset |
 | WS collectors | M64 F16/BF16, four banks and fill/use/lastuse/discard, shared/TMEM A, qualified B masks and column windows | M32/M128 WS, other WS datatypes, sparse MMA and cross-thread collector handoff are unqualified |
-| Paired CTA | Peer ownership, matched allocation histories, copies/MMA and selected multicast/unicast completion | Unequal allocation histories and broader paired layouts need qualification; single-destination remote commit is qualified; generic physical resource contention remains separate |
-| Async completion | Per-thread MMA/CP commit cutoffs, warp LD/ST waits, multicast targets and CTA retirement | Same-warp CP-to-MMA handoff across lanes has single/burst numerical tests; arbitrary cross-warp publication and timing are not established by those tests |
+| Paired CTA | Peer ownership, matched allocation histories, copies/MMA and selected multicast/unicast completion | Common physical-capacity allocator and paired rendezvous tested; unequal occupancy from other resident CTAs is covered in backend tests; broader paired arithmetic layouts remain separate |
+| Async completion | Per-thread MMA/CP commit cutoffs, warp LD/ST waits, multicast targets and CTA retirement | Same-warp and explicitly completed cross-warp CP-to-MMA single/burst numerical tests; isolated timing calibration is pending |
 | Shared descriptors | Qualified relative-address layouts and swizzles through common validation | Nonzero pattern-base fields and absolute leading-address forms are rejected rather than approximated |
 
 Sparse TCGen05 MMA, integer TCGen05 MMA and the remaining unqualified forms must
@@ -54,16 +54,27 @@ not be inferred from parser tokens or general arithmetic helpers. The shipped
 B200 calibration similarly does not establish timing accuracy for every accepted
 shape. Existing HMMA/IMMA support is a different instruction family.
 
-## Resource-model limitation
+## Physical TMEM resource model — 2026-12-26
 
-PTX TMEM allocation retains the public functional allocator: per-CTA virtual
-ranges advance monotonically, and retired ranges remain readable until CTA
-teardown to accommodate functional replay order. This is not a physical
-SM-wide 512-column blocking allocator and does not detect every use-after-free.
-SASS follows compiler bitmap allocation in its CTA state. Matched paired
-sequences are tested, but arbitrary allocation pressure/interleavings cannot be
-claimed equivalent between frontends. That is a separate resource/lifetime
-model project, not something established by the current numerical fixtures.
+PTX and timed SASS now share an SM-wide 512-column capacity manager. Allocation
+reserves aligned 32–512-column ranges; exhausted PTX allocations wait for free
+capacity, while native UTCATOMSWS retains the compiler's predicate/retry lowering.
+A free makes the physical range reusable and rejects subsequent accesses through
+that allocation. CTA teardown releases only that CTA's capacity. PTX paired
+allocation/deallocation rendezvous before proceeding; native paired allocation
+reserves both SMs atomically. TMEM arithmetic and storage layout remain common.
+
+Backend tests cover capacity shared by resident CTAs, independent SMs, reuse,
+stale accesses, reset, asymmetric peer occupancy and reservation races. Launch
+tests exercise repeated reuse and capacity pressure, and CP completion followed
+by MMA from a different warp. The latter explicitly waits for the producer's
+commit; a fence alone is not treated as asynchronous completion.
+
+CUDA 13.3 rejects mixing cta_group::1 and ::2 instructions in the same kernel.
+Thus a proposed single-CTA prefix allocation before paired allocation is not a
+valid native test. Asymmetric capacity from *other resident CTAs* is tested in
+the common backend instead. These changes model resources and lifetime, not an
+invented intrinsic allocation or SHIFT latency.
 
 ## ISA reference and validation boundary
 
@@ -84,10 +95,24 @@ The rejection-only checkpoint passed 19 host checks, 414 unit tests and selected
 completion patch is tracked separately in `runs/pr71-functional-completion-20261225/`.
 Its current local results and native-pending state are selected by `runs/CURRENT.json`.
 The native package also records per-SM allocation/free timelines at different
-column counts and CTA pressure, to guide the still-pending physical allocator.
+column counts and CTA pressure, as evidence for the physical allocator above.
 No current-head full DeepInfer sweep is implied.
 
 Final local completion-patch checks pass **18 host checks, 418 SM100 unit
 tests, and 29 numerical tests / 44 launches per frontend** (extended TMEM and
 paired CTA gates). Eight of those numerical tests are the SHIFT/remote-commit/fence-handoff
-fixtures, now also exercised on B200 after the SHIFT semantic correction. Physical allocator behavior and broad ISA coverage remain open.
+fixtures, now also exercised on B200 after the SHIFT semantic correction. These counts describe the earlier completion checkpoint, before the physical allocator patch.
+
+
+The resource follow-up passes 19 host checks and 424 SM100 unit tests, plus
+26 TMEM tests / 30 launches and 7 paired tests / 18 launches **per frontend**.
+The independent cluster-retirement regression passes 12 consecutive launches
+through each frontend; frozen pre-fix SASS deadlocks at its fifth launch.
+The native timing image also passes 20 short launches / 40 validation records
+per frontend. These are local functional checks; new B200 timing measurements
+and a current-head full DeepInfer sweep remain pending.
+
+The locally built [follow-up package](../../tests/native/tcgen05_followup/README.md)
+provides matched SHIFT and local/remote completion controls, allocation timelines,
+raw validation output and NCU full collection. It does not silently extend
+sparse/integer MMA, NVFP4/block16, paired TF32/FP8 or other rejected ISA forms.
