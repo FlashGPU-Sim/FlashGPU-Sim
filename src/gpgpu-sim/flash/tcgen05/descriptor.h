@@ -36,6 +36,15 @@ struct tcgen05_mma_descriptor_t {
 };
 
 tcgen05_shared_descriptor_t tcgen05_decode_shared_descriptor(uint64_t desc);
+
+// Shared-memory byte address of matrix element (mn, k) described by desc,
+// following the PTX ISA canonical layouts for tcgen05 shared-memory
+// matrices. mn_major selects MN-major (transpose bit set) vs K-major.
+// element_bytes is the operand element size (16 selects 128-bit elements,
+// as used by tcgen05.cp). k is counted in elements.
+uint32_t tcgen05_shared_matrix_address(const tcgen05_shared_descriptor_t &desc,
+                                       uint32_t mn, uint32_t k, bool mn_major,
+                                       uint32_t element_bytes);
 tcgen05_mma_descriptor_t tcgen05_decode_f16_mma_descriptor(uint32_t idesc,
                                                            unsigned cta_group);
 
