@@ -13,6 +13,7 @@ sources = [
   "host_checks/ptx_tensor_coords_test.cc",
   "unit/ptx_control_predecode_test.cc",
   "host_checks/ptx_integer_literal_test.cc",
+  "host_checks/cuda_error_name_coop_test.cc",
   # Portable integration tests.
   "tma/tma_gather4_test.cu",
   "tma/tma_gather4_formats_test.cu",
