@@ -15,6 +15,11 @@ start **PR Tests**. Drafts stay out of the review queue.
 
 ## PR Tests
 
+GitHub groups automatic runs by PR number. A new run cancels queued and
+in-progress runs in the same group, even when a draft becomes ready for
+review without a new commit. Manual runs and re-runs use the workflow run
+ID instead, so re-running an older commit leaves the current PR tests running.
+
 `plan-tests` runs the SASS regression and determinism gate unit tests
 (`test_sass*gate.py`) and builds two job matrices. The functional and
 performance jobs can then run in parallel.
@@ -23,6 +28,10 @@ performance jobs can then run in parallel.
 | --- | --- |
 | `func-tests` → `verify-status` | The [functional jobs](../tests/ci/jobs.toml) run in containers. `verify-status` passes only when the functional matrix succeeds. |
 | `perf-tests` → `cycle-validation-report` | The [performance cases](../tests/ci/perf/cases.toml) compare simulated cycles with reference measurements. These results are informational and do not affect `verify-status`. |
+
+Cancellation can leave a run without a cycle validation report. The required
+`verify-status` job uses `always()` to check the functional matrix result
+even if the matrix failed, was skipped or was cancelled.
 
 If `verify-status` fails, inspect `plan-tests` and the failed matrix jobs.
 When the simulation test step fails, the job writes a failure summary and
@@ -74,8 +83,8 @@ the repository's review and merge requirements independently of the labels.
 An outstanding change request takes priority. Otherwise the latest **PR Tests**
 run for the PR's current source repository, branch and commit determines the
 label. The workflow waits for the entire PR-triggered run to finish before
-using its test results. Manual test runs and performance results do not
-affect the label.
+using its test results. Runs started with `workflow_dispatch` and performance
+results do not affect the label.
 
 | Functional test status | Queue label |
 | --- | --- |
