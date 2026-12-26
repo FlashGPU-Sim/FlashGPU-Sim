@@ -1327,10 +1327,17 @@ static std::list<operand_info> check_operands(
   static int g_warn_literal_operands_two_type_inst;
   if ((opcode == CVT_OP) || (opcode == SET_OP) || (opcode == SLCT_OP) ||
       (opcode == TEX_OP) || (opcode == MMA_OP) || (opcode == TENSOR_MMA_OP) ||
-      (opcode == FMA_OP) ||
-      (opcode == WGMMA_MMA_ASYNC_OP) ||
-      (opcode == WGMMA_MMA_ASYNC_SP_OP) ||
-      (opcode == DP4A_OP) || (opcode == VMIN_OP) || (opcode == VMAX_OP)) {
+      (opcode == FMA_OP) || (opcode == WGMMA_MMA_ASYNC_OP) ||
+      (opcode == WGMMA_MMA_ASYNC_SP_OP) || (opcode == DP4A_OP) ||
+      (opcode == VABSDIFF_OP) || (opcode == VADD_OP) || (opcode == VMAD_OP) ||
+      (opcode == VMAX_OP) || (opcode == VMIN_OP) || (opcode == VSET_OP) ||
+      (opcode == VSHL_OP) || (opcode == VSHR_OP) || (opcode == VSUB_OP) ||
+      (opcode == VADD2_OP) || (opcode == VSUB2_OP) || (opcode == VAVRG2_OP) ||
+      (opcode == VABSDIFF2_OP) || (opcode == VMIN2_OP) ||
+      (opcode == VMAX2_OP) || (opcode == VSET2_OP) || (opcode == VADD4_OP) ||
+      (opcode == VSUB4_OP) || (opcode == VAVRG4_OP) ||
+      (opcode == VABSDIFF4_OP) || (opcode == VMIN4_OP) ||
+      (opcode == VMAX4_OP) || (opcode == VSET4_OP)) {
     // just make sure these do not have have const operands...
     if (!g_warn_literal_operands_two_type_inst) {
       std::list<operand_info>::const_iterator o;
@@ -1593,6 +1600,10 @@ ptx_instruction::ptx_instruction(
         break;
       case WRAP_OPTION:
         m_clamp_mode = 0;
+        break;
+      case PO_OPTION:
+      case SHR7_OPTION:
+      case SHR15_OPTION:
         break;
       case CLAMP_OPTION:
         m_clamp_mode = 1;
