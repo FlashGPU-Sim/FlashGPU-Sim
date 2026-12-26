@@ -3222,14 +3222,13 @@ void cuda_sim::gpgpu_ptx_sim_register_global_variable(void *hostVar,
   g_global_name_lookup[hostVar] = deviceName;
 }
 
-void cuda_sim::gpgpu_ptx_sim_memcpy_symbol(const char *hostVar, const void *src,
-                                           size_t count, size_t offset, int to,
-                                           gpgpu_t *gpu) {
-  printf(
-      "GPGPU-Sim PTX: starting gpgpu_ptx_sim_memcpy_symbol with hostVar 0x%p\n",
-      hostVar);
+namespace {
+// Resolve a hostVar registered through __cudaRegisterVar to its PTX
+// symbol. Returns NULL and sets *mem_region when the symbol is unknown.
+symbol *resolve_registered_symbol(const char *hostVar,
+                                  gpgpu_t *gpu,
+                                  memory_space_t *mem_region) {
   bool found_sym = false;
-  memory_space_t mem_region = undefined_space;
   std::string sym_name;
 
   std::map<const void *, std::string>::iterator c =
@@ -3237,7 +3236,7 @@ void cuda_sim::gpgpu_ptx_sim_memcpy_symbol(const char *hostVar, const void *src,
   if (c != gpu->gpgpu_ctx->func_sim->g_const_name_lookup.end()) {
     found_sym = true;
     sym_name = c->second;
-    mem_region = const_space;
+    *mem_region = const_space;
   }
   std::map<const void *, std::string>::iterator g =
       gpu->gpgpu_ctx->func_sim->g_global_name_lookup.find(hostVar);
@@ -3251,48 +3250,70 @@ void cuda_sim::gpgpu_ptx_sim_memcpy_symbol(const char *hostVar, const void *src,
     }
     found_sym = true;
     sym_name = g->second;
-    mem_region = global_space;
+    *mem_region = global_space;
   }
 
-  // Weili: Only attempt to find symbol as it is a string
-  // if we could not find it in previously registered variable.
-  // This will avoid constructing std::string() from hostVar address
-  // where it is not a string as
-  // Use of a string naming a variable as the symbol parameter was deprecated in
-  // CUDA 4.1 and removed in CUDA 5.0.
-  if (!found_sym) {
-    if (g_globals.find(hostVar) != g_globals.end()) {
-      found_sym = true;
-      sym_name = hostVar;
-      mem_region = global_space;
-    }
-    if (g_constants.find(hostVar) != g_constants.end()) {
-      found_sym = true;
-      sym_name = hostVar;
-      mem_region = const_space;
+  // Naming a variable by string was removed in CUDA 5.0; only registered
+  // hostVars resolve.
+  if (!found_sym) return NULL;
+
+  std::map<std::string, symbol_table *>::iterator st =
+      gpu->gpgpu_ctx->ptx_parser->g_sym_name_to_symbol_table.find(
+          sym_name.c_str());
+  if (st == gpu->gpgpu_ctx->ptx_parser->g_sym_name_to_symbol_table.end())
+    return NULL;
+  return st->second->lookup(sym_name.c_str());
+}
+}  // namespace
+
+bool cuda_sim::gpgpu_ptx_sim_is_symbol_address(unsigned long long addr,
+                                               gpgpu_t *gpu) {
+  for (const auto *lookup : {&g_const_name_lookup, &g_global_name_lookup}) {
+    for (const auto &entry : *lookup) {
+      memory_space_t mem_region = undefined_space;
+      symbol *sym = resolve_registered_symbol((const char *)entry.first, gpu,
+                                              &mem_region);
+      if (!sym || !sym->has_valid_address()) continue;
+      const unsigned long long base = sym->get_address();
+      if (addr >= base && addr - base < sym->get_size_in_bytes())
+        return true;
     }
   }
+  return false;
+}
 
-  if (!found_sym) {
+bool cuda_sim::gpgpu_ptx_sim_symbol_address_size(const char *hostVar,
+                                                 gpgpu_t *gpu,
+                                                 unsigned long long *address,
+                                                 size_t *size) {
+  memory_space_t mem_region = undefined_space;
+  symbol *sym = resolve_registered_symbol(hostVar, gpu, &mem_region);
+  if (!sym || !sym->has_valid_address()) return false;
+  if (address) *address = sym->get_address();
+  if (size) *size = sym->get_size_in_bytes();
+  return true;
+}
+
+void cuda_sim::gpgpu_ptx_sim_memcpy_symbol(const char *hostVar, const void *src,
+                                           size_t count, size_t offset, int to,
+                                           gpgpu_t *gpu,
+                                           bool peer_is_device) {
+  printf(
+      "GPGPU-Sim PTX: starting gpgpu_ptx_sim_memcpy_symbol with hostVar 0x%p\n",
+      hostVar);
+  memory_space_t mem_region = undefined_space;
+  symbol *sym = resolve_registered_symbol(hostVar, gpu, &mem_region);
+  if (!sym || !sym->has_valid_address()) {
     printf("Execution error: No information for PTX symbol w/ hostVar=0x%Lx\n",
            (unsigned long long)hostVar);
     abort();
-  } else
-    printf(
-        "GPGPU-Sim PTX: gpgpu_ptx_sim_memcpy_symbol: Found PTX symbol w/ "
-        "hostVar=0x%Lx\n",
-        (unsigned long long)hostVar);
+  }
+  printf(
+      "GPGPU-Sim PTX: gpgpu_ptx_sim_memcpy_symbol: Found PTX symbol w/ "
+      "hostVar=0x%Lx\n",
+      (unsigned long long)hostVar);
   const char *mem_name = NULL;
   memory_space *mem = NULL;
-
-  std::map<std::string, symbol_table *>::iterator st =
-      gpgpu_ctx->ptx_parser->g_sym_name_to_symbol_table.find(sym_name.c_str());
-  assert(st != gpgpu_ctx->ptx_parser->g_sym_name_to_symbol_table.end());
-  symbol_table *symtab = st->second;
-
-  symbol *sym = symtab->lookup(sym_name.c_str());
-  assert(sym);
-  unsigned dst = sym->get_address() + offset;
   switch (mem_region.get_type()) {
     case const_space:
       mem = gpu->get_global_memory();
@@ -3305,15 +3326,31 @@ void cuda_sim::gpgpu_ptx_sim_memcpy_symbol(const char *hostVar, const void *src,
     default:
       abort();
   }
+  unsigned long long dst = sym->get_address() + offset;
   printf(
       "GPGPU-Sim PTX: gpgpu_ptx_sim_memcpy_symbol: copying %s memory %zu bytes "
-      "%s symbol %s+%zu @0x%x ...\n",
-      mem_name, count, (to ? " to " : "from"), sym_name.c_str(), offset, dst);
-  for (unsigned n = 0; n < count; n++) {
-    if (to)
-      mem->write(dst + n, 1, ((char *)src) + n, NULL, NULL);
-    else
-      mem->read(dst + n, 1, ((char *)src) + n);
+      "%s symbol %s+%zu @0x%llx ...\n",
+      mem_name, count, (to ? " to " : "from"), sym->name().c_str(), offset,
+      dst);
+  if (count == 0) {
+    fflush(stdout);
+    return;
+  }
+  if (peer_is_device) {
+    // cudaMemcpyDeviceToDevice: src holds the peer device address and both
+    // sides live in global memory. Stage through a host buffer so an
+    // overlapping range behaves like memmove.
+    std::vector<char> staging(count);
+    const unsigned long long peer = (unsigned long long)(size_t)src;
+    mem->read(to ? peer : dst, count, staging.data());
+    mem->write(to ? dst : peer, count, staging.data(), NULL, NULL);
+  } else {
+    for (size_t n = 0; n < count; n++) {
+      if (to)
+        mem->write(dst + n, 1, ((char *)src) + n, NULL, NULL);
+      else
+        mem->read(dst + n, 1, ((char *)src) + n);
+    }
   }
   fflush(stdout);
 }

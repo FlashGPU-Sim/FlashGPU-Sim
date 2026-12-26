@@ -491,6 +491,9 @@ class gpgpu_t {
   unsigned long long gpu_tot_sim_cycle;
 
   void *gpu_malloc(size_t size);
+  // One past the last heap allocation; device heap addresses lie in
+  // [GLOBAL_HEAP_START, get_dev_malloc()).
+  unsigned long long get_dev_malloc() const { return m_dev_malloc; }
   void *gpu_mallocarray(size_t count);
   void gpu_memset(size_t dst_start_addr, int c, size_t count);
   void memcpy_to_gpu(size_t dst_start_addr, const void *src, size_t count);
