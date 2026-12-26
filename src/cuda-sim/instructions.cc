@@ -5442,8 +5442,9 @@ int prmt_mode_present(int mode) {
   }
   return returnval;
 }
-int read_byte(int mode, int control, int d_sel_index, signed long long value) {
-  int returnval = 0;
+unsigned read_byte(int mode, int control, int d_sel_index,
+                   unsigned long long value) {
+  int byte_index = 0;
   int prmt_f4e_mode[4][4] = {
       {0, 1, 2, 3}, {1, 2, 3, 4}, {2, 3, 4, 5}, {3, 4, 5, 6}};
   int prmt_b4e_mode[4][4] = {
@@ -5458,37 +5459,38 @@ int read_byte(int mode, int control, int d_sel_index, signed long long value) {
       {0, 1, 0, 1}, {2, 3, 2, 3}, {0, 1, 0, 1}, {2, 3, 2, 3}};
 
   if (!prmt_mode_present(mode)) {
-    if (control & 0x8) {
-      returnval = 0xff;
-    } else {
-      returnval = (value >> (8 * control)) & 0xff;
-    }
-  } else {
-    switch (mode) {
-      case PRMT_F4E_MODE:
-        returnval = prmt_f4e_mode[control][d_sel_index];
-        break;
-      case PRMT_B4E_MODE:
-        returnval = prmt_b4e_mode[control][d_sel_index];
-        break;
-      case PRMT_RC8_MODE:
-        returnval = prmt_rc8_mode[control][d_sel_index];
-        break;
-      case PRMT_ECL_MODE:
-        returnval = prmt_ecl_mode[control][d_sel_index];
-        break;
-      case PRMT_ECR_MODE:
-        returnval = prmt_ecr_mode[control][d_sel_index];
-        break;
-      case PRMT_RC16_MODE:
-        returnval = prmt_rc16_mode[control][d_sel_index];
-        break;
-        // Change the default from printing "ERROR" to just asserting
-      default:
-        assert(false);
-    }
+    // The low three bits of the selection value pick one of the eight
+    // source bytes; the high bit replicates that byte's sign bit over
+    // the whole destination byte instead of copying the byte.
+    byte_index = control & 0x7;
+    unsigned byte_value = (value >> (8 * byte_index)) & 0xff;
+    if (control & 0x8) byte_value = (byte_value & 0x80) ? 0xff : 0x00;
+    return (byte_value << 8 * d_sel_index);
   }
-  return (returnval << 8 * d_sel_index);
+  switch (mode) {
+    case PRMT_F4E_MODE:
+      byte_index = prmt_f4e_mode[control][d_sel_index];
+      break;
+    case PRMT_B4E_MODE:
+      byte_index = prmt_b4e_mode[control][d_sel_index];
+      break;
+    case PRMT_RC8_MODE:
+      byte_index = prmt_rc8_mode[control][d_sel_index];
+      break;
+    case PRMT_ECL_MODE:
+      byte_index = prmt_ecl_mode[control][d_sel_index];
+      break;
+    case PRMT_ECR_MODE:
+      byte_index = prmt_ecr_mode[control][d_sel_index];
+      break;
+    case PRMT_RC16_MODE:
+      byte_index = prmt_rc16_mode[control][d_sel_index];
+      break;
+    default:
+      assert(false);
+  }
+  unsigned byte_value = (value >> (8 * byte_index)) & 0xff;
+  return (byte_value << 8 * d_sel_index);
 }
 
 void prmt_impl(const ptx_instruction *pI, ptx_thread_info *thread) {
@@ -5505,27 +5507,28 @@ void prmt_impl(const ptx_instruction *pI, ptx_thread_info *thread) {
   src2_data = thread->get_operand_value(src2, dst, i_type, thread, 1);
   src3_data = thread->get_operand_value(src3, dst, i_type, thread, 1);
 
-  tmpdata.s64 = src1_data.s32 | (src2_data.s64 << 32);
+  // The eight source bytes are src1 in the low half and src2 in the
+  // high half. Both operands are .b32 bit patterns, so they are
+  // zero-extended into the 64-bit pool; sign-extending src1 would
+  // overwrite the src2 byte lanes with 0xff whenever src1 is negative.
+  tmpdata.u64 = static_cast<unsigned long long>(src1_data.u32) |
+                (static_cast<unsigned long long>(src2_data.u32) << 32);
   int ctl[4];
 
   if (!prmt_mode_present(mode)) {
-    ctl[0] = (src3_data.s32 >> 0) & 0xf;
-    ctl[1] = (src3_data.s32 >> 4) & 0xf;
-    ctl[2] = (src3_data.s32 >> 8) & 0xf;
-    ctl[3] = (src3_data.s32 >> 12) & 0xf;
+    ctl[0] = (src3_data.u32 >> 0) & 0xf;
+    ctl[1] = (src3_data.u32 >> 4) & 0xf;
+    ctl[2] = (src3_data.u32 >> 8) & 0xf;
+    ctl[3] = (src3_data.u32 >> 12) & 0xf;
   } else {
-    ctl[0] = ctl[1] = ctl[2] = ctl[3] = (src3_data.s32 >> 0) & 0x3;
+    ctl[0] = ctl[1] = ctl[2] = ctl[3] = (src3_data.u32 >> 0) & 0x3;
   }
 
-  data.s32 = 0;
-  data.s32 = data.s32 | read_byte(mode, ctl[0], 0, tmpdata.s64);  // First
-                                                                  // byte-0
-  data.s32 =
-      data.s32 | read_byte(mode, ctl[1], 1, tmpdata.s64);  // Second byte-1
-  data.s32 = data.s32 | read_byte(mode, ctl[2], 2, tmpdata.s64);  // Third
-                                                                  // byte-2
-  data.s32 =
-      data.s32 | read_byte(mode, ctl[3], 3, tmpdata.s64);  // Fourth byte-3
+  data.u32 = 0;
+  data.u32 = data.u32 | read_byte(mode, ctl[0], 0, tmpdata.u64);
+  data.u32 = data.u32 | read_byte(mode, ctl[1], 1, tmpdata.u64);
+  data.u32 = data.u32 | read_byte(mode, ctl[2], 2, tmpdata.u64);
+  data.u32 = data.u32 | read_byte(mode, ctl[3], 3, tmpdata.u64);
 
   thread->set_operand_value(dst, data, i_type, thread, pI);
 }
