@@ -107,6 +107,10 @@ class ptx_recognizer;
 %token  F16X2_TYPE
 %token  BF16_TYPE
 %token  TF32_TYPE
+%token  E4M3X2_TYPE
+%token  E5M2X2_TYPE
+%token  E2M1X2_TYPE
+%token  BF16X2_TYPE
 %token  E4M3_TYPE
 %token  E5M2_TYPE
 %token  F32_TYPE
@@ -184,6 +188,7 @@ class ptx_recognizer;
 %token GEOM_MODIFIER_3D
 %token SAT_OPTION
 %token SATFINITE_OPTION
+%token RELU_OPTION
 %token FTZ_OPTION
 %token NEG_OPTION
 %token SYNC_OPTION
@@ -552,6 +557,10 @@ scalar_type: S8_TYPE { recognizer->add_scalar_type_spec( S8_TYPE ); }
 	| F16X2_TYPE { recognizer->add_scalar_type_spec( F16X2_TYPE ); }
 	| BF16_TYPE  { recognizer->add_scalar_type_spec( BF16_TYPE ); }
 	| TF32_TYPE  { recognizer->add_scalar_type_spec( TF32_TYPE ); }
+	| E4M3X2_TYPE  { recognizer->add_scalar_type_spec( E4M3X2_TYPE ); }
+	| E5M2X2_TYPE  { recognizer->add_scalar_type_spec( E5M2X2_TYPE ); }
+	| E2M1X2_TYPE  { recognizer->add_scalar_type_spec( E2M1X2_TYPE ); }
+	| BF16X2_TYPE  { recognizer->add_scalar_type_spec( BF16X2_TYPE ); }
 	| E4M3_TYPE  { recognizer->add_scalar_type_spec( E4M3_TYPE ); }
 	| E5M2_TYPE  { recognizer->add_scalar_type_spec( E5M2_TYPE ); }
 	| F32_TYPE   { recognizer->add_scalar_type_spec( F32_TYPE ); }
@@ -675,6 +684,7 @@ option: type_spec
 	| GEOM_MODIFIER_3D { recognizer->add_option(GEOM_MODIFIER_3D); }
 	| SAT_OPTION { recognizer->add_option(SAT_OPTION); }
 	| SATFINITE_OPTION { recognizer->add_option(SATFINITE_OPTION); recognizer->add_wgmma_option(SATFINITE_OPTION); }
+	| RELU_OPTION { recognizer->add_option(RELU_OPTION); }
 	| WGMMA_SHAPE { recognizer->add_wgmma_option($1); }
 	| FTZ_OPTION { recognizer->add_option(FTZ_OPTION); }
 	| NEG_OPTION { recognizer->add_option(NEG_OPTION); }

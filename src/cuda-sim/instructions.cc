@@ -3434,7 +3434,173 @@ void ptx_saturate(ptx_reg_t &data, int saturation_mode, int type) {
   }
 }
 
+// Packed narrow-float conversion (PTX ISA cvt: .e4m3x2/.e5m2x2/.e2m1x2).
+// e4m3 has no infinity (NaN is S.1111.111 only); e5m2 is IEEE-like;
+// e2m1 has neither infinity nor NaN. .satfinite is mandatory for these
+// destinations: overflow clamps to sign-preserved MAX_NORM, NaN stays
+// NaN for e4m3/e5m2 and becomes +MAX_NORM for e2m1. .relu clamps
+// negatives to +0 and NaN to canonical NaN (+MAX_NORM for e2m1, which
+// has no NaN encoding). Rounding is .rn (ties to even).
+struct narrow_fmt_t {
+  int exp_bits;
+  int mant_bits;
+  int bias;
+  bool has_inf;
+  bool has_nan;
+};
+static narrow_fmt_t narrow_fmt(unsigned type) {
+  if (type == E4M3X2_TYPE) return {4, 3, 7, false, true};
+  if (type == E5M2X2_TYPE) return {5, 2, 15, true, true};
+  return {2, 1, 1, false, false};  // E2M1X2_TYPE
+}
+static float narrow_max_norm(narrow_fmt_t f) {
+  const int max_exp = (1 << f.exp_bits) - 1 - (f.has_inf ? 1 : 0);
+  // Top mantissa code is reserved only for e4m3 (NaN, no infinity);
+  // e2m1 uses it for MAX_NORM (6.0).
+  const int mant_reserved = (!f.has_inf && f.has_nan) ? 2 : 1;
+  const float mant = 1.0f + (float)((1 << f.mant_bits) - mant_reserved) /
+                                (float)(1 << f.mant_bits);
+  return std::ldexp(mant, max_exp - f.bias);
+}
+static uint32_t narrow_encode(float v, narrow_fmt_t f, bool relu) {
+  const uint32_t sign_bit = 1u << (f.exp_bits + f.mant_bits);
+  const uint32_t max_code =
+      ((uint32_t)((1 << f.exp_bits) - 1 - (f.has_inf ? 1 : 0))
+       << f.mant_bits) |
+      (uint32_t)((1 << f.mant_bits) - ((!f.has_inf && f.has_nan) ? 2 : 1));
+  if (std::isnan(v)) {
+    if (!f.has_nan) return max_code;  // +MAX_NORM
+    return sign_bit - 1;              // canonical NaN (all exp/mant ones)
+  }
+  if (relu && v < 0.0f) v = 0.0f;
+  const uint32_t sign = std::signbit(v) ? sign_bit : 0;
+  const float a = std::fabs(v);
+  if (a == 0.0f) return sign;
+  if (a >= narrow_max_norm(f)) return sign | max_code;  // .satfinite
+  int exp = 0;
+  double m = std::frexp((double)a, &exp);  // a = m * 2^exp, m in [0.5,1)
+  int biased = exp - 1 + f.bias;
+  if (biased <= 0) {
+    // Subnormal (or rounding up to the smallest normal): round in
+    // units of the subnormal step, ties to even.
+    const double step = std::ldexp(1.0, (1 - f.bias) - f.mant_bits);
+    const uint32_t units = (uint32_t)std::nearbyint((double)a / step);
+    return sign | units;
+  }
+  double mant_scaled = std::ldexp(m, f.mant_bits + 1);  // [2^mb, 2^(mb+1))
+  uint32_t mant = (uint32_t)std::nearbyint(mant_scaled);
+  if (mant == (uint32_t)(2 << f.mant_bits)) {
+    mant >>= 1;
+    ++biased;
+  }
+  if (biased >= (1 << f.exp_bits) - (f.has_inf ? 1 : 0))
+    return sign | max_code;
+  return sign | ((uint32_t)biased << f.mant_bits) |
+         (mant - (uint32_t)(1 << f.mant_bits));
+}
+static float narrow_decode(uint32_t code, narrow_fmt_t f) {
+  const uint32_t sign_bit = 1u << (f.exp_bits + f.mant_bits);
+  const bool neg = (code & sign_bit) != 0;
+  const int exp = (int)((code >> f.mant_bits) & ((1u << f.exp_bits) - 1));
+  const int mant = (int)(code & ((1u << f.mant_bits) - 1));
+  float v;
+  if (exp == (1 << f.exp_bits) - 1 && f.has_inf) {
+    v = mant == 0 ? std::numeric_limits<float>::infinity()
+                  : std::numeric_limits<float>::quiet_NaN();
+  } else if (exp == (1 << f.exp_bits) - 1 && !f.has_inf && f.has_nan &&
+             mant == (1 << f.mant_bits) - 1) {
+    v = std::numeric_limits<float>::quiet_NaN();
+  } else if (exp == 0) {
+    v = std::ldexp((float)mant / (float)(1 << f.mant_bits), 1 - f.bias);
+  } else {
+    v = std::ldexp(1.0f + (float)mant / (float)(1 << f.mant_bits),
+                   exp - f.bias);
+  }
+  return neg ? -v : v;
+}
+static bool is_narrow_packed(unsigned type) {
+  return type == E4M3X2_TYPE || type == E5M2X2_TYPE || type == E2M1X2_TYPE;
+}
+static int narrow_lane_bits(unsigned type) {
+  return type == E2M1X2_TYPE ? 4 : 8;
+}
+
 void cvt_impl(const ptx_instruction *pI, ptx_thread_info *thread) {
+  // Packed narrow-float conversions, both directions.
+  {
+    const unsigned to_type0 = pI->get_type();
+    const unsigned from_type0 = pI->get_type2();
+    const bool relu = [&] {
+      for (int o : pI->get_options())
+        if (o == RELU_OPTION) return true;
+      return false;
+    }();
+    if (is_narrow_packed(to_type0) &&
+        (from_type0 == F32_TYPE || from_type0 == F16X2_TYPE ||
+         from_type0 == BF16X2_TYPE)) {
+      float hi, lo;
+      if (from_type0 == F32_TYPE) {
+        assert(pI->get_num_operands() >= 3);
+        hi = thread->get_operand_value(pI->src1(), pI->dst(), F32_TYPE,
+                                       thread, 1).f32;
+        lo = thread->get_operand_value(pI->operand_lookup(2), pI->dst(),
+                                       F32_TYPE, thread, 1).f32;
+      } else {
+        const uint32_t packed =
+            thread->get_operand_value(pI->src1(), pI->dst(), B32_TYPE,
+                                      thread, 1).u32;
+        if (from_type0 == F16X2_TYPE) {
+          hi = f32_from_f16_bits(static_cast<uint16_t>(packed >> 16));
+          lo = f32_from_f16_bits(static_cast<uint16_t>(packed));
+        } else {
+          hi = f32_from_bits((packed & 0xffff0000u));
+          lo = f32_from_bits((packed & 0x0000ffffu) << 16);
+        }
+      }
+      const narrow_fmt_t fmt = narrow_fmt(to_type0);
+      const int bits = narrow_lane_bits(to_type0);
+      ptx_reg_t result;
+      result.u64 = 0;
+      result.u32 = (narrow_encode(hi, fmt, relu) << bits) |
+                   narrow_encode(lo, fmt, relu);
+      thread->set_operand_value(pI->dst(), result, to_type0, thread, pI);
+      return;
+    }
+    if (is_narrow_packed(from_type0) &&
+        (to_type0 == F16X2_TYPE || to_type0 == BF16X2_TYPE)) {
+      const uint32_t packed =
+          thread->get_operand_value(pI->src1(), pI->dst(), B32_TYPE, thread, 1)
+              .u32;
+      const narrow_fmt_t fmt = narrow_fmt(from_type0);
+      const int bits = narrow_lane_bits(from_type0);
+      const uint32_t lane_mask = (1u << bits) - 1;
+      float hi = narrow_decode((packed >> bits) & lane_mask, fmt);
+      float lo = narrow_decode(packed & lane_mask, fmt);
+      if (relu) {
+        if (std::isnan(hi)) hi = std::numeric_limits<float>::quiet_NaN();
+        else if (hi < 0.0f) hi = 0.0f;
+        if (std::isnan(lo)) lo = std::numeric_limits<float>::quiet_NaN();
+        else if (lo < 0.0f) lo = 0.0f;
+      }
+      ptx_reg_t result;
+      result.u64 = 0;
+      if (to_type0 == F16X2_TYPE) {
+        result.u32 =
+            (static_cast<uint32_t>(f16_bits_from_f32(hi, RN_OPTION)) << 16) |
+            f16_bits_from_f32(lo, RN_OPTION);
+      } else {
+        // bf16 is the high half of f32; narrow values are exact in bf16
+        // except e4m3 mantissa (3 bits) which also fits. NaN canonical.
+        auto to_bf16 = [](float v) -> uint32_t {
+          if (std::isnan(v)) return 0x7fc0u;
+          return bits_from_f32(v) >> 16;
+        };
+        result.u32 = (to_bf16(hi) << 16) | to_bf16(lo);
+      }
+      thread->set_operand_value(pI->dst(), result, to_type0, thread, pI);
+      return;
+    }
+  }
   const operand_info &dst = pI->dst();
   const operand_info &src1 = pI->src1();
   unsigned to_type = pI->get_type();
