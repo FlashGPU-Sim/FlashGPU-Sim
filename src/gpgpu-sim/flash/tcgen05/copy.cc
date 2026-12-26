@@ -1,11 +1,15 @@
 #include "copy.h"
+#include "descriptor.h"
 namespace flash_gpgpu_sim {
 bool tcgen05_copy_addresses(uint64_t raw, tcgen05_copy_shape shape,
                             std::vector<uint32_t> &out) {
   out.clear();
   const unsigned mode = raw >> 61;
-  if (((raw >> 46) & 7) != 1 || ((raw >> 49) & 0xfff) || ((raw >> 14) & 3) ||
+  if (((raw >> 46) & 7) != 1 || ((raw >> 52) & 0x1ff) || ((raw >> 14) & 3) ||
       ((raw >> 30) & 3) || (mode != 0 && mode != 2 && mode != 4 && mode != 6))
+    return false;
+  const unsigned phase = (raw >> 49) & 7;
+  if (!mode && phase)
     return false;
   const unsigned start = (raw & 0x3fff) << 4;
   const unsigned lbo = ((raw >> 16) & 0x3fff) << 4;
@@ -47,7 +51,7 @@ bool tcgen05_copy_addresses(uint64_t raw, tcgen05_copy_shape shape,
                   (col % 4) * 4;
       else {
         address = start + (row / 8) * sbo + (row % 8) * swizzle + col * 4;
-        address ^= ((address >> 7) & (swizzle / 16 - 1)) << 4;
+        address = tcgen05_shared_swizzle(address, mode, phase);
       }
       out.push_back(address);
     }

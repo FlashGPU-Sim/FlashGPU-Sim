@@ -712,16 +712,28 @@ TEST(Tcgen05Mma, Tf32DescriptorAcceptsDenseShapesAndTranspose) {
       tcgen05_tf32_descriptor_supported((8u << 24) | (8u << 17) | 0x910, 3));
 }
 
-TEST(Tcgen05Mma, NonzeroSwizzlePatternBaseIsNotSilentlyIgnored) {
+TEST(Tcgen05Mma, SwizzlePatternOriginIsIndependentOfMatrixStart) {
   for (unsigned mode : {0u, 1u, 2u, 4u, 6u})
-    for (unsigned base = 1; base < 8; ++base) {
+    for (unsigned phase = 0; phase < 8; ++phase) {
       const auto raw =
-          make_shared_desc(0x480, 16, 1024, mode) | (uint64_t(base) << 49);
-      EXPECT_FALSE(tcgen05_mma_shared_descriptor_supported(raw, true))
-          << "mode=" << mode << " base=" << base;
+          make_shared_desc(0x480, 16, 1024, mode) | (uint64_t(phase) << 49);
+      EXPECT_EQ(tcgen05_mma_shared_descriptor_supported(raw, true),
+                mode != 0 || !phase);
+      if (!mode) continue;
+      const unsigned mask = mode == 2 ? 7 : mode == 6 ? 1 : 3;
+      // Independently translated canonical pattern, with a nonzero subtile
+      // start.
+      const unsigned origin = 0x1000 + phase * 128;
+      for (unsigned offset = 0; offset < 4096; offset += 16) {
+        const auto canonical =
+            offset ^ (((offset >> 7) & mask) << (mode == 1 ? 5 : 4));
+        EXPECT_EQ(tcgen05_shared_swizzle(origin + offset, mode, phase),
+                  origin + canonical);
+      }
     }
-  const auto raw = make_shared_desc(0x480, 16, 1024, 2) | (1ull << 49);
-  EXPECT_DEATH(tcgen05_decode_mma_shared_descriptor(raw, true),
+  const auto absolute = make_shared_desc(0x480, 16, 1024, 2) | (1ull << 52);
+  EXPECT_FALSE(tcgen05_mma_shared_descriptor_supported(absolute, true));
+  EXPECT_DEATH(tcgen05_decode_mma_shared_descriptor(absolute, true),
                "Unsupported Blackwell MMA shared descriptor");
 }
 
@@ -969,18 +981,25 @@ TEST(Tcgen05TmemTest, WsM32QuarterLayoutHasIndependentPhysicalImages) {
   auto d = tcgen05_decode_f16_mma_descriptor(make_f16_idesc(32, n), 1, true);
   std::vector<std::vector<uint16_t>> a(1, std::vector<uint16_t>(128 * 16));
   for (unsigned r = 0; r < 128; ++r)
-    for (unsigned k = 0; k < 16; ++k) a[0][r * 16 + k] = tcgen05_f32_to_f16(float(r / 32 + 1));
-  const auto out = tcgen05_mma_f16_tmem_a_compute_words(d, a, std::vector<uint16_t>(n * 16, tcgen05_f32_to_f16(1)), {}, false, true);
+    for (unsigned k = 0; k < 16; ++k)
+      a[0][r * 16 + k] = tcgen05_f32_to_f16(float(r / 32 + 1));
+  const auto out = tcgen05_mma_f16_tmem_a_compute_words(
+      d, a, std::vector<uint16_t>(n * 16, tcgen05_f32_to_f16(1)), {}, false,
+      true);
   for (unsigned r = 0; r < 32; ++r)
-    for (unsigned c = 0; c < n; ++c) EXPECT_EQ(tcgen05_bits_to_f32(out[r * n + c]), float(16 * (c / 16 + 1)));
+    for (unsigned c = 0; c < n; ++c)
+      EXPECT_EQ(tcgen05_bits_to_f32(out[r * n + c]), float(16 * (c / 16 + 1)));
   tcgen05_tmem_manager_t manager;
   const tcgen05_tmem_scope_t scope{3, 7};
   const unsigned base = manager.alloc(scope, 32);
-  manager.write_matrix_words(scope, base, std::vector<uint32_t>(128 * 32, 0xfeed), 128, 32);
+  manager.write_matrix_words(scope, base,
+                             std::vector<uint32_t>(128 * 32, 0xfeed), 128, 32);
   uint32_t masks[] = {0, 1, 0, 0};
   manager.write_accumulator(scope, base, out, 32, n, true, masks);
   for (unsigned r = 0; r < 128; ++r) {
-    EXPECT_EQ(manager.read_words(scope, base + (r << 16), 1)[0], r == 32 ? 0xfeedu : tcgen05_f32_to_bits(float(16 * (r / 32 + 1))));
+    EXPECT_EQ(
+        manager.read_words(scope, base + (r << 16), 1)[0],
+        r == 32 ? 0xfeedu : tcgen05_f32_to_bits(float(16 * (r / 32 + 1))));
     EXPECT_EQ(manager.read_words(scope, base + (r << 16) + 16, 1)[0], 0xfeedu);
   }
   auto expected = out;
@@ -992,7 +1011,8 @@ TEST(Tcgen05TmemTest, WsM32QuarterLayoutHasIndependentPhysicalImages) {
       EXPECT_TRUE(tcgen05_f16_descriptor_supported(raw, 1, true));
       EXPECT_FALSE(tcgen05_f16_descriptor_supported(raw, 2, true));
     }
-  EXPECT_FALSE(tcgen05_f16_descriptor_supported(make_f16_idesc(32, 64) | (3u << 30), 1, true));
+  EXPECT_FALSE(tcgen05_f16_descriptor_supported(
+      make_f16_idesc(32, 64) | (3u << 30), 1, true));
 }
 
 TEST(Tcgen05Mma, WsDescriptorsKeepDatatypeRulesAndSeparateShiftFromK) {
@@ -1010,11 +1030,14 @@ TEST(Tcgen05Mma, WsDescriptorsKeepDatatypeRulesAndSeparateShiftFromK) {
         if (valid) {
           EXPECT_EQ(tcgen05_decode_ws_descriptor<uint32_t>(tf, 1).k, 8u);
           EXPECT_EQ(tcgen05_decode_ws_descriptor<uint8_t>(fp, 1).m, m);
-          EXPECT_TRUE(tcgen05_decode_ws_descriptor<uint8_t>(in, 1, true).saturate);
+          EXPECT_TRUE(
+              tcgen05_decode_ws_descriptor<uint8_t>(in, 1, true).saturate);
         }
         EXPECT_FALSE(tcgen05_ws_descriptor_supported<uint8_t>(fp, 2));
-        EXPECT_FALSE(tcgen05_ws_descriptor_supported<uint8_t>(fp | (1u << 29), 1));
-        EXPECT_EQ(tcgen05_ws_descriptor_supported<uint32_t>(tf | 5, 1), valid && n != 256);
+        EXPECT_FALSE(
+            tcgen05_ws_descriptor_supported<uint8_t>(fp | (1u << 29), 1));
+        EXPECT_EQ(tcgen05_ws_descriptor_supported<uint32_t>(tf | 5, 1),
+                  valid && n != 256);
         EXPECT_FALSE(tcgen05_ws_descriptor_supported<uint8_t>(fp | 5, 1));
       }
 }

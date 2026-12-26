@@ -210,7 +210,7 @@ TEST(Tcgen05PairAdapter, MmaRejectsTruncatedMaskAndReservedWsDescriptor) {
             std::string::npos);
 }
 
-TEST(Tcgen05PairAdapter, MmaRejectsPatternBaseBeforeWritingAccumulator) {
+TEST(Tcgen05PairAdapter, MmaRejectsAbsoluteLeadingAddressBeforeWritingAccumulator) {
   for (unsigned kind = 0; kind < 4; ++kind) {
     PairFixture f(
         kind < 2    ? "UTCHMMA"
@@ -220,7 +220,7 @@ TEST(Tcgen05PairAdapter, MmaRejectsPatternBaseBeforeWritingAccumulator) {
                  : "gdesc[UR0],gdesc[UR2],tmem[UR4],tmem[UR5],idesc[UR6],tmem["
                    "UR8],UP0");
     f.cta[0].tcgen->allocated = 0xffff;
-    const uint64_t ad = (6ull << 61) | (1ull << 49) | (1ull << 46) |
+    const uint64_t ad = (6ull << 61) | (1ull << 52) | (1ull << 46) |
                         (16ull << 32) | (1ull << 16) | 8;
     const uint64_t bd = (1ull << 46) | (16ull << 32) | (8ull << 16) | 256;
     f.state.write_uniform_register(0, static_cast<uint32_t>(ad));

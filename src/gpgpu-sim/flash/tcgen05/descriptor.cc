@@ -26,25 +26,18 @@ uint32_t tcgen05_swizzle_bytes(uint8_t swizzle_mode) {
   }
 }
 
-uint64_t apply_tcgen05_swizzle(uint64_t base, uint64_t byte_offset,
-                               uint32_t swizzle_bytes, bool atom32 = false) {
-  if (swizzle_bytes == 0)
-    return base + byte_offset;
-
-  const uint64_t period =
-      static_cast<uint64_t>(swizzle_bytes) * (atom32 ? 4 : 8);
-  const uint64_t period_base = base & ~(period - 1);
-  const uint64_t unswizzled = (base - period_base) + byte_offset;
-  const unsigned swizzle_bits = atom32                 ? 2
-                                : swizzle_bytes == 128 ? 3
-                                : swizzle_bytes == 64  ? 2
-                                                       : 1;
-  const uint64_t row_mask = ((1ull << swizzle_bits) - 1) << 7;
-  return period_base +
-         (unswizzled ^ ((unswizzled & row_mask) >> (atom32 ? 2 : 3)));
-}
-
 } // namespace
+
+uint64_t tcgen05_shared_swizzle(uint64_t address, unsigned mode,
+                                unsigned phase) {
+  if (mode == 0)
+    return address;
+  const unsigned mask = mode == 2 ? 7 : mode == 6 ? 1 : 3;
+  // The descriptor phase identifies the repeating pattern's origin, not
+  // the matrix start. Subtiles may start inside that pattern.
+  const auto row = ((address >> 7) - phase) & mask;
+  return address ^ (row << (mode == 1 ? 5 : 4));
+}
 
 tcgen05_shared_descriptor_t tcgen05_decode_shared_descriptor(uint64_t desc) {
   tcgen05_shared_descriptor_t decoded;
@@ -71,9 +64,10 @@ bool tcgen05_mma_shared_descriptor_supported(uint64_t raw, bool mn_major) {
   const unsigned mode = raw >> 61;
   // 14-bit address/stride fields on Blackwell, not Rubin's widened fields.
   const uint64_t reserved = (3ull << 14) | (3ull << 30) | (0xffull << 53);
-  // Pattern-base offsets are not implemented by the address helpers below.
-  // Reject them in both adapters rather than silently using pattern base zero.
-  return !(raw & reserved) && ((raw >> 46) & 7) == 1 && !((raw >> 49) & 0xf) &&
+  // Absolute leading-address mode is SM103, not SM100. Pattern phase
+  // is meaningful only for a swizzled layout.
+  return !(raw & reserved) && ((raw >> 46) & 7) == 1 && !(raw & (1ull << 52)) &&
+         (mode != 0 || !((raw >> 49) & 7)) &&
          (mode == 0 || mode == 2 || mode == 4 || mode == 6 ||
           (mode == 1 && mn_major));
 }
@@ -104,8 +98,8 @@ uint32_t tcgen05_shared_k_major_packed_byte_address(
     // a non-unit value in the descriptor's relative leading field.
     const uint64_t offset = row_group * desc.stride_dimension_byte_offset +
                             row_in_group * swizzle_bytes + packed_k;
-    return static_cast<uint32_t>(
-        apply_tcgen05_swizzle(desc.start_address, offset, swizzle_bytes));
+    return static_cast<uint32_t>(tcgen05_shared_swizzle(
+        desc.start_address + offset, desc.swizzle_mode, desc.base_offset));
   }
 
   if (desc.leading_dimension_byte_offset == 0 &&
@@ -173,8 +167,8 @@ tcgen05_shared_mn_major_byte_address(const tcgen05_shared_descriptor_t &desc,
              k_group * desc.stride_dimension_byte_offset +
              static_cast<uint64_t>(k_in_group) * swizzle_bytes;
   }
-  return static_cast<uint32_t>(apply_tcgen05_swizzle(
-      desc.start_address, offset, swizzle_bytes, desc.swizzle_mode == 1));
+  return static_cast<uint32_t>(tcgen05_shared_swizzle(
+      desc.start_address + offset, desc.swizzle_mode, desc.base_offset));
 }
 
 bool tcgen05_mxf4_dense_shape_supported(uint32_t m, uint32_t n, uint32_t k,

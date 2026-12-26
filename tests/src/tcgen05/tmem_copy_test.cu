@@ -3,13 +3,13 @@
 #include <vector>
 
 namespace {
-template <int Shape, int Swizzle = 0, bool ExplicitStride = false, unsigned Issuer = 0>
+template <int Shape, int Swizzle = 0, bool ExplicitStride = false, unsigned Issuer = 0, unsigned Pattern = 0, unsigned Interior = 0>
 __global__ void copy_tile(unsigned *out) {
-  __shared__ __align__(1024) unsigned input[4096];
+  __shared__ __align__(1024) unsigned input[4096 + Pattern * 32 + Interior / 4];
   __shared__ __align__(8) unsigned long long barrier;
   __shared__ unsigned base;
   const unsigned tid = threadIdx.x;
-  for (unsigned i = tid; i < 4096; i += 128)
+  for (unsigned i = tid; i < 4096 + Pattern * 32 + Interior / 4; i += 128)
     input[i] = blockIdx.x * 100000 + i + 17;
   const unsigned bar = (unsigned)__cvta_generic_to_shared(&barrier);
   if (tid < 32) {
@@ -22,8 +22,8 @@ __global__ void copy_tile(unsigned *out) {
                    : "memory");
   }
   __syncthreads();
-  const unsigned shared = (unsigned)__cvta_generic_to_shared(input);
-  unsigned long long desc = (shared >> 4) | (1ull << 46);
+  const unsigned shared = (unsigned)__cvta_generic_to_shared(input) + Pattern * 128 + Interior;
+  unsigned long long desc = (shared >> 4) | (1ull << 46) | (uint64_t(Pattern) << 49);
   if constexpr (Shape < 2) {
     desc |= (unsigned long long)(Swizzle ? 1 : 128) << 16;
     desc |= (unsigned long long)(Swizzle ? Swizzle / 2 : 8) << 32;
@@ -89,13 +89,13 @@ __global__ void copy_tile(unsigned *out) {
         : "memory");
   }
 }
-template <int Shape, int Swizzle = 0, bool ExplicitStride = false, unsigned Issuer = 0>
+template <int Shape, int Swizzle = 0, bool ExplicitStride = false, unsigned Issuer = 0, unsigned Pattern = 0, unsigned Interior = 0>
 void check_copy() {
   constexpr unsigned words = Shape == 0 ? 8 : 4;
   unsigned *device = nullptr;
   std::vector<unsigned> result(2 * 128 * words);
   ASSERT_EQ(cudaMalloc(&device, result.size() * 4), cudaSuccess);
-  copy_tile<Shape, Swizzle, ExplicitStride, Issuer><<<2, 128>>>(device);
+  copy_tile<Shape, Swizzle, ExplicitStride, Issuer, Pattern, Interior><<<2, 128>>>(device);
   ASSERT_EQ(cudaGetLastError(), cudaSuccess);
   ASSERT_EQ(cudaDeviceSynchronize(), cudaSuccess);
   ASSERT_EQ(cudaMemcpy(result.data(), device, result.size() * 4,
@@ -114,7 +114,11 @@ void check_copy() {
         if (Shape < 2) {
           offset = Swizzle ? row * Swizzle + col * 4
                            : row * 16 + (col / 4) * 2048 + (col % 4) * 4;
-          if (Swizzle) offset ^= ((offset >> 7) & (Swizzle / 16 - 1)) << 4;
+          if (Swizzle) {
+            offset += Interior;
+            offset ^= ((offset >> 7) & (Swizzle / 16 - 1)) << 4;
+            offset += Pattern * 128;
+          }
         }
         EXPECT_EQ(result[(cta * 128 + row) * words + col],
                   cta * 100000 + offset / 4 + 17)
@@ -134,4 +138,9 @@ TEST(Tcgen05Copy, ExplicitContiguousBroadcastStride) {
   check_copy<2,0,true>(); check_copy<3,0,true>(); check_copy<4,0,true>();
 }
 TEST(Tcgen05Copy, NonzeroIssuingLane) { check_copy<0, 0, false, 1>(); }
+TEST(Tcgen05Copy, SwizzlePatternPhasesAndSubtiles) {
+  check_copy<0,32,false,3,1>(); check_copy<1,32,false,3,3,128>();
+  check_copy<0,64,false,3,3>(); check_copy<1,64,false,3,7,128>();
+  check_copy<0,128,false,3,7>(); check_copy<1,128,false,3,1,128>();
+}
 }  // namespace

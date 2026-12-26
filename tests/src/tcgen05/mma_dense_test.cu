@@ -64,11 +64,25 @@ struct PatternLayouts {
                                    : (Flags & 224) == kSwizzle128Atom32 ? 1
                                                                         : 0;
   static constexpr unsigned Prefix = Flags & kShiftBase ? 128 : 0;
-  using A = MmaTestLayout < TmemA ? 0 : Mode,
+  static constexpr unsigned PatternA = TmemA ? 0 : ((Flags >> 16) & 7) * 128;
+  static constexpr unsigned PatternB = ((Flags >> 19) & 7) * 128;
+  using ABaseLayout = MmaTestLayout < TmemA ? 0 : Mode,
         bool(Flags &kTransposeA), TmemA ? 128 : M, Kind < 2 ? 16 : 32,
         Kind<2 ? 2 : 1, TmemA ? 0 : Prefix>;
-  using B = MmaTestLayout < Mode, bool(Flags &kTransposeB), N,
+  using BBaseLayout = MmaTestLayout < Mode, bool(Flags &kTransposeB), N,
         (Kind < 2 ? 16 : 32) * (Sparse ? 2 : 1), Kind<2 ? 2 : 1, Prefix>;
+  struct A : ABaseLayout {
+    static constexpr unsigned Storage = ABaseLayout::Storage + PatternA;
+    __host__ __device__ static unsigned offset(unsigned row, unsigned k) {
+      return PatternA + ABaseLayout::offset(row,k);
+    }
+  };
+  struct B : BBaseLayout {
+    static constexpr unsigned Storage = BBaseLayout::Storage + PatternB;
+    __host__ __device__ static unsigned offset(unsigned row, unsigned k) {
+      return PatternB + BBaseLayout::offset(row,k);
+    }
+  };
 };
 template <unsigned Kind, unsigned M, unsigned N = 16, bool WS = false,
           bool TmemA = false, unsigned Flags = 0, bool BlockScaled = false, bool Sparse = false>
@@ -148,15 +162,17 @@ __global__ void dense_patterns(const unsigned char *input, float *output) {
   asm volatile("fence.proxy.async.shared::cta;" ::: "memory");
   if (t == 0) {
     const unsigned long long ad = (((unsigned)__cvta_generic_to_shared(a) +
-                                    (TmemA ? 0 : Layouts::Prefix)) >>
+                                    (TmemA ? 0 : Layouts::Prefix) + Layouts::PatternA) >>
                                    4) |
                                   (uint64_t(A::Lbo / 16) << 16) |
                                   (uint64_t(A::Sbo / 16) << 32) | (1ull << 46) |
-                                  (uint64_t(TmemA ? 0 : Layouts::Mode) << 61);
+                                  (uint64_t(TmemA ? 0 : Layouts::Mode) << 61) |
+                                  (uint64_t(Layouts::PatternA / 128) << 49);
     const unsigned long long bd =
-        (((unsigned)__cvta_generic_to_shared(b) + Layouts::Prefix) >> 4) |
+        (((unsigned)__cvta_generic_to_shared(b) + Layouts::Prefix + Layouts::PatternB) >> 4) |
         (uint64_t(B::Lbo / 16) << 16) | (uint64_t(B::Sbo / 16) << 32) |
-        (1ull << 46) | (uint64_t(Layouts::Mode) << 61);
+        (1ull << 46) | (uint64_t(Layouts::Mode) << 61) |
+        (uint64_t(Layouts::PatternB / 128) << 49);
     constexpr unsigned format = Kind < 4 ? Kind % 2 : Kind - 1;
     const unsigned desc = ((M / 16) << 24) | ((N / 8) << 17) |
                           (BlockScaled ? (1u << 23) | (1u << 29) | (2u << 4)
@@ -633,4 +649,16 @@ TEST(Tcgen05WsTypes, SparseBytePhysicalPartitions) {
   check_dense<4, 128, 64, true, false, kTransposeB, false, true>();
   check_dense<5, 32, 128, true, true, 0, false, true>();
   check_dense<6, 64, 64, true, true, 0, false, true>();
+}
+
+TEST(Tcgen05Mma, DescriptorPatternPhasesAndInteriorSubtiles) {
+  constexpr unsigned Phases = (1u << 16) | (3u << 19);
+  check_dense<0,128,16,false,false,kSwizzle32 | Phases>();
+  check_dense<1,64,16,false,false,kSwizzle64 | Phases | kShiftBase>();
+  check_dense<0,128,16,false,false,kSwizzle128 | (7u<<16) | (5u<<19)>();
+  check_dense<1,128,16,false,false,kSwizzle128Atom32 | Phases | kTransposeA | kTransposeB>();
+  check_dense<0,64,16,false,false,kSwizzle128Atom32 | Phases | kTransposeA | kTransposeB | kShiftBase>();
+  check_dense<2,128,16,false,false,kSwizzle64 | Phases>();
+  check_dense<4,128,16,false,false,kSwizzle32 | Phases>();
+  check_dense<6,128,16,false,false,kSwizzle128 | Phases | kTransposeA | kTransposeB,true>();
 }

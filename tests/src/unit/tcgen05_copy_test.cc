@@ -8,7 +8,7 @@ TEST(Tcgen05CopyLayout, BroadcastSelectorsCoverAllDatapaths) {
         tcgen05_copy_shape::warpx2_01_23}) {
     std::vector<uint32_t> addresses;
     ASSERT_TRUE(tcgen05_copy_addresses((1ull << 46) | (8ull << 32) | 0x40,
-                                      shape, addresses));
+                                       shape, addresses));
     ASSERT_EQ(addresses.size(), 512u);
     for (unsigned row = 0; row < 128; ++row)
       for (unsigned col = 0; col < 4; ++col) {
@@ -66,4 +66,25 @@ TEST(Tcgen05CopyLayout, ZeroStrideRepeatsEightRowsInsteadOfContiguousImage) {
     EXPECT_EQ(std::set<uint32_t>(zero_stride.begin(), zero_stride.end()).size(),
               32u);
   }
+}
+
+TEST(Tcgen05CopyLayout, PatternPhaseKeepsTranslatedCanonicalPermutation) {
+  for (unsigned mode : {2u, 4u, 6u})
+    for (unsigned phase = 1; phase < 8; ++phase) {
+      const unsigned width = mode == 2 ? 128 : mode == 4 ? 64 : 32;
+      const unsigned origin = 0x1000 + phase * 128;
+      const uint64_t raw = (uint64_t(mode) << 61) | (uint64_t(phase) << 49) |
+                           (1ull << 46) | (uint64_t(width / 2) << 32) |
+                           (1ull << 16) | ((origin + 128) >> 4);
+      std::vector<uint32_t> addresses;
+      ASSERT_TRUE(tcgen05_copy_addresses(
+          raw, tcgen05_copy_shape::rows128_bits256, addresses));
+      for (unsigned row = 0; row < 128; ++row)
+        for (unsigned col = 0; col < 8; ++col) {
+          const unsigned relative = 128 + row * width + col * 4;
+          EXPECT_EQ(addresses[row * 8 + col],
+                    origin + (relative ^
+                              (((relative >> 7) & (width / 16 - 1)) << 4)));
+        }
+    }
 }

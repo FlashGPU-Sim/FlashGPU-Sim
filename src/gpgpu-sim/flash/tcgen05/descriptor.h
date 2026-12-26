@@ -72,6 +72,9 @@ struct tcgen05_mxf8f6f4_shared_location_t {
   uint8_t bit_offset;
 };
 
+// Apply the descriptor pattern phase to a logical shared address.
+uint64_t tcgen05_shared_swizzle(uint64_t address, unsigned mode,
+                                unsigned phase);
 tcgen05_shared_descriptor_t tcgen05_decode_shared_descriptor(uint64_t desc);
 // Blackwell relative-address MMA descriptors. The 32B atom is MN-major only.
 bool tcgen05_mma_shared_descriptor_supported(uint64_t desc,
