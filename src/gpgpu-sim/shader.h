@@ -34,6 +34,7 @@
 #define SHADER_H
 
 #include "flash/functional_effects.h"
+#include "pipeline_width_config.h"
 
 #include <assert.h>
 #include <math.h>
@@ -2176,6 +2177,30 @@ class shader_core_config : public core_config {
 
   void apply_gpc_knob_aliases();
 
+  void parse_pipeline_widths() {
+    // The compact form omits disabled optional pairs; the full form has all
+    // N_PIPELINE_STAGES entries. Map compact tokens to their actual stage IDs.
+    std::vector<bool> enabled_stages(N_PIPELINE_STAGES, true);
+    for (unsigned stage = 0; stage < N_PIPELINE_STAGES; ++stage) {
+      enabled_stages[stage] =
+          (stage != ID_OC_TENSOR_CORE && stage != OC_EX_TENSOR_CORE || gpgpu_tensor_core_avail) &&
+          (stage != ID_OC_TMA && stage != OC_EX_TMA || gpgpu_num_tma_units) &&
+          (stage != ID_OC_CP_ASYNC && stage != OC_EX_CP_ASYNC || gpgpu_num_cp_async_units) &&
+          (stage != ID_OC_TENSOR_MAP && stage != OC_EX_TENSOR_MAP || gpgpu_num_tensormap_units);
+    }
+    std::vector<int> mapped_widths;
+    std::string error;
+    if (!pipeline_width_config::parse_and_map(pipeline_widths_string,
+                                              enabled_stages, &mapped_widths,
+                                              &error)) {
+      fprintf(stderr, "%s\n", error.c_str());
+      abort();
+    }
+    for (unsigned stage = 0; stage < N_PIPELINE_STAGES; ++stage)
+      pipe_widths[stage] = mapped_widths[stage];
+
+  }
+
   void init() {
     apply_gpc_knob_aliases();
     int ntok = sscanf(gpgpu_shader_core_pipeline_opt, "%d:%d",
@@ -2187,30 +2212,7 @@ class shader_core_config : public core_config {
       abort();
     }
 
-    char *toks = new char[100];
-    char *tokd = toks;
-    strcpy(toks, pipeline_widths_string);
-
-    toks = strtok(toks, ",");
-
-    /*	Removing the tensorcore pipeline while reading the config files if the
-       tensor core is not available. If we won't remove it, old regression will
-       be broken. So to support the legacy config files it's best to handle in
-       this way.
-     */
-    int num_config_to_read = N_PIPELINE_STAGES - 2 * (!gpgpu_tensor_core_avail) -
-                             2 * (!gpgpu_num_tma_units) -
-                             2 * (!gpgpu_num_cp_async_units) -
-                             2 * (!gpgpu_num_tensormap_units);
-
-    for (int i = 0; i < num_config_to_read; i++) {
-      assert(toks);
-      ntok = sscanf(toks, "%d", &pipe_widths[i]);
-      assert(ntok == 1);
-      toks = strtok(NULL, ",");
-    }
-
-    delete[] tokd;
+    parse_pipeline_widths();
 
     if (n_thread_per_shader > MAX_THREAD_PER_SM) {
       printf(
