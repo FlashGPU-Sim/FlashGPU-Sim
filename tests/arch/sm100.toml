@@ -21,6 +21,7 @@ sources = [
   "integration/leading_bit_test.cu",
   "integration/address_operand_test.cu",
   "integration/vector_operand_test.cu",
+  "integration/shared_fence_visibility_test.cu",
   "integration/call_ownership_test.cu",
   "integration/dynamic_shared_alignment_test.cu",
   "integration/vector_modifier_order_test.cu",

@@ -852,6 +852,7 @@ class inst_t {
     initiation_interval = 1;
     wgmma_compute_latency = 0;
     wgmma_completion_tail_latency = 0;
+    tensor_register_only = false;
     shared_mem_dispatch_cycles = 0;
     vector_elements = 1;
     for (unsigned i = 0; i < MAX_REG_OPERANDS; i++) {
@@ -860,6 +861,9 @@ class inst_t {
     }
     isize = 0;
   }
+  // Frontends mark register-only MMA explicitly. Other tensor operations may
+  // access shared memory and must retain fence ordering by default.
+  bool tensor_register_only;
   bool valid() const { return m_decoded; }
   virtual void print_insn(FILE *fp) const {
     fprintf(fp, " [inst @ pc=0x%04llx] ", pc);
