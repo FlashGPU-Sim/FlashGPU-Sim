@@ -21,6 +21,7 @@ def main():
     p.add_argument("--families", nargs="+")
     p.add_argument("--frontends", nargs="+", default=["ptx", "sass-timing"])
     p.add_argument("--limit", type=int)
+    p.add_argument("--full-counts", action="store_true", help="Use the native 64/256 counts for cycle comparison")
     a = p.parse_args()
     if not 1 <= a.workers <= 4: p.error("workers must be 1..4")
     package, root, runtime, out = [x.resolve() for x in (a.package, a.root, a.runtime, a.output)]
@@ -31,7 +32,7 @@ def main():
     plan = json.loads((package / "plan.json").read_text())
     # The same TMEM specialization at 64/256 is one device-image smoke gate.
     plan = [c for c in plan if (not a.families or c["family"] in a.families)
-            and (c["family"] != "tmem" or c["iterations"] == 256)]
+            and (a.full_counts or c["family"] != "tmem" or c["iterations"] == 256)]
     jobs = [(c, f) for c in plan for f in a.frontends if f in c["frontends"]]
     if a.limit is not None: jobs = jobs[:a.limit]
     if not jobs: p.error("empty replay selection")
@@ -56,7 +57,9 @@ def main():
     report = dict(status="RUNNING", started=stamp(), planned=len(jobs), workers=a.workers,
                   threads_per_job=4, runtime_sha256=digest(library), runtime=str(library),
                   package_manifest_sha256=digest(package / "SHA256SUMS"), runs=[],
-                  scope="Reduced-iteration functional smoke, not native timing calibration. Scale is raw diagnostic.")
+                  full_counts=a.full_counts,
+                  scope=("Native-count timing replay; scale remains diagnostic." if a.full_counts else
+                         "Reduced-iteration functional smoke, not native timing calibration. Scale is raw diagnostic."))
     write_json(out / "report.json", report)
     cuda = Path(os.environ.get("CUDA_INSTALL_PATH", "/usr/local/cuda-13.3"))
     def execute(job):
@@ -75,6 +78,9 @@ def main():
         env.update(case["env"])
         env.update(CUDA_INSTALL_PATH=str(cuda), OMP_NUM_THREADS="4", TCGEN05_RAW_DIR=str(work / "raw"))
         cmd, iterations = command(case, package, work, smoke=True)
+        if a.full_counts and case["schema"] != "raw":
+            cmd = [cmd[0], *case["args"]]
+            iterations = case["iterations"]
         binary = Path(cmd[0])
         if frontend == "ptx":
             with (work / "extract.log").open("w") as f:
