@@ -57,34 +57,42 @@ class TensorSerializationTest(unittest.TestCase):
             self.assertEqual(Path(info.output_file).read_bytes(), after.view(torch.uint16).numpy().tobytes())
 
     def test_float8_changed_output_preserves_bits(self):
-        dtype = getattr(torch, "float8_e4m3fn", None)
-        if dtype is None:
-            self.skipTest("PyTorch build does not provide float8_e4m3fn")
-        with tempfile.TemporaryDirectory() as path:
-            session = TrackingSession(path, save_binaries=True, capture_args=True,
-                                      mode="online", target_name=None)
-            info = SimpleNamespace(arg_type="tensor", output_file=None)
-            launch = SimpleNamespace(kernel_name="kernel", launch_id=1, args_info=[info])
-            before = torch.tensor([0, 0], dtype=torch.uint8).view(dtype)
-            after_bits = torch.tensor([0x38, 0xb8], dtype=torch.uint8)
-            after = after_bits.view(dtype)
-            with patch("torch.cuda.synchronize"):
-                session.capture_outputs(launch, (after,), [before])
-            self.assertEqual(Path(info.output_file).read_bytes(), after_bits.numpy().tobytes())
+        available = [(name, getattr(torch, name, None)) for name in
+                     ("float8_e4m3fn", "float8_e5m2", "float8_e4m3fnuz",
+                      "float8_e5m2fnuz")]
+        available = [(name, dtype) for name, dtype in available if dtype is not None]
+        if not available:
+            self.skipTest("PyTorch build does not provide an FP8 dtype")
+        for name, dtype in available:
+            with self.subTest(dtype=name), tempfile.TemporaryDirectory() as path:
+                session = TrackingSession(path, save_binaries=True, capture_args=True,
+                                          mode="online", target_name=None)
+                info = SimpleNamespace(arg_type="tensor", output_file=None)
+                launch = SimpleNamespace(kernel_name="kernel", launch_id=1, args_info=[info])
+                before = torch.tensor([0, 0], dtype=torch.uint8).view(dtype)
+                after_bits = torch.tensor([0x38, 0xb8], dtype=torch.uint8)
+                after = after_bits.view(dtype)
+                with patch("torch.cuda.synchronize"):
+                    session.capture_outputs(launch, (after,), [before])
+                self.assertEqual(Path(info.output_file).read_bytes(), after_bits.numpy().tobytes())
 
     def test_unchanged_float8_input_is_not_captured_as_output(self):
-        dtype = getattr(torch, "float8_e4m3fn", None)
-        if dtype is None:
-            self.skipTest("PyTorch build does not provide float8_e4m3fn")
-        with tempfile.TemporaryDirectory() as path:
-            session = TrackingSession(path, save_binaries=True, capture_args=True,
-                                      mode="online", target_name=None)
-            info = SimpleNamespace(arg_type="tensor", output_file=None)
-            launch = SimpleNamespace(kernel_name="kernel", launch_id=1, args_info=[info])
-            tensor = torch.tensor([0x38, 0xb8], dtype=torch.uint8).view(dtype)
-            with patch("torch.cuda.synchronize"):
-                session.capture_outputs(launch, (tensor,), [tensor.clone()])
-            self.assertIsNone(info.output_file)
+        available = [(name, getattr(torch, name, None)) for name in
+                     ("float8_e4m3fn", "float8_e5m2", "float8_e4m3fnuz",
+                      "float8_e5m2fnuz")]
+        available = [(name, dtype) for name, dtype in available if dtype is not None]
+        if not available:
+            self.skipTest("PyTorch build does not provide an FP8 dtype")
+        for name, dtype in available:
+            with self.subTest(dtype=name), tempfile.TemporaryDirectory() as path:
+                session = TrackingSession(path, save_binaries=True, capture_args=True,
+                                          mode="online", target_name=None)
+                info = SimpleNamespace(arg_type="tensor", output_file=None)
+                launch = SimpleNamespace(kernel_name="kernel", launch_id=1, args_info=[info])
+                tensor = torch.tensor([0x38, 0xb8], dtype=torch.uint8).view(dtype)
+                with patch("torch.cuda.synchronize"):
+                    session.capture_outputs(launch, (tensor,), [tensor.clone()])
+                self.assertIsNone(info.output_file)
 
     def test_strided_and_empty_slices_preserve_payload(self):
         source = torch.tensor([[1.0, 2.0, 3.0, 4.0]], dtype=torch.float32)
