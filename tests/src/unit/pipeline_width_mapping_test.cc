@@ -86,7 +86,7 @@ TEST(PipelineWidthMappingTest, RejectsShortAndExtraCompactAndOverlongFull) {
 
 TEST(PipelineWidthMappingTest, RejectsNegativePartialEmptyAndOverflowValues) {
   const char *invalid_widths[] = {
-      "4,4,4,4,4,4,4,4,4,4,8,4,4,-1,0,3,2,0,0",
+      "4,4,4,4,4,4,4,4,4,4,8,4,4,4,0,3,2,-1,0",
       "4,4,4,4,4,4,4,4,4,4,8,4,4,4foo,0,3,2,0,0",
       "4,4,4,4,4,4,4,4,4,4,8,4,4,,0,3,2,0,0",
       "4,4,4,4,4,4,4,4,4,4,8,4,4,2147483648,0,3,2,0,0",
