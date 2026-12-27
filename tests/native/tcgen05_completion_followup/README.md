@@ -22,6 +22,9 @@ No compilation is needed on the GPU server.
    within 128 registers. Dependent LD, four independent LDs, four STs; 1/4 warps.
    Burst operations address four disjoint TMEM regions; every region is checked
    and the next iteration waits before reusing it (no same-address WAW probe).
+   Each independent LD burst contributes four register sums to observable
+   checks; this prevents dead-load elimination across unrolled iterations.
+   These four integer adds are part of the measured instruction stream.
    No global loads/stores or clocks inside the measured loop. Integrity checks
    follow the end timestamp. Existing transfer tests qualify nonuniform layout;
    this uniform-pattern timing fixture alone does not.

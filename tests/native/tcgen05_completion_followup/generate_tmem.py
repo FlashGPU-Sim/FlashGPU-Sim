@@ -31,11 +31,14 @@ def generate(output):
             assert columns * 4 <= 512
             code = ["{", f".reg .b32 v<{count}>;", ".reg .b32 i,addr,off,bad;",
                     ".reg .b32 dst<4>;",
+                    ".reg .b32 sum<4>,want;",
                     ".reg .pred p,q;", ".reg .b64 start,stop;",
                     "mov.u32 i,0; mov.u32 off,0; mov.u32 bad,0;"]
             code += [f"mov.b32 v{k},0x00320032;" for k in range(count)]
             code += [f"add.u32 dst{d},%2,{d * columns};" for d in range(4)]
-            code += ["mov.u64 start,%%clock64;", "loop:", "add.u32 addr,%2,off;"]
+            code += [f"mov.u32 sum{d},0;" for d in range(4)]
+            code += ["mov.u64 start,%%clock64;", "loop:"]
+            code += ["add.u32 addr,%2,off;"]
             registers = lambda start: "{" + ",".join(f"v{k}" for k in range(start, start + words)) + "}"
             extra = f",{repeat * (2 if packed else 1)}" if shape == "16x32bx2" else ""
             ld = f"tcgen05.ld.sync.aligned.{shape}.x{repeat}" + (".pack::16b" if packed else "") + ".b32 "
@@ -47,6 +50,11 @@ def generate(output):
                 code += ["tcgen05.wait::ld.sync.aligned;"]
                 if mode == 0:
                     code += ["and.b32 off,v0,1;"]
+                else:
+                    # Each burst must contribute to observable output. A
+                    # final-only check lets ptxas drop earlier unrolled loads;
+                    # nounroll alone does not prevent that optimization.
+                    code += [f"add.u32 sum{d},sum{d},v{d * words};" for d in range(4)]
             else:
                 code += [st + f"[dst{d}]" + extra + "," + registers(0) + ";" for d in range(4)]
                 code += ["tcgen05.wait::st.sync.aligned;"]
@@ -59,8 +67,11 @@ def generate(output):
             # qualification belongs to the existing transfer-matrix fixture.
             for k in range(count):
                 code += [f"setp.ne.u32 q,v{k},0x00320032; @q add.u32 bad,bad,1;"]
+            if mode == 1:
+                code += ["mul.lo.u32 want,%3,0x00320032;"]
+                code += [f"setp.ne.u32 q,sum{d},want; @q add.u32 bad,bad,1;" for d in range(4)]
             code += ["mov.u32 %1,bad;", "}"]
-            literal = "\n".join('      "' + line + '\\n"' for line in code)
+            literal = "\n".join("      " + json.dumps(line + "\n") for line in code)
             header += [f"template <> __device__ void timed<{fid}, {mode}>(unsigned base, unsigned n, unsigned long long &cycles, unsigned &errors) {{\n",
                        "  asm volatile(\n" + literal + '\n      : "=&l"(cycles), "=r"(errors) : "r"(base), "r"(n) : "memory");\n}\n']
             for warps in (1, 4):
