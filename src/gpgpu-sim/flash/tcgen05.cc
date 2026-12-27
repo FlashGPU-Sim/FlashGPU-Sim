@@ -34,6 +34,7 @@
 #include "panic.h"
 #include "tcgen05/copy.h"
 #include "tcgen05/ptx_internal.h"
+#include "tcgen05/transfer_timing.h"
 
 #include "../../cuda-sim/ptx_ir.h"
 #include "../../cuda-sim/ptx_sim.h"
@@ -748,29 +749,47 @@ tcgen05_op_t tcgen05_timing_op(const warp_inst_t *inst,
       op.completion_latency = config->tcgen05_st_completion_latency[index];
       op.initiation_interval = config->tcgen05_st_initiation_interval[index];
     }
+    using info = inst_t::tcgen05_static_info_t;
+    auto shape = inst->tcgen05_info.transfer_shape;
+    bool packed = inst->tcgen05_info.packed_transfer;
+    if (ptx) {
+      if (tcgen05_has_option(ptx, TCGEN05_32X32B_OPTION))
+        shape = info::ROWS32;
+      else if (tcgen05_has_option(ptx, TCGEN05_16X64B_OPTION))
+        shape = info::ROWS16_64B;
+      else if (tcgen05_has_option(ptx, TCGEN05_16X128B_OPTION))
+        shape = info::ROWS16_128B;
+      else if (tcgen05_has_option(ptx, TCGEN05_16X256B_OPTION))
+        shape = info::ROWS16_256B;
+      else if (tcgen05_has_option(ptx, TCGEN05_16X32BX2_OPTION))
+        shape = info::ROWS16_32BX2;
+      packed = tcgen05_has_option(ptx, TCGEN05_PACK_16B_OPTION) ||
+               tcgen05_has_option(ptx, TCGEN05_UNPACK_16B_OPTION);
+    }
+    const unsigned words = 1u << index;
+    if (config->gpgpu_tmem_b200_extended_timing && shape != info::UNQUALIFIED) {
+      const unsigned bits = shape == info::ROWS16_256B   ? 256
+                            : shape == info::ROWS16_128B ? 128
+                            : shape == info::ROWS16_64B  ? 64
+                                                         : 32;
+      const auto service = tcgen05_b200_extended_transfer(
+          words, shape == info::ROWS32 ? 32 : 16, bits, packed,
+          shape == info::ROWS16_32BX2, opcode == TCGEN05_ST_OP);
+      if (service.latency) {
+        op.partitioned_mem = true;
+        op.completion_latency = service.latency;
+        op.initiation_interval = service.interval;
+        return op;
+      }
+    }
+    // Preserve the legacy path when the extension is disabled or unqualified.
+    if (packed || shape == info::ROWS16_32B || shape == info::ROWS16_32BX2)
+      shape = info::UNQUALIFIED;
     // Effective execution-stage timing after operand collection, not a raw
     // SRAM latency. Qualified on B200 using matched 1/4-warp, burst/drain and
     // dependent roundtrip probes (2026-11-26). Keep packed/half-split forms on
     // the legacy path: functional support does not imply timing qualification.
     if (config->gpgpu_tmem_b200_transfer_timing) {
-      using info = inst_t::tcgen05_static_info_t;
-      auto shape = inst->tcgen05_info.transfer_shape;
-      if (ptx) {
-        if (tcgen05_has_option(ptx, TCGEN05_32X32B_OPTION) &&
-            !tcgen05_has_option(ptx, TCGEN05_PACK_16B_OPTION) &&
-            !tcgen05_has_option(ptx, TCGEN05_UNPACK_16B_OPTION))
-          shape = info::ROWS32;
-        else if (tcgen05_has_option(ptx, TCGEN05_16X64B_OPTION))
-          shape = info::ROWS16_64B;
-        else if (tcgen05_has_option(ptx, TCGEN05_16X128B_OPTION))
-          shape = info::ROWS16_128B;
-        else if (tcgen05_has_option(ptx, TCGEN05_16X256B_OPTION))
-          shape = info::ROWS16_256B;
-        if (tcgen05_has_option(ptx, TCGEN05_PACK_16B_OPTION) ||
-            tcgen05_has_option(ptx, TCGEN05_UNPACK_16B_OPTION))
-          shape = info::UNQUALIFIED;
-      }
-      const unsigned words = 1u << index;
       if (shape == info::ROWS32 && opcode == TCGEN05_ST_OP) {
         op.partitioned_mem = true;
         op.initiation_interval =

@@ -2,8 +2,54 @@
 
 #include "gpgpu-sim/flash/shared_bandwidth.h"
 #include "gpgpu-sim/flash/tcgen05/timing.h"
+#include "gpgpu-sim/flash/tcgen05/transfer_timing.h"
+#include "gpgpu-sim/flash/lane_issue_delay.h"
 
 using namespace flash_gpgpu_sim;
+
+TEST(NativeYieldTiming, DelaysOnlyParticipatingLanesAndOverlapsElapsedTime) {
+  lane_issue_delay issue;
+  issue.suspend(0x0000ffff, 100, 102);
+  EXPECT_FALSE(issue.ready(0x0000ffff, 201));
+  EXPECT_TRUE(issue.ready(0xffff0000, 101));
+  issue.suspend(0xffff0000, 130, 102);
+  EXPECT_TRUE(issue.ready(0x0000ffff, 202));
+  EXPECT_FALSE(issue.ready(0xffffffff, 202));
+  EXPECT_TRUE(issue.ready(0xffffffff, 232));
+  // A predicated-off YIELD and a disabled model have no additional effect.
+  issue.suspend(0, 1000, 102);
+  issue.suspend(0xffffffff, 1000, 0);
+  EXPECT_TRUE(issue.ready(0xffffffff, 232));
+  lane_issue_delay other_warp;
+  EXPECT_TRUE(other_warp.ready(0xffffffff, 0));
+}
+
+TEST(Tcgen05TransferTiming, PackingRetainsPhysicalServiceAndHalfPairWork) {
+  for (unsigned words : {1u, 8u, 32u}) {
+    const auto packed = tcgen05_b200_extended_transfer(words, 32, 32, true, false, false);
+    const auto half = tcgen05_b200_extended_transfer(words, 16, 32, true, false, false);
+    const auto pair = tcgen05_b200_extended_transfer(words, 16, 32, true, true, false);
+    EXPECT_EQ(packed.interval, words);
+    EXPECT_EQ(pair.interval, 2 * half.interval);
+    EXPECT_EQ(pair.latency, half.latency + half.interval);
+    const auto narrow = tcgen05_b200_extended_transfer(words, 16, 64, true, false, false);
+    const auto wide = tcgen05_b200_extended_transfer(words, 16, 256, true, false, false);
+    EXPECT_EQ(narrow.interval, 2 * packed.interval);
+    EXPECT_EQ(wide.interval, 2 * narrow.interval);
+    EXPECT_LT(wide.latency, 512u);
+    EXPECT_GE(wide.latency, wide.interval);
+  }
+}
+
+TEST(Tcgen05TransferTiming, ExtensionLeavesUnqualifiedAndExistingFormsAlone) {
+  EXPECT_EQ(tcgen05_b200_extended_transfer(64, 16, 256, true, false, false).latency, 0u);
+  EXPECT_EQ(tcgen05_b200_extended_transfer(8, 32, 32, false, false, false).latency, 0u);
+  EXPECT_EQ(tcgen05_b200_extended_transfer(8, 16, 64, false, false, false).latency, 0u);
+  EXPECT_EQ(tcgen05_b200_extended_transfer(0, 16, 32, true, false, false).latency, 0u);
+  const auto store = tcgen05_b200_extended_transfer(32, 16, 256, true, false, true);
+  EXPECT_EQ(store.interval, 128u);
+  EXPECT_EQ(store.latency, store.interval);
+}
 
 namespace {
 

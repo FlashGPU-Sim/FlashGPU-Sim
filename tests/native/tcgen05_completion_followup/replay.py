@@ -19,9 +19,13 @@ def main():
     p.add_argument("--output", required=True, type=Path)
     p.add_argument("--workers", type=int, default=4)
     p.add_argument("--families", nargs="+")
+    p.add_argument("--tmem-modes", nargs="+", type=int, choices=(0, 1, 2))
+    p.add_argument("--case-ids", nargs="+", help="Select archived plan IDs without modifying the immutable package")
     p.add_argument("--frontends", nargs="+", default=["ptx", "sass-timing"])
     p.add_argument("--limit", type=int)
     p.add_argument("--full-counts", action="store_true", help="Use the native 64/256 counts for cycle comparison")
+    p.add_argument("--config-overrides", type=Path, help="Archive and append an explicit experimental config; never modify the binary package")
+    p.add_argument("--config-source", type=Path, help="Explicit frozen base configuration, for packages without replay-config")
     a = p.parse_args()
     if not 1 <= a.workers <= 4: p.error("workers must be 1..4")
     package, root, runtime, out = [x.resolve() for x in (a.package, a.root, a.runtime, a.output)]
@@ -32,6 +36,8 @@ def main():
     plan = json.loads((package / "plan.json").read_text())
     # The same TMEM specialization at 64/256 is one device-image smoke gate.
     plan = [c for c in plan if (not a.families or c["family"] in a.families)
+            and (not a.case_ids or c["id"] in a.case_ids)
+            and (not a.tmem_modes or c["family"] != "tmem" or c["dimensions"]["mode"] in a.tmem_modes)
             and (a.full_counts or c["family"] != "tmem" or c["iterations"] == 256)]
     jobs = [(c, f) for c in plan for f in a.frontends if f in c["frontends"]]
     if a.limit is not None: jobs = jobs[:a.limit]
@@ -50,10 +56,15 @@ def main():
     shutil.copytree(decoder_source, decoder,
                     ignore=shutil.ignore_patterns("__pycache__"))
     config = out / "config"
-    config_source = package / "replay-config"
+    config_source = a.config_source.resolve() if a.config_source else package / "replay-config"
+    if a.config_source and not config_source.is_dir():
+        p.error("--config-source must be an existing directory")
     if not config_source.is_dir():
         config_source = root / "configs/SM100_B200"
     shutil.copytree(config_source, config)
+    overrides = a.config_overrides.read_text() if a.config_overrides else ""
+    if overrides:
+        (out / "config-overrides.config").write_text(overrides)
     report = dict(status="RUNNING", started=stamp(), planned=len(jobs), workers=a.workers,
                   threads_per_job=4, runtime_sha256=digest(library), runtime=str(library),
                   package_manifest_sha256=digest(package / "SHA256SUMS"), runs=[],
@@ -69,6 +80,7 @@ def main():
         (work / "raw").mkdir()
         cfg = work / "gpgpusim.config"
         with cfg.open("a") as stream:
+            stream.write("\n" + overrides + "\n")
             stream.write("\n-gpgpu_n_clusters 2\n-gpgpu_n_cores_per_cluster 4\n-gpgpu_dsm_enable 1\n"
                          "-gpgpu_ptx_reorder 0\n-gpgpu_ptx_reorder_sass_guided 0\n"
                          "-gpgpu_max_cycle 3000000\n-gpgpu_execution_frontend " + frontend + "\n")

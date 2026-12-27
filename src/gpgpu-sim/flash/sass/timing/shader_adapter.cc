@@ -273,8 +273,8 @@ public:
   }
 
   bool can_issue(unsigned warp_id) override {
-    return runtime_.deferred_barrier_can_issue(
-        warp_id, core_.m_gpu->gpu_tot_sim_cycle + core_.m_gpu->gpu_sim_cycle);
+    return runtime_.control_can_issue(warp_id, core_.m_gpu->gpu_tot_sim_cycle +
+                                                   core_.m_gpu->gpu_sim_cycle);
   }
   void release_cta(unsigned cta_id) override { runtime_.release_cta(cta_id); }
   void reset() override { runtime_.reset(); }

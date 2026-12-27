@@ -129,6 +129,11 @@ TEST_GROUP_EXTRA_PREREQUISITES_sm100_unit := $(UNIT_MK)
 $(OBJ_DIR)/sm100/unit/tcgen05_collector_test.cc.o: \
   $(SRC_DIR)/gpgpu-sim/flash/tcgen05/ws_mask.h
 
+$(OBJ_DIR)/sm100/unit/tcgen05_timing_test.cc.o: \
+  $(SRC_DIR)/gpgpu-sim/flash/tcgen05/timing.h \
+  $(SRC_DIR)/gpgpu-sim/flash/tcgen05/transfer_timing.h \
+  $(SRC_DIR)/gpgpu-sim/flash/lane_issue_delay.h
+
 # These host tests include simulator headers outside TEST_HEADERS. Keep their
 # object layouts in lockstep with the production types they exercise so an
 # incremental build cannot link stale test objects.

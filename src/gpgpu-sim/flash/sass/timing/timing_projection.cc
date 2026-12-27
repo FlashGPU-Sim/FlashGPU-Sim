@@ -558,17 +558,18 @@ void classify(const instruction &source, const timing_profile &profile,
         source.opcode == "LDTM.x" + std::to_string(words);
     if (!words)
       panic("unqualified native TMEM transfer");
-    if (source.opcode == base ||
-        source.opcode == base + ".x" + std::to_string(words))
+    const auto layout = decode_tmem_transfer(source.opcode);
+    if (layout.lanes == 32)
       target.tcgen05_info.transfer_shape = tcinfo::ROWS32;
+    else if (layout.half >= 0)
+      target.tcgen05_info.transfer_shape = tcinfo::ROWS16_32B;
     else if (source.opcode.find(".16dp64bit") != std::string::npos)
       target.tcgen05_info.transfer_shape = tcinfo::ROWS16_64B;
     else if (source.opcode.find(".16dp128bit") != std::string::npos)
       target.tcgen05_info.transfer_shape = tcinfo::ROWS16_128B;
     else if (source.opcode.find(".16dp256bit") != std::string::npos)
       target.tcgen05_info.transfer_shape = tcinfo::ROWS16_256B;
-    if (decode_tmem_transfer(source.opcode).packed)
-      target.tcgen05_info.transfer_shape = tcinfo::UNQUALIFIED;
+    target.tcgen05_info.packed_transfer = layout.packed;
     target.tcgen05_info.operation =
         base == "LDTM" ? tcinfo::LOAD : tcinfo::STORE;
     for (; words > 1; words >>= 1)

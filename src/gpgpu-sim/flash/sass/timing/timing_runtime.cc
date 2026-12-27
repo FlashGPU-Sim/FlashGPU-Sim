@@ -20,6 +20,7 @@
 #include "../../../../kernel_info.h"
 #include "../../async_proxy_timing.h"
 #include "../../instruction_fetch_timing.h"
+#include "../../lane_issue_delay.h"
 #include "../../tensormap.h"
 #include "../decode/sassir_decoder.h"
 #include "../functional/functional.h"
@@ -237,6 +238,7 @@ struct timing_cta_state {
                    unsigned virtual_smid)
       : first_hardware_warp(first_warp), linear_cta_id(linear_id), cta(count),
         warps(count), contexts(count), exited(count, false),
+        yield_delays(count),
         async_proxy(count,
                     {image.profile().async_proxy_fence_extra_stall,
                      image.profile().async_proxy_fence_dirty_extra_stall,
@@ -295,6 +297,7 @@ struct timing_cta_state {
   std::vector<warp_state> warps;
   std::vector<execution_context> contexts;
   std::vector<bool> exited;
+  std::vector<lane_issue_delay> yield_delays;
   // The functional CTA state advances a named-barrier generation as soon as
   // its final arrival executes.  Hopper exposes that completion to deferred
   // BAR.SYNC consumers only after a finite handoff delay, however.  Retain the
@@ -399,9 +402,11 @@ public:
       panic("SASS timing runtime requires a core config");
     const shader_core_config *shader_config =
         dynamic_cast<const shader_core_config *>(config_);
-    if (shader_config != nullptr)
+    if (shader_config != nullptr) {
       named_barrier_release_latency_ =
           shader_config->gpgpu_cta_barrier_release_latency;
+      yield_resume_delay_ = shader_config->gpgpu_sass_yield_resume_delay;
+    }
   }
 
   timing_cta_state &cta_for_warp(unsigned hardware_warp) const {
@@ -418,6 +423,7 @@ public:
   unsigned shader_id_ = 0;
   tcgen05_tmem_manager_t *capacity_ = nullptr;
   unsigned named_barrier_release_latency_ = 0;
+  unsigned yield_resume_delay_ = 0;
   kernel_info_t *launch_ = nullptr;
   unsigned launch_uid_ = 0;
   ::memory_space *global_memory_ = nullptr;
@@ -592,12 +598,16 @@ unsigned timing_runtime::local_warp_id(unsigned hardware_warp_id) const {
   return cta.local_warp(hardware_warp_id);
 }
 
-bool timing_runtime::deferred_barrier_can_issue(unsigned hardware_warp_id,
-                                                uint64_t architectural_cycle) {
+bool timing_runtime::control_can_issue(unsigned hardware_warp_id,
+                                       uint64_t architectural_cycle) {
   if (impl_->image_ == nullptr)
     panic("SASS timing runtime has no image");
   timing_cta_state &cta = impl_->cta_for_warp(hardware_warp_id);
   warp_state &warp = cta.warps[cta.local_warp(hardware_warp_id)];
+  if (impl_->yield_resume_delay_ &&
+      !cta.yield_delays[cta.local_warp(hardware_warp_id)].ready(
+          warp.active_mask, architectural_cycle))
+    return false;
   const instruction *source = impl_->image_->functional_frontend().fetch(
       impl_->image_->name(), warp.pc);
   if (source == nullptr)
@@ -714,6 +724,9 @@ timing_step_result timing_runtime::step(
     }
   }
   result.executed_mask = instruction_execution_mask(*source, warp);
+  if (source->opcode == "YIELD" && impl_->yield_resume_delay_)
+    cta.yield_delays[local_warp].suspend(
+        result.executed_mask, architectural_cycle, impl_->yield_resume_delay_);
   result.frontend_result = impl_->image_->functional_frontend().step(
       impl_->image_->name(), warp, context);
   result.clc = context.clc_effect;

@@ -1513,6 +1513,8 @@ TEST(SassTcgenTiming, TransferGeometrySurvivesPipelineCopy) {
   for (const char *base : {"LDTM", "STTM"}) {
     for (const auto &entry : {
              std::make_pair(".x32", info::ROWS32),
+             std::make_pair(".16dp32bit_t0_t15.x8", info::ROWS16_32B),
+             std::make_pair(".16dp32bit_t16_t31.x8", info::ROWS16_32B),
              std::make_pair(".16dp64bit.x4", info::ROWS16_64B),
              std::make_pair(".16dp128bit.x2", info::ROWS16_128B),
              std::make_pair(".16dp256bit.x2", info::ROWS16_256B)}) {
@@ -1521,6 +1523,14 @@ TEST(SassTcgenTiming, TransferGeometrySurvivesPipelineCopy) {
           std::string(base) == "LDTM" ? "R8,tmem[UR4]" : "tmem[UR4],R8"));
       warp_inst_t copied = inst;
       EXPECT_EQ(copied.tcgen05_info.transfer_shape, entry.second);
+      EXPECT_FALSE(copied.tcgen05_info.packed_transfer);
+      const std::string packed_opcode = std::string(base) + entry.first +
+          (std::string(base) == "LDTM" ? ".PACK16BIT" : ".EXPAND16BIT");
+      const timing_instruction packed(official_instruction(
+          0, packed_opcode,
+          std::string(base) == "LDTM" ? "R8,tmem[UR4]" : "tmem[UR4],R8"));
+      EXPECT_EQ(packed.tcgen05_info.transfer_shape, entry.second);
+      EXPECT_TRUE(packed.tcgen05_info.packed_transfer);
     }
   }
 }
@@ -1627,12 +1637,13 @@ TEST(SassTimingProjectionTest, ACollectorAndShiftMmaRetainAddressDependencies) {
     }
 }
 
-TEST(SassTimingProjectionTest, WidePackedTmemHasFullDependenciesWithoutUnpackTiming) {
+TEST(SassTimingProjectionTest, WidePackedTmemRetainsGeometryAndFullDependencies) {
   for (const auto *op : {"LDTM.x128.PACK16BIT", "LDTM.16dp128bit.x64.PACK16BIT",
                          "LDTM.16dp256bit.x32.PACK16BIT", "LDTM.16dp64bit.x128.PACK16BIT"}) {
     const timing_instruction inst(official_instruction(0, op, "R8,tmem[UR0]"));
     EXPECT_EQ(inst.tcgen05_info.timing_index, 7u);
-    EXPECT_EQ(inst.tcgen05_info.transfer_shape, inst_t::tcgen05_static_info_t::UNQUALIFIED);
+    EXPECT_NE(inst.tcgen05_info.transfer_shape, inst_t::tcgen05_static_info_t::UNQUALIFIED);
+    EXPECT_TRUE(inst.tcgen05_info.packed_transfer);
     EXPECT_FALSE(inst.tcgen05_info.ordinary_tmem_load);
     ASSERT_EQ(inst.get_register_file_destination_count(), 128u);
     EXPECT_EQ(inst.outcount + inst.extra_out.size(), 128u);

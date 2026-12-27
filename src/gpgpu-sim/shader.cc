@@ -2680,7 +2680,8 @@ void shader_core_ctx::issue_warp(register_set &pipe_reg_set,
   // scheduler-issue deadline. Both frontends use the same operand collection,
   // execution and writeback path; async waits complete at actual retirement.
   if ((m_config->gpgpu_tmem_b200_load_timing ||
-       m_config->gpgpu_tmem_b200_transfer_timing) &&
+       m_config->gpgpu_tmem_b200_transfer_timing ||
+       m_config->gpgpu_tmem_b200_extended_timing) &&
       (flash_gpgpu_sim::tcgen05_opcode(next_inst) == TCGEN05_LD_OP ||
        flash_gpgpu_sim::tcgen05_opcode(next_inst) == TCGEN05_ST_OP)) {
     const auto timing =

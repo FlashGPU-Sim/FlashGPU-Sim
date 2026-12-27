@@ -52,8 +52,8 @@ public:
   bool has_warp(unsigned hardware_warp_id) const;
   uint64_t linear_cta_id(unsigned hardware_warp_id) const;
   unsigned local_warp_id(unsigned hardware_warp_id) const;
-  bool deferred_barrier_can_issue(unsigned hardware_warp_id,
-                                  uint64_t architectural_cycle);
+  bool control_can_issue(unsigned hardware_warp_id,
+                         uint64_t architectural_cycle);
   mbarrier_try_wait_state complete_mbarrier_try_wait(unsigned hardware_warp_id);
   timing_step_result step(unsigned hardware_warp_id,
                           warp_inst_t &dynamic_instruction,

@@ -1277,8 +1277,12 @@ public:
    unsigned timing_index = 0;
    bool ordinary_tmem_load = false;
    // Geometry is normalized by either frontend; timing lives in the backend.
-   enum transfer_shape_t { UNQUALIFIED, ROWS32, ROWS16_64B, ROWS16_128B, ROWS16_256B };
+   enum transfer_shape_t {
+     UNQUALIFIED, ROWS32, ROWS16_64B, ROWS16_128B, ROWS16_256B,
+     ROWS16_32B, ROWS16_32BX2
+   };
    transfer_shape_t transfer_shape = UNQUALIFIED;
+   bool packed_transfer = false;
  } tcgen05_info;
 
   struct tcgen05_dyn_info_t {

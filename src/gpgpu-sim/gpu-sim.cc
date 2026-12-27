@@ -1021,6 +1021,12 @@ void shader_core_config::reg_options(class OptionParser *opp) {
       "Completion-token stall for a clean native async proxy fence.",
       "0");
   option_parser_register(
+      opp, "-gpgpu_sass_yield_resume_delay", OPT_UINT32,
+      &gpgpu_sass_yield_resume_delay,
+      "Native YIELD issue-to-resume delay for participating lanes; overlaps "
+      "outstanding work and does not suspend divergent siblings. 0 disables.",
+      "0");
+  option_parser_register(
       opp, "-gpgpu_async_proxy_fence_dirty_extra_stall", OPT_UINT32,
       &gpgpu_async_proxy_fence_dirty_extra_stall,
       "Additional completion-token stall after a CTA TMA load has dirtied "
@@ -1558,6 +1564,10 @@ void shader_core_config::reg_options(class OptionParser *opp) {
                          &gpgpu_tmem_b200_transfer_timing,
                          "B200 ordinary stores and qualified 16dp transfers: "
                          "SMSP-local pipeline service and retirement", "0");
+  option_parser_register(opp, "-gpgpu_tmem_b200_extended_timing", OPT_BOOL,
+                         &gpgpu_tmem_b200_extended_timing,
+                         "B200 packed/half-warp TMEM service, up to 32 words "
+                         "per lane; wider forms retain legacy timing", "0");
   option_parser_register(opp, "-ptx_opcode_tcgen05_mma_half_flops_per_cycle",
                          OPT_UINT32, &tcgen05_mma_rates[0],
                          "Half MMA rate, zero inherits legacy FP16", "0");
