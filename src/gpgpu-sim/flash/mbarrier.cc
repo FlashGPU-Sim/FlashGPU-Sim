@@ -652,7 +652,7 @@ void handle_mbarrier_inst(const ptx_instruction *pIin,
         "with expected "
         "count %u\n",
         ctaid, hw_tid, laneid, addr, expected_count);
-  } else if (bar_op == TRY_WAIT_OPTION) {
+  } else if (bar_op == TRY_WAIT_OPTION || bar_op == TEST_WAIT_OPTION) {
 
     assert(pI->parity_op() && "Only support parity op of mbarrier.try_wait");
 
@@ -662,10 +662,9 @@ void handle_mbarrier_inst(const ptx_instruction *pIin,
 
     const operand_info &addr_op = pI->src1();
     const operand_info &parity_op = pI->src2();
-    const bool has_timeout = pI->get_num_operands() == 4;
-    unsigned timeout_hint = 0;
-    if (has_timeout)
-      timeout_hint = get_u32_value(pI->src3());
+    const bool nonblocking = bar_op == TEST_WAIT_OPTION;
+    assert((!nonblocking || pI->get_num_operands() == 3) &&
+           "mbarrier.test_wait.parity has no suspendTimeHint");
     uint64_t raw_addr = get_mbar_addr(addr_op);
     uint32_t addr32 = static_cast<uint32_t>(raw_addr);
     unsigned owner = 0;
@@ -677,8 +676,11 @@ void handle_mbarrier_inst(const ptx_instruction *pIin,
       raw_addr = addr32;
     }
     auto parity = get_u32_value(parity_op) & 1;
-    const bool has_time_hint = pI->get_num_operands() == 4;
-    const uint32_t time_hint_ns = has_time_hint ? get_u32_value(pI->src3()) : 0;
+    // Reuse the common predicate path with an immediate deadline: test_wait
+    // samples the phase and never suspends waiting for a future arrival.
+    const bool has_time_hint = nonblocking || pI->get_num_operands() == 4;
+    const uint32_t time_hint_ns =
+        !nonblocking && has_time_hint ? get_u32_value(pI->src3()) : 0;
 
     GPPRINTF_GPU_CORE(
         thread->get_gpu(), thread->get_hw_sid(), MBAR,
@@ -690,6 +692,8 @@ void handle_mbarrier_inst(const ptx_instruction *pIin,
     // offset and the wait is then looked up on the issuer CTA.
     resolve_and_fill_mbar_info(raw_addr, (unsigned)-1, parity, has_time_hint,
                                time_hint_ns);
+    assert((!nonblocking || !pI->get_mbarrier_info(laneid).is_remote) &&
+           "mbarrier.test_wait requires a local CTA barrier");
 
     // Predicate writeback is owned by barrier_set_t's initial test / pending
     // wait state.  Writing a provisional value here would let functional and
@@ -1496,7 +1500,7 @@ void barrier_set_t::warp_reaches_mbarrier_ptx(unsigned cta_id, unsigned warp_id,
     }
     return;
 
-  } else if (bar_op == TRY_WAIT_OPTION) {
+  } else if (bar_op == TRY_WAIT_OPTION || bar_op == TEST_WAIT_OPTION) {
     assert(m_pending_mbarrier_waits.find(warp_id) ==
                m_pending_mbarrier_waits.end() &&
            "warp already has a pending mbarrier.try_wait");

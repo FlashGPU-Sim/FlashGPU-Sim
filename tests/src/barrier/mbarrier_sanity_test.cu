@@ -38,6 +38,31 @@ constexpr int kTmaTileBytes = kTmaTileElements * static_cast<int>(sizeof(float))
 constexpr int kTmaScratchBytes = 256;
 constexpr uint32_t kCompletionWakeHintNs = 100000;
 
+__device__ bool test_wait_parity(uint64_t* barrier, unsigned parity) {
+  unsigned ready;
+  asm volatile("{ .reg .pred p; "
+               "mbarrier.test_wait.parity.shared::cta.b64 p,[%1],%2; "
+               "selp.u32 %0,1,0,p; }"
+               : "=r"(ready) : "r"(smem_u32_addr(barrier)), "r"(parity)
+               : "memory");
+  return ready != 0;
+}
+
+__global__ void mbarrier_nonblocking_query_kernel(uint32_t* output) {
+  __shared__ uint64_t barrier;
+  if (threadIdx.x != 0) return;
+  mbarrier_init(&barrier, 1);
+  // The same thread must be able to arrive after observing false. Treating
+  // test_wait as a suspending wait deadlocks this producer/consumer sequence.
+  output[0] = test_wait_parity(&barrier, 0);
+  mbarrier_arrive_expect_tx(&barrier, 0);
+  unsigned polls = 0;
+  while (!test_wait_parity(&barrier, 0) && ++polls < kPollLimit) {}
+  output[1] = polls < kPollLimit;
+  output[2] = test_wait_parity(&barrier, 0);
+  output[3] = test_wait_parity(&barrier, 1);
+}
+
 // Capture MBAR events and restore the caller's trace configuration.
 class ScopedMBarrierTrace {
  public:
@@ -527,6 +552,21 @@ TEST_F(MBarrierSanityTest, HintAndActiveMask) {
                 TraceNumber(completed[0], "deadline"));
     }
   }
+}
+
+TEST_F(MBarrierSanityTest, NonblockingQueryAllowsFollowingArrival) {
+  // SASS PHASECHK timing still shares the legacy suspending TRYWAIT path;
+  // retain that independently tracked gap rather than passing via a skip
+  // hidden inside the kernel. Native execution is a valid semantic oracle.
+  if (flashgpu::test::running_with_sass_frontend())
+    GTEST_SKIP() << "SASS nonblocking PHASECHK timing is not implemented yet";
+  mbarrier_nonblocking_query_kernel<<<1, 32>>>(d_output_);
+  SynchronizeAndAssert();
+  const auto output = CopyOutput(4);
+  EXPECT_EQ(output[0], 0u);
+  EXPECT_EQ(output[1], 1u);
+  EXPECT_EQ(output[2], 1u);
+  EXPECT_EQ(output[3], 0u);
 }
 
 TEST_F(MBarrierSanityTest, DivergentLaneResults) {
