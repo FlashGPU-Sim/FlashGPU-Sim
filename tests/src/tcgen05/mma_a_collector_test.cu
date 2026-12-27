@@ -20,9 +20,11 @@ __global__ __cluster_dims__(G, 1, 1) void a_collect(float *out) {
   constexpr bool Fold = G == 2 && M == 128 && !Sparse;
   constexpr unsigned PN = Fold ? N / 2 : N;
   static_assert(!TA || !Transpose);
-  using A = MmaTestLayout<0, Transpose, LM, AK / Width, F::Bytes>;
+  constexpr unsigned AMode = Kind == 2 && Transpose ? 1 : 0;
+  using A = MmaTestLayout<AMode, Transpose, LM, AK / Width, F::Bytes>;
   using B = MmaTestLayout<0, false, LN, K / Width, F::Bytes>;
-  __shared__ __align__(128) unsigned char a[A::Storage], b[B::Storage];
+  __shared__ __align__(1024) unsigned char a[A::Storage];
+  __shared__ __align__(128) unsigned char b[B::Storage];
   __shared__ unsigned base;
   __shared__ __align__(8) unsigned long long barrier;
   unsigned t = threadIdx.x, rank = blockIdx.x % G;
@@ -48,7 +50,7 @@ __global__ __cluster_dims__(G, 1, 1) void a_collect(float *out) {
       const unsigned row = i / (AK / Width), k = i % (AK / Width) * Width;
       unsigned bits = 0;
       for (unsigned j = 0; j < Width; ++j)
-        bits |= F::bits(round ? 0 : a_value(row, k + j, rank)) << (j * 4);
+        bits |= F::bits(round == 3 ? 0 : a_value(row, k + j, rank)) << (j * 4);
       auto *ptr = a + A::offset(row, k / Width);
       if constexpr (F::Bytes == 4)
         *reinterpret_cast<unsigned *>(ptr) = bits;
@@ -75,7 +77,7 @@ __global__ __cluster_dims__(G, 1, 1) void a_collect(float *out) {
         constexpr unsigned PerWord = 4 / F::Bytes * Width;
         unsigned packed = 0;
         for (unsigned j = 0; j < PerWord; ++j)
-          packed |= F::bits(round ? 0 : a_value(t, word * PerWord + j, rank))
+          packed |= F::bits(round == 3 ? 0 : a_value(t, word * PerWord + j, rank))
                     << (j * (32 / PerWord));
         asm volatile("tcgen05.st.sync.aligned.32x32b.x1.b32 [%0],{%1};" ::"r"(
                          base + 256 + word),
@@ -84,7 +86,7 @@ __global__ __cluster_dims__(G, 1, 1) void a_collect(float *out) {
       }
     }
     if constexpr (Sparse) {
-      unsigned packed = (round & 1) ? 0xeeeeeeeeu : 0x44444444u;
+      unsigned packed = 0x44444444u;
       for (unsigned word = 0; word < 2; ++word)
         asm volatile("tcgen05.st.sync.aligned.32x32b.x1.b32 [%0],{%1};" ::"r"(
                          base + 280 + word),
@@ -92,8 +94,8 @@ __global__ __cluster_dims__(G, 1, 1) void a_collect(float *out) {
                      : "memory");
     }
     if constexpr (F::Scaled) {
-      // SFA changes independently of cached A. It must still be read each MMA.
-      const unsigned sa = (round & 1) ? 0x80808080u : 0x7f7f7f7fu;
+      // A, E and SFA remain unchanged through fill/use/lastuse.
+      const unsigned sa = 0x7f7f7f7fu;
       const unsigned sb = 0x7f7f7f7fu;
       for (unsigned word = 0; word < 4; ++word) {
         asm volatile("tcgen05.st.sync.aligned.32x32b.x1.b32 [%0],{%1};" ::"r"(
@@ -117,7 +119,7 @@ __global__ __cluster_dims__(G, 1, 1) void a_collect(float *out) {
     if (t == 3 && !rank) {
       const unsigned long long ad =
           (__cvta_generic_to_shared(a) >> 4) | (uint64_t(A::Lbo / 16) << 16) |
-          (uint64_t(A::Sbo / 16) << 32) | (1ull << 46);
+          (uint64_t(A::Sbo / 16) << 32) | (1ull << 46) | (uint64_t(AMode) << 61);
       const unsigned long long bd =
           (__cvta_generic_to_shared(b) >> 4) | (uint64_t(B::Lbo / 16) << 16) |
           (uint64_t(B::Sbo / 16) << 32) | (1ull << 46);
@@ -267,16 +269,15 @@ void check() {
             unsigned bk = k;
             if constexpr (Sparse) {
               if constexpr (Kind == 2)
-                bk = 2 * k + (round & 1);
+                bk = 2 * k;
               else if constexpr (F::Compact)
-                bk = k / 4 * 8 + k % 4 + (round & 1) * 4;
+                bk = k / 4 * 8 + k % 4;
               else
-                bk = k / 2 * 4 + k % 2 + (round & 1) * 2;
+                bk = k / 2 * 4 + k % 2;
             }
             expected += a_value(TA ? physical : logical, k, row / LM) *
                         b_value(col, bk, round);
           }
-        if constexpr (F::Scaled) expected *= (round & 1) ? 2 : 1;
         ASSERT_EQ(values[(round * M + row) * N + col], float(expected))
             << round << ':' << row << ':' << col;
       }

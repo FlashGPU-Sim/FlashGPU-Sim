@@ -180,7 +180,7 @@ TEST(Tcgen05SparseScaled, CompactV0PairExpansionAndNonunitScales) {
   std::vector<uint8_t> sa(128 * 4), sb(8 * 4);
   for (unsigned i = 0; i < sa.size(); ++i) sa[i] = i % 4 == 0 ? 0x38 : 0x40;
   for (unsigned i = 0; i < sb.size(); ++i) sb[i] = i % 4 == 3 ? 0x30 : 0x38;
-  auto out = tcgen05_scaled_tmem_compute(d, true, expanded, b, sa, sb, {}, false, false);
+  auto out = tcgen05_scaled_tmem_compute(d, true, expanded, b, sa, {sb}, {}, false, false);
   // Every expanded K32 block has 8 ones and 8 twos; scale products1,2,2,1.
   for (auto word : out) EXPECT_EQ(tcgen05_bits_to_f32(word), 144.0f);
   metadata[0][0] = 0;

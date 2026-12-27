@@ -61,6 +61,21 @@ struct tcgen05_mma_descriptor_t {
   uint32_t k;
 };
 
+// PTX Blackwell transpose restrictions are datatype/shape dependent; an
+// assembler-accepted descriptor token does not make every combination legal.
+inline bool
+tcgen05_mma_shared_type_supported(const tcgen05_shared_descriptor_t &sd,
+                                  unsigned bytes, bool transpose) {
+  if (sd.swizzle_mode == 1 && (bytes != 4 || !transpose))
+    return false;
+  return bytes != 4 || !transpose || sd.swizzle_mode == 1;
+}
+inline bool
+tcgen05_mma_transpose_shape_supported(const tcgen05_mma_descriptor_t &d,
+                                      unsigned group, unsigned bytes) {
+  return bytes != 1 || !d.transpose_b || d.n % (16 * group) == 0;
+}
+
 // Sparse scale-vector names count compressed A elements. Each factor covers
 // twice as many elements along the expanded reduction axis, for both A and B.
 inline unsigned tcgen05_scale_k_span(const tcgen05_mma_descriptor_t &d) {

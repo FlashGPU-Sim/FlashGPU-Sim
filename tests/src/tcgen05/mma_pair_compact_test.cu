@@ -4,7 +4,8 @@
 
 namespace {
 // Compact K64 uses 32 bytes per row, with no per-16-element shared padding.
-// Peer CTAs own separate M/N partitions; SFB is replicated as a full-N image.
+// Peer CTAs own separate M/N partitions. SFB is CTA-local; folded M128
+// uses an N/2 scale prefix.
 template <unsigned M, unsigned N, unsigned Selector, bool TmemA = false,
           unsigned NvMode = 0>
 __global__ __cluster_dims__(2, 1, 1) void compact_pair(float *out) {
@@ -170,7 +171,7 @@ void check_compact_pair() {
       const float sign =
           (row + row / M + (TmemA && M == 128 ? brank : 0)) % 2 ? -1.0f : 1.0f;
       float expected = 64.0f * (Selector ? 5 : 3) * (brank + 1) *
-                       (1u << (arank + brank)) * sign;
+                       (1u << (arank + (M == 128 ? 0 : brank))) * sign;
       if constexpr (NvMode == 1 || NvMode == 2) {
         const float sa[4] = {1, NvMode == 2 ? 1.5f : 2, 0.5f, 1};
         const float sb[4] = {1, NvMode == 2 ? 0.75f : 0.25f, 2, 1};
@@ -178,7 +179,7 @@ void check_compact_pair() {
         for (unsigned block = 0; block < 4; ++block)
           expected += 32.0f * (block < 2 ? 1 : 2) * (brank + 1) *
                       (block < 2 ? 1 : 2) * sa[block] * sb[block];
-        expected *= (1u << (arank + brank)) * sign;
+        expected *= (1u << (arank + (M == 128 ? 0 : brank))) * sign;
       }
       ASSERT_EQ(values[row * N + col], expected)
           << M << ':' << N << ':' << row << ':' << col;

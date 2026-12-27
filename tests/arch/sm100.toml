@@ -171,6 +171,7 @@ sources = [
   "unit/rop_delay_output_test.cc",
   "unit/tcgen05_tmem_test.cc",
   "unit/tcgen05_mma_test.cc",
+  "unit/tcgen05_native_layout_test.cc",
   "unit/tcgen05_integer_test.cc",
   "unit/tcgen05_sparse_test.cc",
   "unit/tcgen05_collector_test.cc",

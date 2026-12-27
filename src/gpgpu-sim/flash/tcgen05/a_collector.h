@@ -5,7 +5,12 @@
 
 namespace flash_gpgpu_sim {
 inline bool tcgen05_ashift_supported(unsigned m, bool tmem_a, bool ws,
-                                     bool scaled, tcgen05_collector_op op) {
+                                     bool scaled, tcgen05_collector_op op,
+                                     unsigned group = 1, bool sparse = false) {
+  // Native F16/FP8 Layout-C probes trap with fused shift while identical
+  // no-shift and M256 controls pass. Do not qualify this combination.
+  if (group == 2 && m == 128 && sparse)
+    return false;
   return (m == 128 || m == 256) && tmem_a && !ws && !scaled &&
          (op == tcgen05_collector_op::discard ||
           op == tcgen05_collector_op::lastuse);

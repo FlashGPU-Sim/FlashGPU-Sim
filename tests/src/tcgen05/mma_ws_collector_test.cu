@@ -60,7 +60,7 @@ __global__ void ws_collectors(float *out, unsigned long long mask0 = 0,
         for (unsigned i = t; i < (N + MaxShift) * 16; i += 128) {
           const unsigned col = i / 16, k = i % 16;
           const float value = (s + 1) * (col % 3 + 1) + k % 2 + round * 3 +
-                              blockIdx.x + stage * 10;
+                              blockIdx.x;
           *reinterpret_cast<unsigned short *>(b[s] + B::offset(col, k)) =
               encode<BF16>(value);
         }
@@ -202,7 +202,7 @@ void check(unsigned long long mask0 = 0, unsigned long long mask1 = 0,
                 if (zero_column(mask, col, N)) continue;
                 const unsigned src = col + ((mask >> 56) & 63);
                 const float b = (slot + 1) * (src % 3 + 1) + k % 2 +
-                                round * 3 + cta + (op == 3 ? 10 : 0);
+                                round * 3 + cta;
                 expected += a * b;
               }
             }

@@ -53,6 +53,8 @@ static step_result scaled_mma(const instruction &inst, warp_state &state,
   const auto desc = tcgen05_decode_scaled_descriptor(idesc, group, compact,
                                                      block_size, sparse);
   const unsigned m = desc.m, n = desc.n, mma_k = desc.k;
+  if (!tcgen05_mma_transpose_shape_supported(desc, group, 1))
+    return unsupported(inst, "invalid transposed block-scaled MMA N extent");
   const unsigned a_k = sparse ? mma_k / 2 : mma_k;
   const unsigned scale_blocks = mma_k / tcgen05_scale_k_span(desc);
   tcgen05_shared_descriptor_t ad, bd;
@@ -127,10 +129,12 @@ static step_result scaled_mma(const instruction &inst, warp_state &state,
         {0, 0}, sfa, local_m, scale_blocks, desc.a_scale_factor_id);
     sa.insert(sa.end(), part.begin(), part.end());
   }
-  // The existing qualified 2x1SM layout replicates the complete SFB image;
-  // it must not concatenate the lower N/2 scales from both replicas.
-  const auto sb = tmem[0]->memory.read_mxf4_scale_matrix(
-      {0, 0}, sfb, n, scale_blocks, desc.b_scale_factor_id);
+  const auto sb = tcgen05_read_b_scales(
+      desc, group,
+      [&](unsigned rank, unsigned rows, unsigned blocks, unsigned selector) {
+        return tmem[rank]->memory.read_mxf4_scale_matrix({0, 0}, sfb, rows,
+                                                         blocks, selector);
+      });
 
   const auto &predicate = inst.operands[6];
   const bool accumulate =
@@ -178,8 +182,8 @@ static step_result scaled_mma(const instruction &inst, warp_state &state,
     output = tcgen05_scaled_tmem_compute(compute_desc, compact, physical, b, sa,
                                          sb, input, accumulate, folded);
   } else {
-    output =
-        tcgen05_scaled_compute(desc, compact, a, b, sa, sb, input, accumulate);
+    output = tcgen05_scaled_cta_compute(desc, compact, a, b, sa, sb, input,
+                                        accumulate);
   }
   for (unsigned rank = 0; rank < group; ++rank) {
     const auto begin = output.begin() + rank * local_m * n;

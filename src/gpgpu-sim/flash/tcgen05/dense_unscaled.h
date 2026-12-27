@@ -34,6 +34,8 @@ bool tcgen05_gather_unscaled(const tcgen05_shared_descriptor_t &sd,
                              unsigned rows, unsigned k, unsigned group,
                              uint8_t format, bool transpose,
                              std::vector<T> &values, Read read) {
+  if (!tcgen05_mma_shared_type_supported(sd, sizeof(T), transpose))
+    return false;
   if constexpr (sizeof(T) >= 2)
     return tcgen05_gather_shared(sd, rows, k, group, transpose, values, read);
   else

@@ -15,8 +15,8 @@ __global__ void masked_mma(const unsigned char *input, float *output,
                            unsigned m0, unsigned m1, unsigned m2, unsigned m3) {
   constexpr unsigned K = Kind >= 3 ? 32 : Kind == 2 ? 8 : 16;
   constexpr unsigned Bytes = Kind >= 3 ? 1 : Kind == 2 ? 4 : 2;
-  using A = MmaTestLayout<Mode, TransposeA, TmemA ? 128 : M, K, Bytes>;
-  using B = MmaTestLayout<Mode, TransposeB, 16, K, Bytes>;
+  using A = MmaTestLayout<(Kind == 2 && TransposeA ? 1 : Mode), TransposeA, TmemA ? 128 : M, K, Bytes>;
+  using B = MmaTestLayout<(Kind == 2 && TransposeB ? 1 : Mode), TransposeB, 16, K, Bytes>;
   __shared__ __align__(1024) unsigned char a[A::Storage], b[B::Storage];
   __shared__ unsigned base;
   __shared__ unsigned long long barrier;
@@ -54,11 +54,11 @@ __global__ void masked_mma(const unsigned char *input, float *output,
     const unsigned long long ad = ((unsigned)__cvta_generic_to_shared(a) >> 4) |
                                   (uint64_t(A::Lbo / 16) << 16) |
                                   (uint64_t(A::Sbo / 16) << 32) | (1ull << 46) |
-                                  (uint64_t(Mode) << 61);
+                                  (uint64_t(Kind == 2 && TransposeA ? 1 : Mode) << 61);
     const unsigned long long bd = ((unsigned)__cvta_generic_to_shared(b) >> 4) |
                                   (uint64_t(B::Lbo / 16) << 16) |
                                   (uint64_t(B::Sbo / 16) << 32) | (1ull << 46) |
-                                  (uint64_t(Mode) << 61);
+                                  (uint64_t(Kind == 2 && TransposeB ? 1 : Mode) << 61);
     const unsigned desc =
         ((M / 16) << 24) | (2u << 17) | 0x10 | ((Kind >= 3 ? Kind - 3 : Kind) << 7) |
         ((Kind >= 3 ? Kind - 3 : Kind) << 10) | (unsigned(TransposeA) << 15) | (unsigned(TransposeB) << 16);
@@ -121,8 +121,8 @@ template <unsigned Kind, unsigned M, bool TmemA, unsigned Mode = 0,
 void check_mask(unsigned m0, unsigned m1, unsigned m2, unsigned m3) {
   constexpr unsigned K = Kind >= 3 ? 32 : Kind == 2 ? 8 : 16;
   constexpr unsigned Bytes = Kind >= 3 ? 1 : Kind == 2 ? 4 : 2;
-  using A = MmaTestLayout<Mode, TransposeA, TmemA ? 128 : M, K, Bytes>;
-  using B = MmaTestLayout<Mode, TransposeB, 16, K, Bytes>;
+  using A = MmaTestLayout<(Kind == 2 && TransposeA ? 1 : Mode), TransposeA, TmemA ? 128 : M, K, Bytes>;
+  using B = MmaTestLayout<(Kind == 2 && TransposeB ? 1 : Mode), TransposeB, 16, K, Bytes>;
   std::vector<unsigned char> input(A::Storage + B::Storage);
   auto fill = [&](unsigned rows, bool is_b) {
     for (unsigned row = 0; row < rows; ++row)

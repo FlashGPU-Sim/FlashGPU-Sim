@@ -66,10 +66,11 @@ __global__ __cluster_dims__(2, 1, 1) void paired_unscaled_mma(float *out) {
   static_assert(!Upper || Half);
   constexpr unsigned Alloc = BlockScaled ? 256 : 128;
   static_assert(!TmemA || !TransposeA);
-  using A = MmaTestLayout<0, TransposeA, M / 2, 8, 4>;
+  using A = MmaTestLayout<(TransposeA ? 1 : 0), TransposeA, M / 2, 8, 4>;
   constexpr unsigned BWords = Sparse ? 16 : 8;
-  using B = MmaTestLayout<0, TransposeB, N / 2, BWords, 4>;
-  __shared__ __align__(16) unsigned a[A::Storage / 4], b[B::Storage / 4];
+  using B = MmaTestLayout<(TransposeB ? 1 : 0), TransposeB, N / 2, BWords, 4>;
+  __shared__ __align__(1024) unsigned a[A::Storage / 4];
+  __shared__ __align__(1024) unsigned b[B::Storage / 4];
   __shared__ __align__(8) unsigned long long barrier;
   __shared__ unsigned tmem;
   const unsigned t = threadIdx.x, rank = blockIdx.x % 2;
@@ -169,11 +170,11 @@ __global__ __cluster_dims__(2, 1, 1) void paired_unscaled_mma(float *out) {
       const unsigned long long ad =
           ((unsigned)__cvta_generic_to_shared(a) >> 4) |
           (uint64_t(A::Lbo / 16) << 16) | (uint64_t(A::Sbo / 16) << 32) |
-          (1ull << 46);
+          (1ull << 46) | (uint64_t(TransposeA ? 1 : 0) << 61);
       const unsigned long long bd =
           ((unsigned)__cvta_generic_to_shared(b) >> 4) |
           (uint64_t(B::Lbo / 16) << 16) | (uint64_t(B::Sbo / 16) << 32) |
-          (1ull << 46);
+          (1ull << 46) | (uint64_t(TransposeB ? 1 : 0) << 61);
       const unsigned desc = ((M / 16) << 24) | ((N / 8) << 17) |
                             (BlockScaled ? (1u << 23) : 0x10) | ((Kind >= 6 ? Kind - 6 : Kind) << 7) |
                             ((BKind >= 6 ? BKind - 6 : BKind) << 10) | (1u << 13) |
@@ -343,7 +344,7 @@ void check_unscaled_pair() {
       }
       EXPECT_EQ(values[row * N + col],
                 (masked ? 1.0f : 1.0f + 1.0f / (1u << Shift)) * dot *
-                    (BlockScaled ? float(1u << (rank + col / (N / 2))) : 1.0f))
+                    (BlockScaled ? float(1u << (rank + (M == 128 ? 0 : col / (N / 2)))) : 1.0f))
           << M << ':' << N << ':' << TmemA << ':' << row << ':' << col;
     }
   ASSERT_EQ(cudaFree(dst), cudaSuccess);

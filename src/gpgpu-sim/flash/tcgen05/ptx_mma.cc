@@ -123,6 +123,7 @@ static void tcgen05_mma_scaled_ptx(const ptx_instruction *inst,
       compact, block_size, sparse);
   const unsigned local_m = desc.m / group;
   const bool folded = group == 2 && desc.m == 128;
+  assert(tcgen05_mma_transpose_shape_supported(desc, group, 1));
   auto scope = [&](unsigned rank) {
     return tcgen05_tmem_scope_t{targets[rank].sm_id, targets[rank].cta_slot,
                                 group};
@@ -176,10 +177,12 @@ static void tcgen05_mma_scaled_ptx(const ptx_instruction *inst,
       input.insert(input.end(), dp.begin(), dp.end());
     }
   }
-  // SFB is a replicated full-N image, not a concatenation of two N/2 prefixes.
-  const auto sb = manager.read_mxf4_scale_matrix(
-      scope(0), sfb, desc.n, desc.k / tcgen05_scale_k_span(desc),
-      desc.b_scale_factor_id);
+  const auto sb = tcgen05_read_b_scales(
+      desc, group,
+      [&](unsigned rank, unsigned rows, unsigned blocks, unsigned selector) {
+        return manager.read_mxf4_scale_matrix(scope(rank), sfb, rows, blocks,
+                                              selector);
+      });
   std::vector<std::vector<uint8_t>> physical;
   if (tmem_a && !a_reuse) {
     physical.resize(group);
@@ -220,8 +223,8 @@ static void tcgen05_mma_scaled_ptx(const ptx_instruction *inst,
     output = tcgen05_scaled_tmem_compute(compute_desc, compact, physical, b, sa,
                                          sb, input, accumulate, folded);
   } else {
-    output =
-        tcgen05_scaled_compute(desc, compact, a, b, sa, sb, input, accumulate);
+    output = tcgen05_scaled_cta_compute(desc, compact, a, b, sa, sb, input,
+                                        accumulate);
   }
   for (unsigned rank = 0; rank < group; ++rank) {
     const auto begin = output.begin() + rank * local_m * desc.n;

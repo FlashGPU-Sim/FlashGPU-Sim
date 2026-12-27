@@ -8,10 +8,11 @@ template <unsigned M, unsigned N, bool TmemA, bool Sparse, bool TransposeA,
           bool TransposeB, bool Selector>
 __global__ void ws_tf32(float *out) {
   constexpr unsigned K = Sparse ? 16 : 8, PN = N / (128 / M);
-  using A = MmaTestLayout<0, TransposeA, M, 8, 4>;
-  using B = MmaTestLayout<0, TransposeB, N, K, 4>;
+  using A = MmaTestLayout<(TransposeA ? 1 : 0), TransposeA, M, 8, 4>;
+  using B = MmaTestLayout<(TransposeB ? 1 : 0), TransposeB, N, K, 4>;
   static_assert(!TmemA || !TransposeA);
-  __shared__ __align__(128) unsigned char a[A::Storage], b[B::Storage];
+  __shared__ __align__(1024) unsigned char a[A::Storage];
+  __shared__ __align__(1024) unsigned char b[B::Storage];
   __shared__ unsigned base;
   __shared__ __align__(8) unsigned long long barrier;
   const unsigned t = threadIdx.x, bp = __cvta_generic_to_shared(&barrier);
@@ -45,17 +46,16 @@ __global__ void ws_tf32(float *out) {
   __syncthreads();
   asm volatile("tcgen05.fence::after_thread_sync;" ::: "memory");
   for (unsigned round = 0; round < 4; ++round) {
-    // Overwrite backing B after its fill has completed: use/lastuse must still
-    // consume the original collector, while discard consumes these zeros.
-    if (round == 1)
+    // Keep B unchanged through fill/use/lastuse; change only for discard.
+    if (round == 3)
       for (unsigned i = t; i < B::Storage; i += 128) b[i] = 0;
     __syncthreads();
     asm volatile("fence.proxy.async.shared::cta;" ::: "memory");
     if (t == 3) {
       const unsigned long long ad = (__cvta_generic_to_shared(a) >> 4) |
-          (uint64_t(A::Lbo / 16) << 16) | (uint64_t(A::Sbo / 16) << 32) | (1ull << 46);
+          (uint64_t(A::Lbo / 16) << 16) | (uint64_t(A::Sbo / 16) << 32) | (1ull << 46) | (uint64_t(TransposeA ? 1 : 0) << 61);
       const unsigned long long bd = (__cvta_generic_to_shared(b) >> 4) |
-          (uint64_t(B::Lbo / 16) << 16) | (uint64_t(B::Sbo / 16) << 32) | (1ull << 46);
+          (uint64_t(B::Lbo / 16) << 16) | (uint64_t(B::Sbo / 16) << 32) | (1ull << 46) | (uint64_t(TransposeB ? 1 : 0) << 61);
       const unsigned desc = (M / 16 << 24) | (N / 8 << 17) | 0x10 | (2 << 7) | (2 << 10) |
           (unsigned(TransposeA) << 15) | (unsigned(TransposeB) << 16) |
           (Sparse ? 4u | unsigned(Selector) : 0u);

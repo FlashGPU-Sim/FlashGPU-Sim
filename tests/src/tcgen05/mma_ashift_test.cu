@@ -242,7 +242,8 @@ TEST(Tcgen05AShift, LastuseAndSparseDatatypes) {
   check<0, 1, 128, false, true>();
   check<1, 2, 256, true, true>();
   check<2, 1, 128, true, true>();
-  check<3, 2, 128, true, true>();
+  // B200 Layout C (sparse M128/CTA2) traps with ashift. M256 is measured.
+  check<3, 2, 256, true, true>();
   check<4, 1, 128, true>();
 }
 }  // namespace

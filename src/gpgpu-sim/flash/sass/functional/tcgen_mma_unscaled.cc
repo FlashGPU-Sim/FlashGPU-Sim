@@ -43,7 +43,10 @@ static step_result dense_unscaled_mma(
       : tf32    ? tcgen05_decode_tf32_mma_descriptor(idesc, group)
                 : tcgen05_decode_fp8_mma_descriptor(idesc, group);
   const auto m = desc.m, n = desc.n, local_m = m / group;
-  if (ashift && !tcgen05_ashift_supported(m, tmem_a, ws, false, a_control))
+  if (!tcgen05_mma_transpose_shape_supported(desc, group, sizeof(T)))
+    return unsupported(inst, "invalid transposed byte MMA N extent");
+  if (ashift &&
+      !tcgen05_ashift_supported(m, tmem_a, ws, false, a_control, group, sparse))
     return unsupported(inst, "invalid fused A shift operands or collector");
   // PTX Layout C: sparse M128/CTA2 uses half of each datapath,
   // whereas dense M128/CTA2 folds the N halves (Layout B).

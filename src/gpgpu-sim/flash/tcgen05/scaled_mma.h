@@ -42,6 +42,8 @@ bool tcgen05_gather_scaled(const tcgen05_shared_descriptor_t &sd, unsigned rows,
                            bool compact, std::vector<uint8_t> &values,
                            Read read, bool transpose = false) {
   assert(group && rows % group == 0);
+  if (!tcgen05_mma_shared_type_supported(sd, 1, transpose))
+    return false;
   values.resize(rows * k);
   for (unsigned rank = 0; rank < group; ++rank)
     if (!tcgen05_gather_mixed_partition(sd, rows / group, k,
@@ -62,6 +64,70 @@ inline std::vector<uint32_t> tcgen05_scaled_compute(
                  : tcgen05_mma_mxf8f6f4_compute_words(desc, a, b, sa, sb, input,
                                                       accumulate);
 }
+
+// B200 native address-tag probes: each output-row CTA reads its own SFB
+// image. Dense M128/CTA2 folds N into two datapath groups; with the required
+// replicated scale partitions both groups read the same N/2 prefix.
+// This models replicated 32-lane partitions, not arbitrary unequal replicas.
+template <typename Read>
+std::vector<std::vector<uint8_t>>
+tcgen05_read_b_scales(const tcgen05_mma_descriptor_t &desc, unsigned group,
+                      Read read) {
+  assert(group == 1 || group == 2);
+  const bool folded = group == 2 && desc.m == 128 && !desc.sparse;
+  const unsigned rows = folded ? desc.n / 2 : desc.n;
+  const unsigned blocks = desc.k / tcgen05_scale_k_span(desc);
+  std::vector<std::vector<uint8_t>> images;
+  for (unsigned rank = 0; rank < group; ++rank) {
+    auto values = read(rank, rows, blocks, desc.b_scale_factor_id);
+    assert(values.size() == rows * blocks);
+    if (folded) {
+      const auto prefix = values;
+      values.insert(values.end(), prefix.begin(), prefix.end());
+    }
+    images.push_back(std::move(values));
+  }
+  return images;
+}
+
+inline std::vector<uint32_t> tcgen05_scaled_cta_compute(
+    const tcgen05_mma_descriptor_t &desc, bool compact,
+    const std::vector<uint8_t> &a, const std::vector<uint8_t> &b,
+    const std::vector<uint8_t> &sa, const std::vector<std::vector<uint8_t>> &sb,
+    const std::vector<uint32_t> &input, bool accumulate) {
+  assert(sb.size() == 1 || sb.size() == 2);
+  // Usual replicated scales retain the original compute path and cost.
+  if (sb.size() == 1 || sb[0] == sb[1])
+    return tcgen05_scaled_compute(desc, compact, a, b, sa, sb[0], input,
+                                  accumulate);
+  const unsigned local_m = desc.m / sb.size();
+  const unsigned blocks = desc.k / tcgen05_scale_k_span(desc);
+  std::vector<uint32_t> output;
+  output.reserve(desc.m * desc.n);
+  for (unsigned rank = 0; rank < sb.size(); ++rank) {
+    auto part_desc = desc;
+    part_desc.m = local_m;
+    std::vector<uint8_t> part_a(local_m * desc.k);
+    for (unsigned row = 0; row < local_m; ++row)
+      for (unsigned k = 0; k < desc.k; ++k)
+        part_a[desc.transpose_a ? k * local_m + row : row * desc.k + k] =
+            a[desc.transpose_a ? k * desc.m + rank * local_m + row
+                               : (rank * local_m + row) * desc.k + k];
+    const auto first_scale = sa.begin() + rank * local_m * blocks;
+    const std::vector<uint8_t> part_sa(first_scale,
+                                       first_scale + local_m * blocks);
+    std::vector<uint32_t> part_input;
+    if (accumulate) {
+      const auto first = input.begin() + rank * local_m * desc.n;
+      part_input.assign(first, first + local_m * desc.n);
+    }
+    const auto part =
+        tcgen05_scaled_compute(part_desc, compact, part_a, b, part_sa, sb[rank],
+                               part_input, accumulate);
+    output.insert(output.end(), part.begin(), part.end());
+  }
+  return output;
+}
 // Compact FP4 packs two raw nibbles per byte. Mixed K32 instead uses
 // byte containers (FP4 in bits 5:2), as does ordinary small-float MMA.
 inline std::vector<uint8_t>
@@ -78,19 +144,22 @@ inline std::vector<uint32_t> tcgen05_scaled_tmem_compute(
     const tcgen05_mma_descriptor_t &desc, bool compact,
     const std::vector<std::vector<uint8_t>> &physical,
     const std::vector<uint8_t> &b, const std::vector<uint8_t> &sa,
-    const std::vector<uint8_t> &sb, const std::vector<uint32_t> &input,
-    bool accumulate, bool folded) {
+    const std::vector<std::vector<uint8_t>> &sb,
+    const std::vector<uint32_t> &input, bool accumulate, bool folded) {
   const unsigned blocks = desc.k / tcgen05_scale_k_span(desc);
-  assert(sb.size() == desc.n * blocks);
+  assert(sb.size() == physical.size());
   return tcgen05_mma_from_tmem(
       desc, physical, b, input, accumulate, folded, 0,
       [&](const auto &d, const auto &a, const auto &part_b,
           const auto &part_input, bool add, unsigned first_column) {
-        const std::vector<uint8_t> part_sb(sb.begin() + first_column * blocks,
-                                           sb.begin() +
-                                               (first_column + d.n) * blocks);
-        return tcgen05_scaled_compute(d, compact, a, part_b, sa, part_sb,
-                                      part_input, add);
+        std::vector<std::vector<uint8_t>> part_sb;
+        for (const auto &image : sb) {
+          assert(image.size() == desc.n * blocks);
+          part_sb.emplace_back(image.begin() + first_column * blocks,
+                               image.begin() + (first_column + d.n) * blocks);
+        }
+        return tcgen05_scaled_cta_compute(d, compact, a, part_b, sa, part_sb,
+                                          part_input, add);
       });
 }
 } // namespace flash_gpgpu_sim

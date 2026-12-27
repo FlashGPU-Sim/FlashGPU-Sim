@@ -511,16 +511,16 @@ TEST(Tcgen05Mma, SwizzledNonPeriodAlignedStart) {
   check_dense<1, 128, 16, false, false,
               kSwizzle64 | kTransposeA | kTransposeB | kShiftBase>();
 }
-TEST(Tcgen05Mma, MnMajor128BWith32BAtoms) {
+TEST(Tcgen05Mma, MnMajor128BWith16BAtoms) {
   check_dense<0, 64, 16, false, false,
-              kSwizzle128Atom32 | kTransposeA | kTransposeB>();
+              kSwizzle128 | kTransposeA | kTransposeB>();
   check_dense<1, 128, 16, false, false,
-              kSwizzle128Atom32 | kTransposeA | kTransposeB | kShiftBase>();
+              kSwizzle128 | kTransposeA | kTransposeB | kShiftBase>();
 }
 TEST(Tcgen05Mma, SwizzledTmemAAndWs) {
   check_dense<0, 128, 16, false, true, kSwizzle128>();
   check_dense<1, 64, 64, true, false, kSwizzle64>();
-  check_dense<0, 64, 64, true, true, kSwizzle128Atom32 | kTransposeB>();
+  check_dense<0, 64, 64, true, true, kSwizzle128 | kTransposeB>();
 }
 }  // namespace
 
@@ -531,14 +531,14 @@ TEST(Tcgen05Mma, Fp8SmallShapesAndHalfAccumulator) {
 }
 TEST(Tcgen05Mma, Fp8TransposeLayouts) {
   check_dense<2, 128, 16, false, false, kTransposeA>();
-  check_dense<3, 64, 24, false, false, kTransposeB>();
+  check_dense<3, 64, 32, false, false, kTransposeB>();
   check_dense<2, 128, 16, false, true, kTransposeB | kSwizzle64>();
 }
 template <unsigned Kind>
 void check_packed_forms() {
   check_dense<Kind, 64, 8>();
   check_dense<Kind, 128, 16, false, true>();
-  check_dense<Kind, 64, 24, false, false, kTransposeA | kTransposeB>();
+  check_dense<Kind, 64, 32, false, false, kTransposeA | kTransposeB>();
   check_dense<Kind, 128, 16, false, true,
               kTransposeB | kSwizzle64 | kHalfOutput>();
 }
@@ -570,7 +570,7 @@ TEST(Tcgen05SparseByteMma, Float8SharedAndTmem) {
   check_dense<3, 128, 16, false, true, kTransposeB, false, true>();
 }
 TEST(Tcgen05SparseByteMma, Float8TransposeAndHalfOutput) {
-  check_dense<2, 64, 24, false, false, kTransposeA | kTransposeB | kHalfOutput, false, true>();
+  check_dense<2, 64, 32, false, false, kTransposeA | kTransposeB | kHalfOutput, false, true>();
   check_dense<3, 64, 16, false, true, kUpperDatapaths | kSwizzle64, false, true>();
 }
 TEST(Tcgen05SparseByteMma, PackedSmallFloatSharedAndTmem) {
@@ -656,8 +656,8 @@ TEST(Tcgen05Mma, DescriptorPatternPhasesAndInteriorSubtiles) {
   check_dense<0,128,16,false,false,kSwizzle32 | Phases>();
   check_dense<1,64,16,false,false,kSwizzle64 | Phases | kShiftBase>();
   check_dense<0,128,16,false,false,kSwizzle128 | (7u<<16) | (5u<<19)>();
-  check_dense<1,128,16,false,false,kSwizzle128Atom32 | Phases | kTransposeA | kTransposeB>();
-  check_dense<0,64,16,false,false,kSwizzle128Atom32 | Phases | kTransposeA | kTransposeB | kShiftBase>();
+  check_dense<1,128,16,false,false,kSwizzle128 | Phases | kTransposeA | kTransposeB>();
+  check_dense<0,64,16,false,false,kSwizzle128 | Phases | kTransposeA | kTransposeB | kShiftBase>();
   check_dense<2,128,16,false,false,kSwizzle64 | Phases>();
   check_dense<4,128,16,false,false,kSwizzle32 | Phases>();
   check_dense<6,128,16,false,false,kSwizzle128 | Phases | kTransposeA | kTransposeB,true>();
