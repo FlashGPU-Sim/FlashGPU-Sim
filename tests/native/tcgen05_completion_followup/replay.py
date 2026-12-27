@@ -36,6 +36,7 @@ def main():
     plan = json.loads((package / "plan.json").read_text())
     # The same TMEM specialization at 64/256 is one device-image smoke gate.
     plan = [c for c in plan if (not a.families or c["family"] in a.families)
+            and (a.full_counts or not c.get("smoke_skip", False))
             and (not a.case_ids or c["id"] in a.case_ids)
             and (not a.tmem_modes or c["family"] != "tmem" or c["dimensions"]["mode"] in a.tmem_modes)
             and (a.full_counts or c["family"] != "tmem" or c["iterations"] == 256)]

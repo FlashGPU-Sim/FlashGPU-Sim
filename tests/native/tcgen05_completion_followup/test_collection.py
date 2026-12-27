@@ -75,6 +75,18 @@ class CollectionTest(unittest.TestCase):
             self.assertEqual(result["cases"][2]["ncu"]["returncode"], 0)
             self.assertTrue((out / "SHA256SUMS").exists())
 
+    def test_control_checks_work_not_just_errors_field(self):
+        with tempfile.TemporaryDirectory() as t:
+            work = Path(t); log = work / "run.log"
+            case = dict(schema="control", case=0, iterations=4, samples=1,
+                        dimensions=dict(mode=1, gap=0))
+            log.write_text("0,4,1,0,0,100,0,4,4664\n")
+            self.assertTrue(self.validate(case, log, work)["passed"])
+            for text in ("0,4,1,0,0,100,0,0,4664\n",  # Queries eliminated.
+                         "0,4,1,0,0,100,0,4,4660\n"):  # Work eliminated.
+                log.write_text(text)
+                self.assertFalse(self.validate(case, log, work)["passed"])
+
 
 if __name__ == "__main__":
     if len(sys.argv) > 1 and not sys.argv[1].startswith("-"):
