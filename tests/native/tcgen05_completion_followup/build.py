@@ -12,6 +12,7 @@ import json
 from pathlib import Path
 import shutil
 import subprocess
+import sys
 
 from generate_tmem import generate
 
@@ -124,8 +125,17 @@ def main():
     (out / "provenance.json").write_text(json.dumps(dict(source_head=source_head, binaries=provenance,
         native_measured=False, note="Same native/replay SASS. YIELD NOP image must never be replayed through embedded PTX."), indent=2) + "\n")
     shutil.copy2(src / "README.md", out / "README.md")
-    (out / "SHA256SUMS").write_text("".join(hashlib.sha256(f.read_bytes()).hexdigest() + "  " + str(f.relative_to(out)) + "\n"
-        for f in sorted(out.rglob("*")) if f.is_file() and f.name != "SHA256SUMS"))
+    def seal():
+        (out / "SHA256SUMS").write_text("".join(hashlib.sha256(f.read_bytes()).hexdigest() + "  " + str(f.relative_to(out)) + "\n"
+            for f in sorted(out.rglob("*")) if f.is_file() and f.name != "SHA256SUMS"))
+    seal()
+    try:
+        subprocess.run([sys.executable, str(src / "audit.py"), str(out), str(out / "work-audit.json")], check=True)
+    except subprocess.CalledProcessError:
+        # A partial build must not pass the native collector's package gate.
+        (out / "SHA256SUMS").rename(out / "BUILD-FAILED-SHA256SUMS")
+        raise
+    seal()
     print(json.dumps(dict(directory=str(out), cases=len(plan), ncu_full=sum(c["ncu"] for c in plan))))
 
 
