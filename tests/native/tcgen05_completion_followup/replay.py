@@ -43,10 +43,16 @@ def main():
         (aliases / name).symlink_to(library)
     # Freeze the decoder and base config, not paths into a changing worktree.
     decoder = out / "decoder"
-    shutil.copytree(root / "src/gpgpu-sim/flash/sass/tools", decoder,
+    decoder_source = package / "replay-decoder"
+    if not decoder_source.is_dir():
+        decoder_source = root / "src/gpgpu-sim/flash/sass/tools"
+    shutil.copytree(decoder_source, decoder,
                     ignore=shutil.ignore_patterns("__pycache__"))
     config = out / "config"
-    shutil.copytree(root / "configs/SM100_B200", config)
+    config_source = package / "replay-config"
+    if not config_source.is_dir():
+        config_source = root / "configs/SM100_B200"
+    shutil.copytree(config_source, config)
     report = dict(status="RUNNING", started=stamp(), planned=len(jobs), workers=a.workers,
                   threads_per_job=4, runtime_sha256=digest(library), runtime=str(library),
                   package_manifest_sha256=digest(package / "SHA256SUMS"), runs=[],
