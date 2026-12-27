@@ -45,8 +45,11 @@ class CollectionTest(unittest.TestCase):
                 path.write_text("#!/usr/bin/env python3\n" + source)
                 path.chmod(0o755)
             executable(tools / "nvidia-smi", "print('NVIDIA B200')\n")
-            executable(tools / "ncu", "print('fake NCU: deliberately produces no report')\n")
-            executable(root / "probe", "import sys\n"
+            executable(tools / "ncu", "import os, sys\n"
+                       "assert '--export' not in sys.argv or 'CUDA_DISABLE_PTX_JIT' not in os.environ\n"
+                       "print('fake NCU: deliberately produces no report')\n")
+            executable(root / "probe", "import os, sys\n"
+                       "assert os.environ.get('CUDA_DISABLE_PTX_JIT') == '1'\n"
                        "print('0,64,1,0,0,100,0')\n"
                        "raise SystemExit(2 if sys.argv[1]=='bad' else 0)\n")
             plan = [dict(id=name, family="tmem", binary="probe", args=[arg], env={}, schema="tmem",
@@ -69,6 +72,7 @@ class CollectionTest(unittest.TestCase):
             result = json.loads((out / "report.json").read_text())
             self.assertEqual([c["status"] for c in result["cases"]],
                              ["NATIVE_FAILED", "COLLECTED_REVIEW_REQUIRED", "PROFILE_INCOMPLETE"])
+            self.assertEqual(result["cases"][2]["ncu"]["returncode"], 0)
             self.assertTrue((out / "SHA256SUMS").exists())
 
 

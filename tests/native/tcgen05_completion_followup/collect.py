@@ -69,6 +69,10 @@ def main():
                 sample = work / "ncu"
                 sample.mkdir(); (sample / "raw").mkdir()
                 ce = dict(env, **case["env"], TCGEN05_RAW_DIR=str(sample / "raw"))
+                # NCU 2025.3.1 needs JIT for its profiling support on B200.
+                # Disabling it makes kernel preparation fail even when the
+                # same native cubin runs correctly without the profiler.
+                ce.pop("CUDA_DISABLE_PTX_JIT", None)
                 cmd, _ = command(case, root, sample)
                 entry["ncu"] = run([ncu, "--set", "full", "--clock-control", "base", "--cache-control", "all",
                     "--export", str(sample / "full"), *cmd], sample / "run.log", ce, 900)
