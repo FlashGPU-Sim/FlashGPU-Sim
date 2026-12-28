@@ -1,5 +1,8 @@
 # SM100 ISA follow-up: native qualification boundary
 
+Current cross-cutting audit: [December 28 strict review](blackwell-strict-review-20261228.md).
+The dated results below retain their original version boundaries.
+
 This tracks implementation and native qualification for the December 26 PR71 audit.
 It is not a claim that every descriptor cross-product has been measured on
 hardware. The authoritative experimental status and frozen evidence paths live

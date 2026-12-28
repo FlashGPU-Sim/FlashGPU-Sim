@@ -1,5 +1,8 @@
 # Blackwell integration review — 2026-12-25
 
+Current cross-cutting audit: [December 28 strict review](blackwell-strict-review-20261228.md).
+The dated results below retain their original version boundaries.
+
 This is the current review entry point for public **draft PR #71** on
 `feature/blackwell-timing-qualification`. Owner documents retain their historical
 extraction checkpoints; their old acceptance counts and private-branch status

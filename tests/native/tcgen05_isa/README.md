@@ -7,11 +7,13 @@ PTX, cubin and SASS hashes, native instruction text and expected rejections.
 must not be launched**: they do not allocate TMEM or initialize operands.
 
 Runnable numerical fixtures live in `tests/src/tcgen05/` and are checked by
-`tests/ci/check_{mma,pair}_dual.py` using the same executable for PTX and SASS.
-This directory is preparation tooling, not a completed B200 collection bundle.
-The final bundle must link native/simulator executables from identical device
-objects, verify the extracted SASS, include numerical and timing/competition
-fixtures, and retain full NCU reports and version/hash manifests.
+`tests/ci/check_{mma,pair}_dual.py` using the same executable for PTX and SASS. This
+directory contains repeatable preparation and collection tooling. Native collections
+have since completed; see [the qualification
+record](../../../docs/features/blackwell-isa-native-readiness.md) and the workspace
+`runs/CURRENT.json` for versioned results. A new bundle must link native/simulator
+executables from identical device objects, verify the extracted SASS, include numerical
+and timing/competition fixtures, and retain full NCU reports and version/hash manifests.
 
 The inventory accepts ordinary and sparse forms, shared/TMEM A, one/two CTAs,
 FP16/BF16/TF32/small-float/integer kinds, block-scaled formats, WS and A collector
@@ -42,19 +44,21 @@ layout; those are explicitly excluded even if the generic opcode compiles.
 The new block16 forms have no measured recurrence profile and must not use
 the existing block32 calibration as evidence of timing accuracy.
 
-`Tcgen05SparseByteMma.*` covers SM100 ordinary K64 sparse I8 and
-f8f6f4, including nonuniform 2:4 indices, shared/TMEM A, half-datapath/full CTA2,
-transpose, packed FP6/FP4, output masks and integer saturation. Both frontends
-use the common expansion and MMA backends. Sparse work counts actual nonzero
-multiply-adds, with the logical K retained in metadata; no dense recurrence
-profile is substituted. Block-scaled and WS sparse forms are not covered by this suite. Native correctness and timing remain to be measured.
+`Tcgen05SparseByteMma.*` covers SM100 ordinary K64 sparse I8 and f8f6f4, including
+nonuniform 2:4 indices, shared/TMEM A, half-datapath/full CTA2, transpose, packed
+FP6/FP4, output masks and integer saturation. Both frontends use the common expansion
+and MMA backends. Sparse work counts actual nonzero multiply-adds, with the logical K
+retained in metadata; no dense recurrence profile is substituted. Block-scaled and WS
+sparse forms use separate suites. Native results and timing limitations are recorded in
+the qualification record; this suite description does not imply that every descriptor
+combination is qualified.
 
 `Tcgen05SparseHalfMma.*` additionally exercises F16/BF16 K32 and TF32 K16,
 both selectors and datapath alignments, shared/TMEM A, single/paired CTA,
 transpose, F16 output and scale-input-d. These metadata layouts exchange a row
 bit with the upper K half; they do not use the byte-format row layout. The
 same generic expansion feeds the existing half/TF32 arithmetic backends.
-This is simulator qualification and compiler acceptance, not B200 measurement.
+The fixture coverage is distinct from the versioned native measurement record.
 
 `Tcgen05SparseScaledMma.*` covers mixed K64 and compact K128 sparse forms,
 including FP4 v0 pair sparsity, single/paired CTA, shared/TMEM A, block16/block32,
@@ -69,27 +73,29 @@ with the same0/16 alignment in A, D and metadata. Tests cover both alignments;
 the old folded model fails the corrected numerical oracle.
 
 The WS-type follow-up adds `Tcgen05WsTypes.*` (8 tests / 29 launches). These
-include nonzero issuing-lane TF32 collectors whose B storage changes after
-fill, sparse metadata and integer saturation. Native correctness is pending;
-local PTX/SASS numerical passes do not constitute timing calibration.
+include nonzero issuing-lane TF32 collectors, sparse metadata and integer
+saturation. B storage remains stable through fill/use/lastuse: collector reuse
+is opportunistic, so overwriting the backing storage cannot test guaranteed
+retention. Local numerical passes alone do not constitute timing calibration.
 
-`compile_forms.py OUTPUT --subset a-collector` separately inventories 192
-SM100 A-collector/fused-shift forms and five expected rejections. The runnable
+`compile_forms.py OUTPUT --subset a-collector` separately inventories 192 SM100
+A-collector/fused-shift forms and five expected rejections. The runnable
 `Tcgen05ACollector.*` matrix uses 31 launches to test shared/TMEM A, dense/sparse,
-CTA1/2, transpose and unscaled/block-scaled datatypes. It overwrites A after
-fill and independently changes B, sparse indices and SFA, rather than testing
-only a same-input fill/use chain. A and WS B use one common typed bank backend;
-per-thread and per-CTA lifetimes are covered by backend tests.
+CTA1/2, transpose and unscaled/block-scaled datatypes. A, sparse metadata and SFA remain
+stable through fill/use/lastuse, while the independent B operand can change. Earlier
+overwrite fixtures were invalidated by native qualification. A and WS B use one common
+typed bank backend; per-thread and per-CTA lifetimes are covered by backend tests.
 
-`Tcgen05AShift.*` adds ten native probes for fused shift, including lastuse,
-paired CTAs and sparse datatypes. Each checks original MMA output, every shifted
-A word (including the four 32-row boundaries), and a subsequent MMA. The fused
-implementation provisionally uses the retained standalone SHIFT row movement;
-this is **not** a native qualification of fused ordering or boundaries. A/D
+`Tcgen05AShift.*` adds ten native probes for fused shift, including lastuse, paired CTAs
+and sparse datatypes. Each checks original MMA output, every shifted A word (including
+the four 32-row boundaries), and a subsequent MMA. The fused implementation uses the
+native-corrected standalone SHIFT row movement. Sparse M128/CTA2 fused shift is
+explicitly rejected after a native trap; the positive paired fixture uses M256. A/D
 aliasing is not covered. A reuse and fused shift have explicit timing metadata;
-reuse/shift do not select a measured recurrence profile and no new delay was
-fitted. Fill retains the normal operand-read path as a timing approximation,
-not a measured fill-specific profile. B200 measurements of the new forms are still required.
+reuse/shift do not select a measured recurrence profile and no new delay was fitted.
+Fill retains the normal operand-read path as a timing approximation, not a measured
+fill-specific profile. See the qualification record for measured cases and remaining
+timing limits.
 
 `build_correctness.sh` includes the full architecture manifest, including the
 74-form TMEM LD/ST matrix and the 39-launch CP format/layout matrix. Critical

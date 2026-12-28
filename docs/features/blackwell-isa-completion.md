@@ -1,5 +1,8 @@
 # Blackwell TCGen05 ISA completion follow-up
 
+Current cross-cutting audit: [December 28 strict review](blackwell-strict-review-20261228.md).
+The dated results below retain their original version boundaries.
+
 This is an incremental follow-up to the resource and synchronization work.
 It does not claim full Blackwell ISA coverage or new hardware calibration.
 Rubin-only forms remain outside this change.
