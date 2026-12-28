@@ -572,3 +572,19 @@ TEST(Tcgen05TimingTest, RemoteShiftCommitWaitsForIssuerAndKeepsOneTarget) {
   EXPECT_EQ(events[0].hw_cta_id, 2u);
   EXPECT_EQ(events[0].mbarrier_addr, 0x180u);
 }
+
+TEST(Tcgen05TimingTest, IntegerKindUsesExplicitFallbackNotAdjacentConfig) {
+  // I8 has no calibrated throughput override in the five-field public option.
+  // Nonzero adjacent owner fields must never be interpreted as its rate.
+  for (unsigned recurrence : {0u, 7u, 19u}) {
+    auto cfg = config();
+    cfg.mma_precision_timing = true;
+    cfg.owner_recurrence[0] = recurrence;
+    tcgen05_unit_t unit(cfg);
+    auto op = mma(512);
+    op.mma.kind = tcgen05_mma_kind::i8;
+    unit.enqueue_thread_op(thread_stream(), op, 0);
+    unit.commit(thread_stream(), 0x40);
+    EXPECT_EQ(completion(unit), 35u);  // 512/16 compute + 3 visibility tail
+  }
+}

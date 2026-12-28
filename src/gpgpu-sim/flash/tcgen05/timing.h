@@ -44,7 +44,9 @@ struct tcgen05_timing_config_t {
   unsigned async_queue_depth = 0;
   bool mma_precision_timing = false;
   bool b200_recurrence = false;
-  unsigned mma_rates[5] = {}; // zero inherits the legacy FP16 rate
+  // Keep storage in step with the metadata kinds, including uncalibrated I8.
+  // Zero inherits the legacy FP16 rate; it is not a measured I8 throughput.
+  unsigned mma_rates[static_cast<unsigned>(tcgen05_mma_kind::count)] = {};
   unsigned owner_recurrence[2] = {};
   unsigned owner_startup[2] = {};
   unsigned owner_issue_interval = 0;

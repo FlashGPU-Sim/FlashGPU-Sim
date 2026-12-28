@@ -611,6 +611,8 @@ tcgen05_timing_config(const shader_core_config *config) {
   result.async_queue_depth = config->gpgpu_tcgen05_async_queue_depth;
   result.mma_precision_timing = config->gpgpu_tcgen05_precision_timing;
   result.b200_recurrence = config->gpgpu_tcgen05_recurrence_b200;
+  // Preserve the five-field configuration syntax. I8 has no measured rate
+  // override yet and retains the zero-initialized legacy fallback.
   std::copy(config->tcgen05_mma_rates, config->tcgen05_mma_rates + 5,
             result.mma_rates);
   std::copy(config->tcgen05_owner_recurrence,

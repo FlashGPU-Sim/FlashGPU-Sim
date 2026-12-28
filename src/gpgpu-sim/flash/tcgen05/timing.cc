@@ -157,7 +157,9 @@ tcgen05_unit_t::schedule_mma(const tcgen05_thread_stream_key_t &stream,
                              tcgen05_unit_t *peer,
                              const std::function<uint64_t(uint64_t)> &feed) {
   assert(op.work && (stream.cta_group == 1 || peer));
-  unsigned rate = m_config.mma_rates[unsigned(op.mma.kind)];
+  const auto kind = static_cast<unsigned>(op.mma.kind);
+  assert(kind < static_cast<unsigned>(tcgen05_mma_kind::count));
+  unsigned rate = m_config.mma_rates[kind];
   if (!rate)
     rate = m_config.mma_f16_flops_per_cycle;
   const uint64_t capacity = uint64_t(rate) * stream.cta_group;
