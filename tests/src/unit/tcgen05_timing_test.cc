@@ -489,6 +489,35 @@ TEST(Tcgen05TimingTest, TmemStoreServiceAndCompletionArePartitionLocal) {
   EXPECT_EQ(events[0].warp_id, 0u);
 }
 
+TEST(Tcgen05TimingTest, TmemFrontendCadenceDoesNotChangeRetirementOrOtherPartitions) {
+  tcgen05_unit_t unit(config());
+  auto op = memory_op(TCGEN05_TIMING_ST, 12, 12);
+  op.partitioned_mem = true;
+  op.frontend_initiation_interval = 16;
+  auto first = warp_stream(0, 0);
+  unit.enqueue_warp_mem_op(first, op, 100, 1);
+  EXPECT_FALSE(unit.can_enqueue(TCGEN05_TIMING_ST, 115, 0));
+  EXPECT_TRUE(unit.can_enqueue(TCGEN05_TIMING_ST, 116, 0));
+  EXPECT_TRUE(unit.can_enqueue(TCGEN05_TIMING_ST, 101, 1));
+  EXPECT_TRUE(unit.can_enqueue(TCGEN05_TIMING_LD, 101, 0));
+  EXPECT_FALSE(unit.wait_st(first));
+  unit.complete_warp_mem_op(1, 112);
+  unit.cycle(112);
+  const auto events = unit.take_completion_events();
+  ASSERT_EQ(events.size(), 1u);
+  EXPECT_EQ(events[0].kind, tcgen05_completion_event_t::RELEASE_ST_WAIT);
+  // A retired transfer may release its waiter while the launch reservation
+  // remains occupied. Conversely cadence expiry alone must not retire work.
+  EXPECT_FALSE(unit.can_enqueue(TCGEN05_TIMING_ST, 112, 0));
+  unit.enqueue_warp_mem_op(first, op, 116, 2);
+  EXPECT_FALSE(unit.wait_st(first));
+  unit.cycle(132);
+  EXPECT_TRUE(unit.take_completion_events().empty());
+  unit.complete_warp_mem_op(2, 140);
+  unit.cycle(140);
+  ASSERT_EQ(unit.take_completion_events().size(), 1u);
+}
+
 TEST(Tcgen05TimingTest, TmaLandingSharesWriteHalfButNotLsuReadPort) {
   tc_shared_calendar_t landing;
   const auto span = shared_bandwidth_t::split(128 * 1024 - 64, 256, 128 * 1024);

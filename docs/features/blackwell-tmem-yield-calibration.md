@@ -10,8 +10,9 @@ entry `pr71_blackwell_isa_completion_20261226.timing_calibration_20261227`.
 
 `-gpgpu_tmem_b200_extended_timing 1` applies SMSP-local pipeline service to
 packed 32x32b, packed 16x64b/128b/256b, and packed/unpacked 16x32bx2 transfers
-with at most 32 register words per lane. Ordinary 32x32b and unqualified wider
-forms retain their previous timing. The new geometry metadata is ISA-neutral:
+with at most 32 register words per lane. At this original qualification point, ordinary 32x32b and unqualified wider
+forms retained their previous timing. The [2026-12-28 follow-up](blackwell-control-store-calibration.md)
+separates the ordinary store scheduler cadence from execution latency. The new geometry metadata is ISA-neutral:
 the native adapter records the shape and packing, PTX decodes the same shape,
 and `tcgen05/transfer_timing.h` supplies the shared policy. Native 16x32bx2
 expands into two half-warp operations; PTX pays their combined service.
@@ -81,7 +82,7 @@ increasing the independently measured YIELD deadline.
 
 Functional pass and timing accuracy are separate. PTX and SASS share backend
 service but have different instruction streams, and their whole-loop errors are
-reported separately. The ordinary 32x32b x32 store burst retains its prior
-approximately 20.7% fast error; extending new shapes does not qualify it. CP
+reported separately. At this original qualification point, the ordinary 32x32b x32 store burst retained
+its prior approximately 20.7% fast error (see the dated follow-up above); extending new shapes does not qualify it. CP
 128x128b, CTA2 completion, unequal scale subpartitions and the previously deferred
 ASHIFT cases are not fixed by this change. No Rubin functionality is included.

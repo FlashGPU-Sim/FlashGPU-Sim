@@ -220,11 +220,13 @@ tcgen05_unit_t::enqueue_warp_mem_op(const tcgen05_warp_stream_key_t &stream,
                                    ? std::numeric_limits<uint64_t>::max()
                                    : cycle + op.completion_latency;
   pending.completion_cycle = pending.backend_done_cycle;
+  const unsigned issue_interval = op.frontend_initiation_interval
+                                      ? op.frontend_initiation_interval
+                                      : op.initiation_interval;
   if (op.partitioned_mem)
-    m_mem_next_issue[{op.kind, stream.partition}] =
-        cycle + op.initiation_interval;
+    m_mem_next_issue[{op.kind, stream.partition}] = cycle + issue_interval;
   else
-    m_next_issue_cycle[op.kind] = cycle + op.initiation_interval;
+    m_next_issue_cycle[op.kind] = cycle + issue_interval;
   m_pending_ops.push_back(pending);
   ++m_stats.issued[op.kind];
   m_stats.max_queue_occupancy =

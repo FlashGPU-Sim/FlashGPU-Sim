@@ -795,6 +795,12 @@ tcgen05_op_t tcgen05_timing_op(const warp_inst_t *inst,
         op.initiation_interval =
             words >= 16 ? words / 2 - 4 : std::max(1u, words / 2);
         op.completion_latency = std::max(6u, op.initiation_interval);
+        // The four operand-collection cycles above are not a discount on
+        // sustained service. B200 native x8/x16/x32 bursts require 4/8/16
+        // scheduler cycles per transfer (2026-12-28). Keep isolated completion
+        // timing separate; wider forms retain their unqualified legacy path.
+        if (words <= 32)
+          op.frontend_initiation_interval = std::max(1u, words / 2);
       } else if (shape != info::UNQUALIFIED && shape != info::ROWS32) {
         op.partitioned_mem = true;
         op.initiation_interval = words * (shape == info::ROWS16_256B ? 2 : 1);

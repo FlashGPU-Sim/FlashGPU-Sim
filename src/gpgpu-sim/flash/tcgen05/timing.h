@@ -57,6 +57,10 @@ struct tcgen05_op_t {
   unsigned completion_latency = 1;
   unsigned initiation_interval = 1;
   bool partitioned_mem = false;
+  // Optional scheduler-to-scheduler cadence for streamed TMEM transfers.
+  // Execution latency/interval start after operand collection; zero preserves
+  // the execution interval as the scheduler cadence.
+  unsigned frontend_initiation_interval = 0;
   tcgen05_mma_metadata mma;
 };
 
