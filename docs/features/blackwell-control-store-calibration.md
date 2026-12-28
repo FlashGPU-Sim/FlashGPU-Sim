@@ -25,7 +25,8 @@ backend suspended on both `PHASECHK.TRANS64` and `.TRYWAIT`, deadlocking this
 legal sequence. Plain PHASECHK now queries the common timing barrier manager,
 returns per-lane predicates, and does not register a waiter. Timing results may
 overwrite eager functional completion, including true-to-false corrections.
-Inactive lanes are preserved; blocking TRYWAIT behavior is unchanged.
+Inactive lanes are preserved. This initial change left TRYWAIT unchanged; the
+subsequent bounded-wait correction is documented below.
 
 This is a functional correction, **not** complete query timing calibration.
 The same-binary 344-launch SASS regression passes: 256 launches have identical
@@ -82,9 +83,81 @@ capacity without claiming to fix serial store/wait timing.
   controls. Experimental YIELD102 retains its earlier evidence; production
   remains disabled. Already-completed query controls still have 60–65 cycles
   of residual loop error. Do not charge that residual to CP.
-- Nonblocking CP now exposes additional simulated polling. Native finite
-  TRYWAIT timeout and predicate visibility remain unresolved in SASS; do not
-  call the legacy always-completing wait timing qualified.
+- Nonblocking CP now exposes additional simulated polling. Finite
+  TRYWAIT semantics now use the common backend, but native timeout and predicate
+  visibility timing remain unqualified (see below).
 - The test_wait/try_wait CP8 binaries differ in encoded wait masks as well as
   query opcode. Their timing difference is not an opcode-only ablation.
 - These changes do not constitute a new DeepInfer performance qualification.
+
+## Follow-up: shared bounded-wait semantics
+
+SASS `.TRYWAIT` previously parked until success, whereas PTX uses a bounded
+wait that may return false. Both frontends now use the existing per-lane pending
+wait state, phase notifications, timeout/recheck policy, and predicate writeback
+scheduling. Only final predicate delivery differs by frontend. Plain PHASECHK
+uses the immediate-query policy; inactive lanes remain untouched. Different
+active lanes may query different objects and receive different predicates.
+No new wait or CP timing constants were introduced.
+
+The same local barrier binary deadlocks on the previous SASS runtime in the
+false-query / later-arrive case and passes with the fix. Six SASS semantic
+checks, eight PTX checks, and 94 frontend/projection unit tests pass. Six visible
+PTX kernel cycle records are unchanged. The newly added per-lane guard was
+validated locally, not newly measured on hardware. The immutable native-count
+control matrix also passes all 248 SASS launches.
+
+This fixes semantics, not absolute timing. For example, whole-loop costs are:
+
+| Control (group 1, original SASS) | Native cycles | Sim cycles | Native/sim queries per loop |
+|---|---:|---:|---:|
+| Already-ready query | 225.5 | 161 | 1 / 1 |
+| Empty TC commit, test query | 264 | 204 | 1 / 1 |
+| CP1, test query | 310 | 367 | 1 / 2 |
+| CP8, test query | 650.5 | 832 | 1 / 2 |
+| CP1, bounded TRYWAIT | 310 | 356 | 1 / 1 |
+| CP8, bounded TRYWAIT | 795.5 | 821 | 2 / 1 |
+
+The last row's small cycle error does not establish correct timing: polling
+counts disagree. These runs retain the experimental YIELD102 override; it is
+not the production default. Compared against the immediately preceding runtime,
+selected group-2 loop-control/empty-commit cases retain identical clock windows
+and numerical rows but add 78–80 whole-kernel cycles. Compiler-generated
+TRYWAIT instructions also occur outside the clock window during cluster setup
+and teardown. Whole-kernel changes must not be attributed solely to timed CP.
+
+## Follow-up: store completion trace
+
+The existing opt-in `FGSIM_ISSUE_TRACE_FILE` trace now includes `TMEM_ISSUE`,
+`FU_ISSUE` (TMEM), `TC_WAIT` (ready/pending), and `TC_WAIT_DRAINED`. These are
+observability events, not new timing stages. Twelve traced probes pass numeric
+validation. The four serial-store probes with retained pre-fix traces have
+identical output rows and whole-kernel cycles.
+
+For serial ordinary stores, measured simulator stages are:
+
+| Words/lane | Issue to operand collection | Issue to FU | Issue to retirement | Retirement to next store (inside burst) |
+|---|---:|---:|---:|---:|
+| 8 | 1 | 3 | 11 | 0–1 |
+| 16 | 2 | 3 | 11 | 0–1 |
+| 32 | 3 | 4 | 18 | 0–1 |
+| 64 | 3 | 4 | 34 | 0 |
+
+Wait drain coincides with actual store retirement in these traces. The normal
+ALU retirement of `FENCE.VIEW.ASYNC.T` can occur earlier, but that event does
+not unblock the warp: the asynchronous wait remains active. There is no
+observed early-release correctness bug.
+
+Native depth-four to depth-eight serial-loop differences imply incremental
+chain costs of approximately 15/19/27/43 cycles for x8/x16/x32/x64. The analogous
+simulated increments are 11.25/11.25/18.25/34 cycles. These are complete chain
+costs, including wait and compiler-generated control; they do not separately
+measure a hardware fence or completion latency. In particular, the model's
+x8 and x16 completion costs coincide, unlike the native chains.
+
+A close single-store whole-loop result can mask opposite errors in the loop
+control and store/wait chain. It is therefore not sufficient evidence to lock
+down the execution latency. The trace identifies a too-short completion chain,
+but does not justify assigning its entire residual to a new constant. Store
+and control timing remain open; no additional delay was fitted here. Broader
+DeepInfer acceptance has not been rerun for this follow-up.

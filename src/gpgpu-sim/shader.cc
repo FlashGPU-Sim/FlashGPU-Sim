@@ -2767,6 +2767,9 @@ void shader_core_ctx::issue_warp(register_set &pipe_reg_set,
       stream.partition = sch_id;
       m_tcgen05.enqueue_warp_mem_op(
           stream, op, now, op.partitioned_mem ? (*pipe_reg)->get_uid() : 0);
+      issue_trace_log(this, sch_id, warp_id,
+                      m_warp[warp_id]->get_dynamic_warp_id(), *pipe_reg,
+                      "TMEM_ISSUE", "-");
       if (!next_ptx_inst && !op.partitioned_mem)
         m_warp[warp_id]->instruction_dependency_hold_write_barrier_until(
             **pipe_reg, now + op.completion_latency);
@@ -2933,6 +2936,9 @@ void shader_core_ctx::issue_warp(register_set &pipe_reg_set,
                                   inst_t::tcgen05_static_info_t::WAIT_LD;
       const bool satisfied =
           load ? m_tcgen05.wait_ld(stream) : m_tcgen05.wait_st(stream);
+      issue_trace_log(this, sch_id, warp_id,
+                      m_warp[warp_id]->get_dynamic_warp_id(), *pipe_reg,
+                      "TC_WAIT", satisfied ? "READY" : "PENDING");
       if (!satisfied) m_barriers.wait_tcgen05_warp(warp_id);
     }
   } else if (next_inst->op == MBARRIER_OP) {
@@ -4481,6 +4487,14 @@ void shader_core_ctx::execute() {
                                          it->mbarrier_addr);
       }
     } else {
+      issue_trace_log(
+          this, static_cast<unsigned>(-1), it->warp_id,
+          m_warp[it->warp_id]->get_dynamic_warp_id(), nullptr,
+          "TC_WAIT_DRAINED",
+          it->kind ==
+                  flash_gpgpu_sim::tcgen05_completion_event_t::RELEASE_LD_WAIT
+              ? "LD"
+              : "ST");
       m_barriers.release_tcgen05_warp(it->warp_id);
     }
   }
@@ -5372,6 +5386,10 @@ void tensor_core::issue(register_set &source_reg) {
   warp_inst_t **ready_reg =
       source_reg.get_ready(partition_issue, issue_reg_id);
 
+  if ((*ready_reg)->tcgen05_info.pipeline_tmem_transfer)
+    issue_trace_log(m_core, (*ready_reg)->get_schd_id(),
+                    (*ready_reg)->warp_id(), (*ready_reg)->dynamic_warp_id(),
+                    *ready_reg, "FU_ISSUE", "TMEM");
   (*ready_reg)->op_pipe = TENSOR_CORE__OP;
   m_core->incsfu_stat(m_core->get_config()->warp_size, (*ready_reg)->latency);
   if (issue_queue_enabled_for(**ready_reg)) {
