@@ -588,3 +588,26 @@ TEST(Tcgen05TimingTest, IntegerKindUsesExplicitFallbackNotAdjacentConfig) {
     EXPECT_EQ(completion(unit), 35u);  // 512/16 compute + 3 visibility tail
   }
 }
+
+TEST(Tcgen05TimingTest, CleanupDropsReadyEventsBeforeCtaSlotReuse) {
+  tcgen05_unit_t unit(config());
+  unit.commit(thread_stream(0), 0x100);
+  unit.commit(thread_stream(1), 0x108);
+  unit.enqueue_warp_mem_op(warp_stream(0), memory_op(TCGEN05_TIMING_LD, 2), 0);
+  unit.enqueue_warp_mem_op(warp_stream(1), memory_op(TCGEN05_TIMING_ST, 2), 0);
+  EXPECT_FALSE(unit.wait_ld(warp_stream(0)));
+  EXPECT_FALSE(unit.wait_st(warp_stream(1)));
+  unit.cycle(2);  // Completion events have been emitted but not delivered.
+  unit.cleanup_cta(0);
+  unit.commit(thread_stream(0), 0x200);  // Reused slot: a new generation.
+  auto events = unit.take_completion_events();
+  ASSERT_EQ(events.size(), 3u);
+  EXPECT_EQ(events[0].kind, tcgen05_completion_event_t::MBARRIER_ARRIVAL);
+  EXPECT_EQ(events[0].hw_cta_id, 1u);
+  EXPECT_EQ(events[0].mbarrier_addr, 0x108u);
+  EXPECT_EQ(events[1].kind, tcgen05_completion_event_t::RELEASE_ST_WAIT);
+  EXPECT_EQ(events[1].hw_cta_id, 1u);
+  EXPECT_EQ(events[2].kind, tcgen05_completion_event_t::MBARRIER_ARRIVAL);
+  EXPECT_EQ(events[2].hw_cta_id, 0u);
+  EXPECT_EQ(events[2].mbarrier_addr, 0x200u);
+}
