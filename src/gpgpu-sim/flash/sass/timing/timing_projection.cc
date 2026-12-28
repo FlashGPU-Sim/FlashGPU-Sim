@@ -859,6 +859,7 @@ void classify(const instruction &source, const timing_profile &profile,
       info.operation = inst_t::mbarrier_static_info_t::MBARRIER_INIT;
     } else if (source.opcode.find(".PHASECHK.") != std::string::npos) {
       info.operation = inst_t::mbarrier_static_info_t::MBARRIER_TRY_WAIT;
+      info.nonblocking_query = !has_modifier(source.opcode, "TRYWAIT");
     } else if (source.opcode == "SYNCS.ARRIVE.TRANS64.RED.A0TX") {
       info.operation = inst_t::mbarrier_static_info_t::MBARRIER_COMPLETE_TX;
       info.per_lane_complete_tx = true;
@@ -1353,8 +1354,10 @@ void project_mbarrier_effects(const execution_context &context,
     info.target_cta_rank = initial.target_cta_rank;
     target.native_mbarrier_initializations.push_back(info);
   }
-  const bool try_wait = target.get_mbarrier_static_info().operation ==
-                        inst_t::mbarrier_static_info_t::MBARRIER_TRY_WAIT;
+  const auto &static_info = target.get_mbarrier_static_info();
+  const bool try_wait = static_info.operation ==
+                            inst_t::mbarrier_static_info_t::MBARRIER_TRY_WAIT &&
+                        !static_info.nonblocking_query;
   const functional_mbarrier_effect *representative = nullptr;
   for (unsigned lane = 0; lane < kWarpLanes; ++lane) {
     const auto &effect = context.mbarrier_effects[lane];

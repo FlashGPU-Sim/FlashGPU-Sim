@@ -41,8 +41,10 @@ void exec_shader_core_ctx::complete_clc_architectural(unsigned cta,
   m_frontend->complete_clc(cta, barrier);
 }
 
-void exec_shader_core_ctx::complete_mbarrier_try_wait(unsigned warp_id) {
-  m_frontend->complete_barrier_wait(warp_id);
+void exec_shader_core_ctx::complete_mbarrier_try_wait(unsigned warp_id,
+                                                      uint32_t queried_mask,
+                                                      uint32_t completed_mask) {
+  m_frontend->complete_barrier_wait(warp_id, queried_mask, completed_mask);
 }
 
 void exec_shader_core_ctx::init_warps(unsigned cta_id, unsigned start_thread,

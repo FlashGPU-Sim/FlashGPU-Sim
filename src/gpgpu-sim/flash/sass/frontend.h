@@ -111,7 +111,11 @@ struct warp_state {
   bool read_uniform_predicate(unsigned pred) const;
   void write_uniform_predicate(unsigned pred, bool value);
   void record_mbarrier_try_wait(unsigned pred, uint32_t pending_lane_mask);
-  mbarrier_try_wait_state complete_mbarrier_try_wait();
+  // A nonzero queried mask supplies authoritative timing results, including
+  // false results when functional asynchronous work completed eagerly.
+  mbarrier_try_wait_state
+  complete_mbarrier_try_wait(uint32_t queried_mask = 0,
+                             uint32_t completed_mask = 0);
 };
 
 enum class step_status {

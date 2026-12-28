@@ -677,11 +677,11 @@ void timing_runtime::complete_clc(unsigned hardware_cta, uint32_t barrier) {
     panic("CLC response has no initialized native barrier");
 }
 
-mbarrier_try_wait_state
-timing_runtime::complete_mbarrier_try_wait(unsigned hardware_warp_id) {
+mbarrier_try_wait_state timing_runtime::complete_mbarrier_try_wait(
+    unsigned hardware_warp_id, uint32_t queried_mask, uint32_t completed_mask) {
   timing_cta_state &cta = impl_->cta_for_warp(hardware_warp_id);
-  return cta.warps[cta.local_warp(hardware_warp_id)]
-      .complete_mbarrier_try_wait();
+  return cta.warps[cta.local_warp(hardware_warp_id)].complete_mbarrier_try_wait(
+      queried_mask, completed_mask);
 }
 
 timing_step_result timing_runtime::step(

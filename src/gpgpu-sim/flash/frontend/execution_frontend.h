@@ -41,7 +41,8 @@ public:
   virtual void update_control_flow(unsigned warp, warp_inst_t *inst) = 0;
   virtual void complete_lane(warp_inst_t &inst, unsigned lane,
                              unsigned tid) = 0;
-  virtual void complete_barrier_wait(unsigned warp) = 0;
+  virtual void complete_barrier_wait(unsigned warp, uint32_t queried_mask,
+                                     uint32_t completed_mask) = 0;
   virtual void complete_clc(unsigned cta, uint32_t barrier) {}
   virtual int logical_cta_id(unsigned warp) const = 0;
   virtual int cta_warp_id(unsigned warp) const = 0;

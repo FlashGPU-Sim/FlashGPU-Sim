@@ -264,9 +264,11 @@ public:
     runtime_.complete_clc(cta, barrier);
   }
 
-  void complete_barrier_wait(unsigned warp_id) override {
+  void complete_barrier_wait(unsigned warp_id, uint32_t queried_mask,
+                             uint32_t completed_mask) override {
 
-    if (runtime_.complete_mbarrier_try_wait(warp_id) ==
+    if (runtime_.complete_mbarrier_try_wait(warp_id, queried_mask,
+                                            completed_mask) ==
         flash_gpgpu_sim::sass::mbarrier_try_wait_state::kNone)
       flash_gpgpu_sim::panic(
           "SASS mbarrier released a warp without a pending try-wait");

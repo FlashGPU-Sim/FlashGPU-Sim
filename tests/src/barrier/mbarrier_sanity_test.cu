@@ -555,11 +555,6 @@ TEST_F(MBarrierSanityTest, HintAndActiveMask) {
 }
 
 TEST_F(MBarrierSanityTest, NonblockingQueryAllowsFollowingArrival) {
-  // SASS PHASECHK timing still shares the legacy suspending TRYWAIT path;
-  // retain that independently tracked gap rather than passing via a skip
-  // hidden inside the kernel. Native execution is a valid semantic oracle.
-  if (flashgpu::test::running_with_sass_frontend())
-    GTEST_SKIP() << "SASS nonblocking PHASECHK timing is not implemented yet";
   mbarrier_nonblocking_query_kernel<<<1, 32>>>(d_output_);
   SynchronizeAndAssert();
   const auto output = CopyOutput(4);

@@ -2009,6 +2009,31 @@ void barrier_set_t::warp_reaches_mbarrier(
   } else if (static_info.operation ==
              inst_t::mbarrier_static_info_t::MBARRIER_TRY_WAIT) {
 
+    if (static_info.nonblocking_query) {
+      uint32_t queried_mask = 0;
+      uint32_t completed_mask = 0;
+      for (unsigned lane = 0; lane < warp_size; ++lane) {
+        if (!active_mask.test(lane))
+          continue;
+        const auto &info = inst.get_mbarrier_info(lane);
+        if (!is_valid_mbarrier_info(info))
+          continue;
+        queried_mask |= uint32_t{1} << lane;
+        const bool complete = m_mbarrier_manager.test_wait(
+            m_shader->get_gpu(), thread_index, info.bar_id, info.bar_parity);
+        if (complete)
+          completed_mask |= uint32_t{1} << lane;
+        trace_state(complete ? "test_wait_hit" : "test_wait_miss", info.bar_id,
+                    0, info.bar_parity);
+      }
+      // The frontend owns registers; the shared timing manager owns phase
+      // completion. Never register/park a warp for a nonblocking query.
+      if (queried_mask != 0)
+        m_shader->complete_mbarrier_try_wait(warp_id, queried_mask,
+                                             completed_mask);
+      return;
+    }
+
     bool observed_try_wait = false;
     bool timing_waited = false;
     for (unsigned lane = 0; lane < warp_size; lane++) {

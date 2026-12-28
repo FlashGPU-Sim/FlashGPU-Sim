@@ -207,7 +207,7 @@ public:
   }
   void release_cta(unsigned) override {}
   void reset() override {}
-  void complete_barrier_wait(unsigned) override {}
+  void complete_barrier_wait(unsigned, uint32_t, uint32_t) override {}
   void update_control_flow(unsigned warp, warp_inst_t *inst) override {
     core_.core_t::updateSIMTStack(warp, inst);
   }

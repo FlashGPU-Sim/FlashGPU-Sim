@@ -79,9 +79,19 @@ void warp_state::record_mbarrier_try_wait(unsigned pred,
   pending_mbarrier_try_wait_mask = pending_lane_mask;
 }
 
-mbarrier_try_wait_state warp_state::complete_mbarrier_try_wait() {
+mbarrier_try_wait_state
+warp_state::complete_mbarrier_try_wait(uint32_t queried_mask,
+                                       uint32_t completed_mask) {
   const mbarrier_try_wait_state completed = mbarrier_try_wait;
-  if (completed == mbarrier_try_wait_state::kFunctionalPending) {
+  if (queried_mask != 0) {
+    if (completed == mbarrier_try_wait_state::kNone)
+      panic("SASS mbarrier query result without a pending predicate");
+    for (unsigned lane = 0; lane < kWarpLanes; ++lane) {
+      if ((queried_mask & (uint32_t{1} << lane)) != 0)
+        write_predicate(lane, pending_mbarrier_try_wait_predicate,
+                        (completed_mask & (uint32_t{1} << lane)) != 0);
+    }
+  } else if (completed == mbarrier_try_wait_state::kFunctionalPending) {
     for (unsigned lane = 0; lane < kWarpLanes; ++lane) {
       if ((pending_mbarrier_try_wait_mask & (uint32_t{1} << lane)) != 0)
         write_predicate(lane, pending_mbarrier_try_wait_predicate, true);

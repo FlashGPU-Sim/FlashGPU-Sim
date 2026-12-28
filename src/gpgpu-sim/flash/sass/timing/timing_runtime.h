@@ -54,7 +54,10 @@ public:
   unsigned local_warp_id(unsigned hardware_warp_id) const;
   bool control_can_issue(unsigned hardware_warp_id,
                          uint64_t architectural_cycle);
-  mbarrier_try_wait_state complete_mbarrier_try_wait(unsigned hardware_warp_id);
+  mbarrier_try_wait_state
+  complete_mbarrier_try_wait(unsigned hardware_warp_id,
+                             uint32_t queried_mask = 0,
+                             uint32_t completed_mask = 0);
   timing_step_result step(unsigned hardware_warp_id,
                           warp_inst_t &dynamic_instruction,
                           uint64_t architectural_cycle,

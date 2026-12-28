@@ -3344,11 +3344,15 @@ class shader_core_ctx : public core_t {
   // Get logical CTA ID and logical Warp ID from hardware warp ID
   virtual int get_logical_cta_id(unsigned warp_id) const;
   virtual int get_cta_warp_id(unsigned warp_id) const;
-  // Native SASS try-wait completes its destination predicate when an observed
-  // mbarrier phase releases the pending instruction. PTX execution owns its
-  // predicate state separately and therefore uses this default no-op.
-  virtual void complete_mbarrier_try_wait(unsigned warp_id) {
+  // Native SASS barrier queries receive results from the shared timing state.
+  // A zero queried mask denotes the legacy completed suspending wait; otherwise
+  // only queried lanes are updated from completed_mask. PTX owns its predicate
+  // state separately and therefore uses this default no-op.
+  virtual void complete_mbarrier_try_wait(
+      unsigned warp_id, uint32_t queried_mask = 0, uint32_t completed_mask = 0) {
     (void)warp_id;
+    (void)queried_mask;
+    (void)completed_mask;
   }
 
   // used by functional simulation:
@@ -4113,7 +4117,8 @@ class exec_shader_core_ctx : public shader_core_ctx {
                                  std::string &text) const;
   int get_logical_cta_id(unsigned warp_id) const override;
   int get_cta_warp_id(unsigned warp_id) const override;
-  void complete_mbarrier_try_wait(unsigned warp_id) override;
+  void complete_mbarrier_try_wait(unsigned warp_id, uint32_t queried_mask = 0,
+                                  uint32_t completed_mask = 0) override;
   void complete_clc_architectural(unsigned cta, uint32_t barrier) override;
 
  private:

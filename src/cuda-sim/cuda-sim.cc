@@ -2173,6 +2173,8 @@ void ptx_instruction::pre_decode() {
         break;
       case TRY_WAIT_OPTION:
       case TEST_WAIT_OPTION:
+        mbarrier_static_info.nonblocking_query =
+            m_barrier_op == TEST_WAIT_OPTION;
         mbarrier_static_info.operation =
             inst_t::mbarrier_static_info_t::MBARRIER_TRY_WAIT;
         break;

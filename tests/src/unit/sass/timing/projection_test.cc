@@ -1664,3 +1664,18 @@ TEST(SassTimingProjectionTest, ExpandedFourRowCopyRetainsGeometryAndAddressDepen
       EXPECT_NE(std::find(sources.begin(), sources.end(), reg), sources.end()) << op;
   }
 }
+
+namespace {
+
+TEST(SassTimingProjectionTest, DistinguishesNonblockingPhaseQuery) {
+  const timing_instruction query(official_instruction(
+      0, "SYNCS.PHASECHK.TRANS64", "P0[R0+URZ],R2"));
+  const timing_instruction wait(official_instruction(
+      0, "SYNCS.PHASECHK.TRANS64.TRYWAIT", "P0[R0+URZ],R2"));
+  EXPECT_EQ(query.get_mbarrier_static_info().operation,
+            inst_t::mbarrier_static_info_t::MBARRIER_TRY_WAIT);
+  EXPECT_TRUE(query.get_mbarrier_static_info().nonblocking_query);
+  EXPECT_FALSE(wait.get_mbarrier_static_info().nonblocking_query);
+}
+
+}  // namespace

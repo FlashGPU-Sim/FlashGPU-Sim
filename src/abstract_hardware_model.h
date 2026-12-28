@@ -980,6 +980,8 @@ public:
     bool arrive = false;
     bool expect_tx = false;
     bool per_lane_complete_tx = false;
+    // A test_wait samples the phase without registering a suspended waiter.
+    bool nonblocking_query = false;
   };
   void set_mbarrier_static_info(const mbarrier_static_info_t &info) {
     mbarrier_static_info = info;
