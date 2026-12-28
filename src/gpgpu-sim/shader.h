@@ -1506,6 +1506,13 @@ class barrier_set_t {
   // recheck. The recheck, rather than the notification, owns predicate commit.
   void release_warps(const std::set<int> &released_warps);
   void notify_mbarrier_phase_change(const std::set<int> &notified_warps);
+  // Local parity queries share phase/deadline handling. Only destination
+  // register writes differ between PTX (static_inst) and native SASS (null).
+  void begin_local_mbarrier_wait(unsigned cta_id, unsigned warp_id,
+                                 const warp_inst_t &inst,
+                                 const active_mask_t &active_mask,
+                                 const ptx_instruction *static_inst,
+                                 unsigned dynamic_warp_id);
   void finish_mbarrier_wait(unsigned warp_id, const char *reason);
   void cancel_mbarrier_wait(unsigned warp_id, const char *reason,
                             bool clear_wait_bit);

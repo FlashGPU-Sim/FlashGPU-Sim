@@ -1355,33 +1355,22 @@ void project_mbarrier_effects(const execution_context &context,
     target.native_mbarrier_initializations.push_back(info);
   }
   const auto &static_info = target.get_mbarrier_static_info();
-  const bool try_wait = static_info.operation ==
-                            inst_t::mbarrier_static_info_t::MBARRIER_TRY_WAIT &&
-                        !static_info.nonblocking_query;
-  const functional_mbarrier_effect *representative = nullptr;
   for (unsigned lane = 0; lane < kWarpLanes; ++lane) {
     const auto &effect = context.mbarrier_effects[lane];
     if (!effect.valid)
       continue;
-    if (try_wait && representative != nullptr) {
-      if (effect.address != representative->address ||
-          effect.parity != representative->parity) {
-        std::ostringstream error;
-        error
-            << "nonuniform SASS mbarrier try-wait at pc 0x" << std::hex
-            << target.pc << ": lane " << std::dec << lane
-            << " differs in address or parity; timing requires a uniform wait";
-        panic(error.str());
-      }
-      continue;
-    }
     inst_t::mbarrier_info_t info;
     info.bar_id = effect.address;
     info.bar_count = effect.count;
     info.bar_parity = effect.parity;
     info.tcgen_multicast_mask = effect.multicast_mask;
+    // Plain PHASECHK is a zero-suspension query. Explicit PTX time hints lower
+    // to separate control instructions; do not invent a hint on TRYWAIT.
+    if (static_info.nonblocking_query) {
+      info.bar_has_time_hint = true;
+      info.bar_time_hint_ns = 0;
+    }
     target.set_mbarrier_info(lane, info);
-    representative = &effect;
   }
 }
 

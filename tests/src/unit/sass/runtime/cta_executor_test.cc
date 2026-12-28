@@ -330,10 +330,10 @@ TEST(SassCtaExecutorTest, PendingMbarrierTryWaitCompletesTheOriginalPredicate) {
   timing_instruction projected(*sass.fetch("pending_mbarrier_predicate", 0));
   flash_gpgpu_sim::sass::project_mbarrier_effects(context, projected);
   EXPECT_EQ(projected.get_mbarrier_info(0).bar_id, 0x100u);
-  // Duplicate active lanes must not produce duplicate backend releases.
+  // Retain all lanes; the common pending wait owns one completion callback.
   context.mbarrier_effects[1] = context.mbarrier_effects[0];
   flash_gpgpu_sim::sass::project_mbarrier_effects(context, projected);
-  EXPECT_EQ(projected.get_mbarrier_info(1).bar_id, UINT32_MAX);
+  EXPECT_EQ(projected.get_mbarrier_info(1).bar_id, 0x100u);
   context.clear_instruction_effects();
   flash_gpgpu_sim::sass::project_mbarrier_effects(context, projected);
   EXPECT_EQ(projected.get_mbarrier_info(0).bar_id, UINT32_MAX);
@@ -454,9 +454,10 @@ TEST(SassCtaExecutorTest, CompletedMbarrierTryWaitIsAValidTimingReleaseNoOp) {
     ASSERT_TRUE(context.mbarrier_effects[0].valid);
     ASSERT_TRUE(context.mbarrier_effects[1].valid);
     timing_instruction projected(*sass.fetch("completed_mbarrier_predicate", 0));
-    EXPECT_DEATH(
-        flash_gpgpu_sim::sass::project_mbarrier_effects(context, projected),
-        "nonuniform SASS mbarrier try-wait");
+    flash_gpgpu_sim::sass::project_mbarrier_effects(context, projected);
+    EXPECT_EQ(projected.get_mbarrier_info(1).bar_id,
+              different_address ? 0x108u : 0x100u);
+    EXPECT_EQ(projected.get_mbarrier_info(1).bar_parity, !different_address);
   }
 }
 

@@ -309,8 +309,8 @@ step_result execute_syncs_try_wait_parity(const instruction &inst,
       pending_mask |= uint32_t{1} << lane;
     if (location > UINT32_MAX)
       return unsupported(inst, "mbarrier address exceeds timing ABI");
-    // Preserve every lane's question. Only the timing adapter may coalesce
-    // uniform waits for the backend's warp-wide release callback.
+    // Preserve every lane's question for the common timing wait state.
+    // A warp can query different addresses/parities and receive mixed results.
     functional_mbarrier_effect timing_effect;
     timing_effect.valid = true;
     timing_effect.address = static_cast<uint32_t>(location);

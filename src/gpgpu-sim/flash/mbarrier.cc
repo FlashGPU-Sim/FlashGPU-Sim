@@ -912,6 +912,150 @@ void barrier_set_t::release_warps(const std::set<int> &released_warps) {
   }
 }
 
+void barrier_set_t::begin_local_mbarrier_wait(
+    unsigned cta_id, unsigned warp_id, const warp_inst_t &inst,
+    const active_mask_t &active_mask, const ptx_instruction *static_inst,
+    unsigned dynamic_warp_id) {
+  assert(m_pending_mbarrier_waits.count(warp_id) == 0 &&
+         "warp already has a pending mbarrier query");
+  const int logical_cta_id = m_shader->get_logical_cta_id(warp_id);
+  const int logical_warp_id = m_shader->get_cta_warp_id(warp_id);
+  const unsigned warp_size = m_shader->get_config()->warp_size;
+  const bool trace_mbarrier = GPTRACE_CORE(MBAR, m_shader->get_sid());
+  flash_gpgpu_sim::mbarrier_manager_t::thread_index_t thread_index{
+      (int)cta_id, (int)warp_id, logical_cta_id, logical_warp_id,
+      static_cast<int>(m_shader->get_sid())};
+  const uint64_t now = m_shader->get_gpu()->gpu_sim_cycle +
+                       m_shader->get_gpu()->gpu_tot_sim_cycle;
+  pending_mbarrier_wait_t wait;
+  wait.hw_cta_id = cta_id;
+  wait.sw_cta_id = logical_cta_id;
+  wait.hw_warp_id = warp_id;
+  wait.sw_warp_id = logical_warp_id;
+  wait.dynamic_warp_id = dynamic_warp_id;
+  wait.pc = inst.pc;
+  wait.active_mask = active_mask;
+  wait.issue_cycle = now;
+  wait.static_inst = static_inst;
+
+  bool found_lane = false;
+  bool has_unresolved_lane = false;
+  bool has_latched_false_lane = false;
+  wait.next_recheck_cycle = std::numeric_limits<uint64_t>::max();
+  for (unsigned lane = 0; lane < warp_size; ++lane) {
+    if (!active_mask.test(lane))
+      continue;
+    const auto &mbar_info = inst.get_mbarrier_info(lane);
+    assert(is_valid_mbarrier_info(mbar_info) &&
+           "active mbarrier.try_wait lane is missing operand metadata");
+    found_lane = true;
+
+    pending_mbarrier_wait_t::lane_wait_t &lane_wait = wait.lanes[lane];
+    lane_wait.active = true;
+    lane_wait.addr = mbar_info.bar_id;
+    lane_wait.parity = mbar_info.bar_parity;
+    lane_wait.has_time_hint = mbar_info.bar_has_time_hint;
+    lane_wait.time_hint_ns = mbar_info.bar_time_hint_ns;
+    wait.has_no_hint = wait.has_no_hint || !lane_wait.has_time_hint;
+
+    const bool complete = m_mbarrier_manager.test_wait(
+        m_shader->get_gpu(), thread_index, lane_wait.addr, lane_wait.parity);
+    const bool latch_initial_predicate =
+        flash_gpgpu_sim::mbarrier_latches_initial_predicate(
+            lane_wait.has_time_hint,
+            m_shader->get_config()->gpgpu_mbarrier_predicate_latency);
+    if (complete || latch_initial_predicate) {
+      lane_wait.resolved = true;
+      lane_wait.result = complete;
+      lane_wait.deadline_cycle = now;
+      has_latched_false_lane = has_latched_false_lane || !complete;
+      continue;
+    }
+
+    uint64_t suspension_cycles =
+        m_shader->get_config()->gpgpu_mbarrier_trywait_latency;
+    if (lane_wait.has_time_hint) {
+      suspension_cycles = flash_gpgpu_sim::mbarrier_hint_ns_to_cycles(
+          lane_wait.time_hint_ns,
+          m_shader->get_gpu()->get_config().get_core_freq());
+    }
+    lane_wait.deadline_cycle =
+        flash_gpgpu_sim::mbarrier_saturating_add(now, suspension_cycles);
+    if (suspension_cycles == 0) {
+      lane_wait.resolved = true;
+      lane_wait.result = false;
+      continue;
+    }
+
+    has_unresolved_lane = true;
+    m_mbarrier_manager.register_wait(thread_index, lane_wait.addr);
+    wait.next_recheck_cycle =
+        std::min(wait.next_recheck_cycle, lane_wait.deadline_cycle);
+  }
+  assert(found_lane);
+  wait.suspended = has_unresolved_lane || has_latched_false_lane;
+  m_pending_mbarrier_waits.emplace(warp_id, wait);
+  m_shader->m_stats->mbarrier_logical_trywait++;
+  if (wait.suspended)
+    m_shader->m_stats->mbarrier_suspended_waits++;
+
+  if (!has_unresolved_lane) {
+    const uint64_t release_cycle =
+        flash_gpgpu_sim::mbarrier_result_release_cycle(
+            wait.issue_cycle, now,
+            wait.has_no_hint
+                ? m_shader->get_config()->gpgpu_mbarrier_predicate_latency
+                : 0,
+            0);
+    if (release_cycle == now) {
+      finish_mbarrier_wait(warp_id, "mbarrier initial lanes resolved");
+      return;
+    }
+    pending_mbarrier_wait_t &pending =
+        m_pending_mbarrier_waits.find(warp_id)->second;
+    pending.result_ready_delay_pending = true;
+    pending.next_recheck_cycle = release_cycle;
+    m_warp_at_barrier.set(warp_id);
+    m_warp_barrier_type[warp_id] = BARRIER_WAIT_MBARRIER;
+    m_warp_named_barrier_id[warp_id] = (unsigned)-1;
+    m_mbar_partial_wait[warp_id] = active_mask.count() < m_warp_size;
+    return;
+  }
+
+  m_warp_at_barrier.set(warp_id);
+  m_warp_barrier_type[warp_id] = BARRIER_WAIT_MBARRIER;
+  m_warp_named_barrier_id[warp_id] = (unsigned)-1;
+  m_mbar_partial_wait[warp_id] = active_mask.count() < m_warp_size;
+  if (trace_mbarrier) {
+    GPPRINTF_GPU_CORE(m_shader->get_gpu(), m_shader->get_sid(), MBAR,
+                      "MBAR_WAIT hw_cta=%u sw_cta=%d warp=%u "
+                      "dynamic_warp=%u pc=0x%llx active=%s state=sleeping "
+                      "next_recheck=%llu\n",
+                      cta_id, logical_cta_id, warp_id, dynamic_warp_id,
+                      (unsigned long long)wait.pc,
+                      active_mask.to_string().c_str(),
+                      (unsigned long long)wait.next_recheck_cycle);
+    for (unsigned lane = 0; lane < warp_size; ++lane) {
+      const pending_mbarrier_wait_t::lane_wait_t &lane_wait = wait.lanes[lane];
+      if (!lane_wait.active)
+        continue;
+      GPPRINTF_GPU_CORE(
+          m_shader->get_gpu(), m_shader->get_sid(), MBAR,
+          "MBAR_WAIT warp=%u pc=0x%llx lane=%u "
+          "addr=0x%llx parity=%u hint=%s%u state=%s result=%s "
+          "deadline=%llu\n",
+          warp_id, (unsigned long long)wait.pc, lane,
+          (unsigned long long)lane_wait.addr, (unsigned)lane_wait.parity,
+          lane_wait.has_time_hint ? "" : "none/", lane_wait.time_hint_ns,
+          lane_wait.resolved ? "resolved" : "sleeping",
+          lane_wait.resolved ? (lane_wait.result ? "true" : "false")
+                             : "pending",
+          (unsigned long long)lane_wait.deadline_cycle);
+    }
+  }
+  return;
+}
+
 void barrier_set_t::finish_mbarrier_wait(unsigned warp_id, const char *reason) {
   auto it = m_pending_mbarrier_waits.find(warp_id);
   assert(it != m_pending_mbarrier_waits.end());
@@ -919,24 +1063,33 @@ void barrier_set_t::finish_mbarrier_wait(unsigned warp_id, const char *reason) {
   const uint64_t now = m_shader->get_gpu()->gpu_sim_cycle +
                        m_shader->get_gpu()->gpu_tot_sim_cycle;
 
-  assert(wait.static_inst != nullptr);
   bool all_true = true;
+  uint32_t queried_mask = 0;
+  uint32_t completed_mask = 0;
   for (unsigned lane = 0; lane < m_warp_size; ++lane) {
     if (!wait.lanes[lane].active)
       continue;
     assert(wait.lanes[lane].resolved);
     all_true = all_true && wait.lanes[lane].result;
-    ptx_thread_info *thread =
-        m_shader->get_thread_info()[warp_id * m_warp_size + lane];
-    assert(thread != nullptr);
-    ptx_reg_t pred;
-    // PTXPlus stores predicate truth using the inverse zero flag.
-    pred.pred = wait.lanes[lane].result ? 0 : 1;
-    thread->set_operand_value(wait.static_inst->dst(), pred, PRED_TYPE, thread,
-                              wait.static_inst);
+    queried_mask |= uint32_t{1} << lane;
+    if (wait.lanes[lane].result)
+      completed_mask |= uint32_t{1} << lane;
+    if (wait.static_inst != nullptr) {
+      ptx_thread_info *thread =
+          m_shader->get_thread_info()[warp_id * m_warp_size + lane];
+      assert(thread != nullptr);
+      ptx_reg_t pred;
+      // PTXPlus stores predicate truth using the inverse zero flag.
+      pred.pred = wait.lanes[lane].result ? 0 : 1;
+      thread->set_operand_value(wait.static_inst->dst(), pred, PRED_TYPE,
+                                thread, wait.static_inst);
+    }
     m_mbarrier_manager.cancel_wait(wait.sw_cta_id, wait.lanes[lane].addr,
                                    warp_id);
   }
+
+  if (wait.static_inst == nullptr)
+    m_shader->complete_mbarrier_try_wait(warp_id, queried_mask, completed_mask);
 
   if (m_warp_at_barrier.test(warp_id) &&
       m_warp_barrier_type[warp_id] == BARRIER_WAIT_MBARRIER) {
@@ -1287,8 +1440,8 @@ void barrier_set_t::try_complete_tx_if_pending(unsigned cta_id,
 
   auto released_warps = m_mbarrier_manager.try_complete_tx_if_pending(
       m_shader->get_gpu(), thread_index, mbarrier_addr, completed_tx_count);
-  // Suspended PTX waits must recheck the phase and write their predicate.
-  // Native waits use the release fallback inside this notification helper.
+  // Local waits from both frontends recheck the phase before committing
+  // their predicate; notifications do not imply a successful query result.
   notify_mbarrier_phase_change(released_warps);
   notify_remote_waiters(cta_id, mbarrier_addr);
 }
@@ -1566,135 +1719,8 @@ void barrier_set_t::warp_reaches_mbarrier_ptx(unsigned cta_id, unsigned warp_id,
       return;
     }
 
-    const uint64_t now = m_shader->get_gpu()->gpu_sim_cycle +
-                         m_shader->get_gpu()->gpu_tot_sim_cycle;
-    pending_mbarrier_wait_t wait;
-    wait.hw_cta_id = cta_id;
-    wait.sw_cta_id = logical_cta_id;
-    wait.hw_warp_id = warp_id;
-    wait.sw_warp_id = logical_warp_id;
-    wait.dynamic_warp_id = dynamic_warp_id;
-    wait.pc = pI->pc;
-    wait.active_mask = active_mask;
-    wait.issue_cycle = now;
-    wait.static_inst = pI;
-
-    bool found_lane = false;
-    bool has_unresolved_lane = false;
-    bool has_latched_false_lane = false;
-    wait.next_recheck_cycle = std::numeric_limits<uint64_t>::max();
-    for (unsigned lane = 0; lane < warp_size; ++lane) {
-      if (!active_mask.test(lane))
-        continue;
-      const auto &mbar_info = dynamic_inst->get_mbarrier_info(lane);
-      assert(is_valid_mbarrier_info(mbar_info) &&
-             "active mbarrier.try_wait lane is missing operand metadata");
-      found_lane = true;
-
-      pending_mbarrier_wait_t::lane_wait_t &lane_wait = wait.lanes[lane];
-      lane_wait.active = true;
-      lane_wait.addr = mbar_info.bar_id;
-      lane_wait.parity = mbar_info.bar_parity;
-      lane_wait.has_time_hint = mbar_info.bar_has_time_hint;
-      lane_wait.time_hint_ns = mbar_info.bar_time_hint_ns;
-      wait.has_no_hint = wait.has_no_hint || !lane_wait.has_time_hint;
-
-      const bool complete = m_mbarrier_manager.test_wait(
-          m_shader->get_gpu(), thread_index, lane_wait.addr, lane_wait.parity);
-      const bool latch_initial_predicate =
-          flash_gpgpu_sim::mbarrier_latches_initial_predicate(
-              lane_wait.has_time_hint,
-              m_shader->get_config()->gpgpu_mbarrier_predicate_latency);
-      if (complete || latch_initial_predicate) {
-        lane_wait.resolved = true;
-        lane_wait.result = complete;
-        lane_wait.deadline_cycle = now;
-        has_latched_false_lane = has_latched_false_lane || !complete;
-        continue;
-      }
-
-      uint64_t suspension_cycles =
-          m_shader->get_config()->gpgpu_mbarrier_trywait_latency;
-      if (lane_wait.has_time_hint) {
-        suspension_cycles = flash_gpgpu_sim::mbarrier_hint_ns_to_cycles(
-            lane_wait.time_hint_ns,
-            m_shader->get_gpu()->get_config().get_core_freq());
-      }
-      lane_wait.deadline_cycle =
-          flash_gpgpu_sim::mbarrier_saturating_add(now, suspension_cycles);
-      if (suspension_cycles == 0) {
-        lane_wait.resolved = true;
-        lane_wait.result = false;
-        continue;
-      }
-
-      has_unresolved_lane = true;
-      m_mbarrier_manager.register_wait(thread_index, lane_wait.addr);
-      wait.next_recheck_cycle =
-          std::min(wait.next_recheck_cycle, lane_wait.deadline_cycle);
-    }
-    assert(found_lane);
-    wait.suspended = has_unresolved_lane || has_latched_false_lane;
-    m_pending_mbarrier_waits.emplace(warp_id, wait);
-    m_shader->m_stats->mbarrier_logical_trywait++;
-    if (wait.suspended)
-      m_shader->m_stats->mbarrier_suspended_waits++;
-
-    if (!has_unresolved_lane) {
-      const uint64_t release_cycle =
-          flash_gpgpu_sim::mbarrier_result_release_cycle(
-              wait.issue_cycle, now,
-              wait.has_no_hint
-                  ? m_shader->get_config()->gpgpu_mbarrier_predicate_latency
-                  : 0,
-              0);
-      if (release_cycle == now) {
-        finish_mbarrier_wait(warp_id, "mbarrier initial lanes resolved");
-        return;
-      }
-      pending_mbarrier_wait_t &pending =
-          m_pending_mbarrier_waits.find(warp_id)->second;
-      pending.result_ready_delay_pending = true;
-      pending.next_recheck_cycle = release_cycle;
-      m_warp_at_barrier.set(warp_id);
-      m_warp_barrier_type[warp_id] = BARRIER_WAIT_MBARRIER;
-      m_warp_named_barrier_id[warp_id] = (unsigned)-1;
-      m_mbar_partial_wait[warp_id] = active_mask.count() < m_warp_size;
-      return;
-    }
-
-    m_warp_at_barrier.set(warp_id);
-    m_warp_barrier_type[warp_id] = BARRIER_WAIT_MBARRIER;
-    m_warp_named_barrier_id[warp_id] = (unsigned)-1;
-    m_mbar_partial_wait[warp_id] = active_mask.count() < m_warp_size;
-    if (trace_mbarrier) {
-      GPPRINTF_GPU_CORE(m_shader->get_gpu(), m_shader->get_sid(), MBAR,
-                        "MBAR_WAIT hw_cta=%u sw_cta=%d warp=%u "
-                        "dynamic_warp=%u pc=0x%llx active=%s state=sleeping "
-                        "next_recheck=%llu\n",
-                        cta_id, logical_cta_id, warp_id, dynamic_warp_id,
-                        (unsigned long long)wait.pc,
-                        active_mask.to_string().c_str(),
-                        (unsigned long long)wait.next_recheck_cycle);
-      for (unsigned lane = 0; lane < warp_size; ++lane) {
-        const pending_mbarrier_wait_t::lane_wait_t &lane_wait =
-            wait.lanes[lane];
-        if (!lane_wait.active)
-          continue;
-        GPPRINTF_GPU_CORE(
-            m_shader->get_gpu(), m_shader->get_sid(), MBAR,
-            "MBAR_WAIT warp=%u pc=0x%llx lane=%u "
-            "addr=0x%llx parity=%u hint=%s%u state=%s result=%s "
-            "deadline=%llu\n",
-            warp_id, (unsigned long long)wait.pc, lane,
-            (unsigned long long)lane_wait.addr, (unsigned)lane_wait.parity,
-            lane_wait.has_time_hint ? "" : "none/", lane_wait.time_hint_ns,
-            lane_wait.resolved ? "resolved" : "sleeping",
-            lane_wait.resolved ? (lane_wait.result ? "true" : "false")
-                               : "pending",
-            (unsigned long long)lane_wait.deadline_cycle);
-      }
-    }
+    begin_local_mbarrier_wait(cta_id, warp_id, *dynamic_inst, active_mask, pI,
+                              dynamic_warp_id);
     return;
   } else if (bar_op == COMPLETE_TX_OPTION) {
 
@@ -2009,73 +2035,8 @@ void barrier_set_t::warp_reaches_mbarrier(
   } else if (static_info.operation ==
              inst_t::mbarrier_static_info_t::MBARRIER_TRY_WAIT) {
 
-    if (static_info.nonblocking_query) {
-      uint32_t queried_mask = 0;
-      uint32_t completed_mask = 0;
-      for (unsigned lane = 0; lane < warp_size; ++lane) {
-        if (!active_mask.test(lane))
-          continue;
-        const auto &info = inst.get_mbarrier_info(lane);
-        if (!is_valid_mbarrier_info(info))
-          continue;
-        queried_mask |= uint32_t{1} << lane;
-        const bool complete = m_mbarrier_manager.test_wait(
-            m_shader->get_gpu(), thread_index, info.bar_id, info.bar_parity);
-        if (complete)
-          completed_mask |= uint32_t{1} << lane;
-        trace_state(complete ? "test_wait_hit" : "test_wait_miss", info.bar_id,
-                    0, info.bar_parity);
-      }
-      // The frontend owns registers; the shared timing manager owns phase
-      // completion. Never register/park a warp for a nonblocking query.
-      if (queried_mask != 0)
-        m_shader->complete_mbarrier_try_wait(warp_id, queried_mask,
-                                             completed_mask);
-      return;
-    }
-
-    bool observed_try_wait = false;
-    bool timing_waited = false;
-    for (unsigned lane = 0; lane < warp_size; lane++) {
-      if (!active_mask.test(lane))
-        continue;
-
-      const auto &mbar_info = inst.get_mbarrier_info(lane);
-      if (!is_valid_mbarrier_info(mbar_info))
-        continue;
-
-      observed_try_wait = true;
-
-      unsigned addr = mbar_info.bar_id;
-      bool parity = mbar_info.bar_parity;
-
-      bool released = m_mbarrier_manager.try_wait(m_shader->get_gpu(),
-                                                  thread_index, addr, parity);
-      trace_state(released ? "try_wait_hit" : "try_wait_block", addr, 0,
-                  parity);
-      if (trace_mbarrier) {
-        printf("GPGPU-Sim Cycle %llu: MBAR_TRY_WAIT - CTA %u Warp %u lane=%u "
-               "addr=0x%x parity=%u released=%s active=%s\n",
-               m_shader->get_gpu()->gpu_sim_cycle +
-                   m_shader->get_gpu()->gpu_tot_sim_cycle,
-               cta_id, warp_id, lane, addr, (unsigned)parity,
-               released ? "yes" : "no", active_mask.to_string().c_str());
-      }
-      if (!released) {
-        m_mbarrier_manager.enqueue_wait(thread_index, addr);
-        timing_waited = true;
-        m_warp_at_barrier.set(warp_id);
-        m_warp_barrier_type[warp_id] = BARRIER_WAIT_MBARRIER;
-        m_warp_named_barrier_id[warp_id] = (unsigned)-1;
-      }
-    }
-
-    // A timing-complete TRYWAIT has no later release callback. Consume the
-    // functional observation now so that it cannot be mistaken for a future
-    // wait. If timing is still pending, release_warps() consumes it instead.
-    if (observed_try_wait && !timing_waited)
-      m_shader->complete_mbarrier_try_wait(warp_id);
-
+    begin_local_mbarrier_wait(cta_id, warp_id, inst, active_mask, nullptr,
+                              dynamic_warp_id);
     return;
   } else if (static_info.operation ==
              inst_t::mbarrier_static_info_t::MBARRIER_COMPLETE_TX) {
