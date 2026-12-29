@@ -414,18 +414,30 @@ void ptx_recognizer::add_identifier(const char *identifier, int array_dim,
       }
       g_last_symbol->set_regno(regnum, arch_regnum);
     } break;
-    case shared_space:
+    case shared_space: {
       printf("GPGPU-Sim PTX: allocating shared region for \"%s\" ", identifier);
       fflush(stdout);
       assert((num_bits % 8) == 0);
       addr = g_current_symbol_table->get_shared_next();
       addr_pad = pad_address(addr, num_bits / 8, 128);
+      // Keep the legacy placement unless the declaration requires stronger
+      // alignment. Compilers use .align to fold address bits in descriptors;
+      // capping a declared 1024-byte alignment at 128 bytes corrupts them.
+      const int declared_alignment = ti.get_alignment_spec();
+      if (declared_alignment > 0) {
+        parse_assert((declared_alignment & (declared_alignment - 1)) == 0,
+                     "shared alignment must be a power of two");
+        const unsigned explicit_pad =
+            (declared_alignment - addr % declared_alignment) % declared_alignment;
+        if (explicit_pad > addr_pad) addr_pad = explicit_pad;
+      }
       printf("from 0x%llx to 0x%llx (shared memory space)\n", addr + addr_pad,
              addr + addr_pad + num_bits / 8);
       fflush(stdout);
       g_last_symbol->set_address(addr + addr_pad);
       g_current_symbol_table->alloc_shared(num_bits / 8 + addr_pad);
       break;
+    }
     case sstarr_space:
       printf("GPGPU-Sim PTX: allocating sstarr region for \"%s\" ", identifier);
       fflush(stdout);
