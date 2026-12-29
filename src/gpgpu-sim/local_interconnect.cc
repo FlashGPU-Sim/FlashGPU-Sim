@@ -82,6 +82,7 @@ xbar_router::xbar_router(unsigned router_id, enum Interconnect_type m_type,
   for (unsigned i = 0; i < total_nodes; ++i) {
     in_buffers[i].resize(queues_per_input);
   }
+  pending_requests.resize(total_nodes);
   out_buffers.resize(total_nodes);
   multicast_delivery_buffers.resize(total_nodes);
   in_buffer_occupancy.assign(total_nodes, 0);
@@ -136,33 +137,54 @@ void xbar_router::Push(unsigned input_deviceID, unsigned output_deviceID,
                        void *data, unsigned int size, unsigned data_sectors) {
   assert(input_deviceID < total_nodes);
   assert(output_deviceID < total_nodes);
-  mem_fetch *mf = static_cast<mem_fetch *>(data);
+  const Packet packet(data, output_deviceID, size, data_sectors);
   if (tma_request_multicast) {
-    // Shader clusters inject concurrently under FLASH_GPGPU_SIM_OMP. The
-    // ordinary input queues are cluster-private, but multicast generations
-    // are shared across all request-network inputs.
-    std::lock_guard<std::mutex> lock(tma_multicast_mutex);
-    const unsigned long long sector_addr =
-        mf->get_addr() - (mf->get_addr() % SECTOR_SIZE);
-    if (!mf->get_is_write() && mf->get_access_type() == TMA_ACC_R &&
-        mf->get_data_size() == SECTOR_SIZE) {
-      unsigned long long waiter_count = 0;
-      if (!tma_multicast_groups.admit(sector_addr, data, waiter_count)) {
-        ++tma_multicast_merged_sectors;
-        tma_multicast_max_waiters =
-            std::max(tma_multicast_max_waiters, waiter_count);
-        return;
+    // Push runs in parallel on cluster-private inputs. A mutex around admit()
+    // would prevent data races but let host scheduling choose the master port.
+    // Reserve capacity now; select masters at the serial arbitration boundary.
+    pending_requests[input_deviceID].push_back(packet);
+    ++in_buffer_occupancy[input_deviceID];
+    return;
+  }
+  ++in_buffer_occupancy[input_deviceID];
+  EnqueuePacket(input_deviceID, packet);
+}
+
+void xbar_router::AdmitRequestMulticast() {
+  if (!tma_request_multicast) return;
+  // Preserve each input's issue order, with input ID as the inter-input tie
+  // breaker. Include writes/non-TMA accesses so generation boundaries follow
+  // the same deterministic ordering. No extra NoC tick is inserted.
+  for (unsigned input = 0; input < active_in_buffers; ++input) {
+    auto &pending = pending_requests[input];
+    while (!pending.empty()) {
+      const Packet packet = pending.front();
+      pending.pop_front();
+      const auto *mf = static_cast<const mem_fetch *>(packet.data);
+      const auto address = mf->get_addr() - mf->get_addr() % SECTOR_SIZE;
+      if (!mf->get_is_write() && mf->get_access_type() == TMA_ACC_R &&
+          mf->get_data_size() == SECTOR_SIZE) {
+        unsigned long long waiter_count = 0;
+        if (!tma_multicast_groups.admit(address, packet.data, waiter_count)) {
+          ++tma_multicast_merged_sectors;
+          tma_multicast_max_waiters =
+              std::max(tma_multicast_max_waiters, waiter_count);
+          --in_buffer_occupancy[input];
+          continue;
+        }
+        ++tma_multicast_master_sectors;
+      } else {
+        tma_multicast_groups.close_address(address);
       }
-      ++tma_multicast_master_sectors;
-    } else {
-      // A non-eligible access establishes an ordering boundary for this
-      // address. This includes writes, atomics, and non-sector TMA requests.
-      tma_multicast_groups.close_address(sector_addr);
+      EnqueuePacket(input, packet);
     }
   }
+}
+
+void xbar_router::EnqueuePacket(unsigned input_deviceID, const Packet &packet) {
+  const unsigned output_deviceID = packet.output_deviceID;
   in_buffers[input_deviceID][InputQueueIndex(output_deviceID)].push_back(
-      Packet(data, output_deviceID, size, data_sectors));
-  in_buffer_occupancy[input_deviceID]++;
+      packet);
   packets_num++;
   input_pushes[input_deviceID]++;
   output_pushes[output_deviceID]++;
@@ -173,8 +195,8 @@ void xbar_router::Push(unsigned input_deviceID, unsigned output_deviceID,
         cycles, "PUSH", input_deviceID, output_deviceID,
         output_deviceID - active_out_buffer_base, 0, 0,
         in_buffer_occupancy[input_deviceID],
-        out_buffers[output_deviceID].size(), static_cast<mem_fetch *>(data),
-        size, "IN_NOC");
+        out_buffers[output_deviceID].size(),
+        static_cast<mem_fetch *>(packet.data), packet.size, "IN_NOC");
   }
 }
 
@@ -289,6 +311,7 @@ bool xbar_router::Has_Buffer_Out(unsigned output_deviceID, unsigned size) {
 }
 
 void xbar_router::Advance() {
+  AdmitRequestMulticast();
   std::fill(input_tick_service_slots.begin(), input_tick_service_slots.end(), 0);
   std::fill(output_tick_service_slots.begin(), output_tick_service_slots.end(),
             0);

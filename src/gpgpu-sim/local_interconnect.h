@@ -167,6 +167,8 @@ class xbar_router {
   std::vector<memory_transport_service_stats> output_service_stats;
 
  private:
+  void AdmitRequestMulticast();
+  void EnqueuePacket(unsigned input_deviceID, const Packet& packet);
   void iSLIP_Advance();
   void RR_Advance();
   void NumericAdvance(bool is_islip);
@@ -201,6 +203,8 @@ class xbar_router {
     unsigned data_sectors;
   };
   vector<vector<deque<Packet> > > in_buffers;
+  // Cluster-private staging; reserve input capacity until serial admission.
+  vector<deque<Packet> > pending_requests;
   vector<deque<Packet> > out_buffers;
   vector<deque<Packet> > multicast_delivery_buffers;
   vector<unsigned> in_buffer_occupancy;
