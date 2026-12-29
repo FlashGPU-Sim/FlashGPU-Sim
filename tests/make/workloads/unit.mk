@@ -127,6 +127,9 @@ TEST_GROUP_EXTRA_PREREQUISITES_sm100_unit := $(UNIT_MK)
 $(OBJ_DIR)/sm100/unit/local_interconnect_test.cc.o \
 $(OBJ_DIR)/sm120/unit/local_interconnect_test.cc.o: \
 $(SRC_DIR)/gpgpu-sim/local_interconnect.h \
+$(SRC_DIR)/gpgpu-sim/gpu-sim.h \
+$(SRC_DIR)/gpgpu-sim/mem_fetch.h \
+../libcuda/gpgpu_context.h \
 $(SRC_DIR)/gpgpu-sim/mem_transport_budget.h
 
 $(OBJ_DIR)/sm100/unit/memory_transport_test.cc.o \
