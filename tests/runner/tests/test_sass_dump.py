@@ -78,6 +78,13 @@ class SassDumpTest(unittest.TestCase):
                 with self.subTest(arch=arch, handle=handle):
                     self.assertEqual(self.select_cubin(images, arch, handle), expected)
 
+    def test_blackwell_datacenter_selection(self):
+        images = {'b200.cubin': (self.cubin(100), 'b200'),
+                  'b300.cubin': (self.cubin(103), 'b300')}
+        for arch, name in [('sm100', 'b200.cubin'), ('sm103', 'b300.cubin')]:
+            with self.subTest(arch=arch):
+                self.assertEqual(self.select_cubin(images, arch), name)
+
     def test_only_wrong_architecture_does_not_select_kernel(self):
         with self.assertRaisesRegex(RuntimeError, 'sm90'):
             self.select_cubin({'other.cubin': (self.cubin(120), 'other')}, 'sm90')

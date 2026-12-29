@@ -52,7 +52,8 @@ uint64_t evaluate_address_terms(const address_expression &address,
 bool evaluate_address(const operand &address, const warp_state &state,
                       unsigned lane, uint64_t &value);
 bool evaluate_shared_address(const operand &address, const warp_state &state,
-                             unsigned lane, uint64_t &value);
+                             unsigned lane, uint64_t &value,
+                             const execution_context *context = nullptr);
 bool read_special_register(const operand &source,
                            const execution_context &context, unsigned lane,
                            uint32_t &value);
@@ -65,6 +66,9 @@ uint16_t float_half_rn(uint32_t bits);
 
 void register_data_movement_semantics(frontend &target);
 void register_integer_semantics(frontend &target);
+float flush_subnormal(float value);
+uint16_t float_bfloat_rn(float value);
+void register_float_conversion_semantics(frontend &target);
 void register_float_semantics(frontend &target);
 void register_control_semantics(frontend &target);
 void register_memory_semantics(frontend &target);

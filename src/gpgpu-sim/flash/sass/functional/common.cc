@@ -242,10 +242,15 @@ bool evaluate_address(const operand &address, const warp_state &state,
 }
 
 bool evaluate_shared_address(const operand &address, const warp_state &state,
-                             unsigned lane, uint64_t &value) {
+                             unsigned lane, uint64_t &value,
+                             const execution_context *context) {
   if (!evaluate_address(address, state, lane, value))
     return false;
   value = static_cast<uint32_t>(value);
+  // LDS/STS address the issuer CTA. ptxas may retain its cluster rank bits
+  // in a cvta-derived pointer; they are not part of the local byte offset.
+  if (context && context->cluster)
+    value &= 0xffffffu;
   return true;
 }
 
@@ -277,6 +282,8 @@ bool read_special_register(const operand &source,
     value = context.cta_id_y;
   else if (source.text == "SR_CTAID.Z")
     value = context.cta_id_z;
+  else if (source.text == "SR_CgaCtaId")
+    value = context.cga_cta_id;
   else if (source.text == "SR_CgaCtaId")
     value = context.cga_cta_id;
   else if (source.text == "SR_VIRTUALSMID")
@@ -364,6 +371,18 @@ uint16_t float_half_rn(uint32_t bits) {
   }
   return sign | static_cast<uint16_t>(half_exponent << 10) |
          static_cast<uint16_t>(rounded);
+}
+
+float flush_subnormal(float value) {
+  return std::fpclassify(value) == FP_SUBNORMAL ? std::copysign(0.0f, value)
+                                                : value;
+}
+
+uint16_t float_bfloat_rn(float value) {
+  if (std::isnan(value))
+    return 0x7fff;
+  const uint32_t bits = float_bits(value);
+  return static_cast<uint16_t>((bits + 0x7fff + ((bits >> 16) & 1)) >> 16);
 }
 
 } // namespace functional_detail

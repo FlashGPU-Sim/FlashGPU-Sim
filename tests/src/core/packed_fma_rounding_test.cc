@@ -62,3 +62,34 @@ void CheckPackedRoundingState() {
 TEST(PackedFmaRounding, IgnoresAndRestoresCallerRoundingMode) {
   ASSERT_EXIT(CheckPackedRoundingState(), testing::ExitedWithCode(0), "");
 }
+
+extern void add_impl(const ptx_instruction *, ptx_thread_info *);
+TEST(PackedFmaRounding, ReviewScalarAddRnIgnoresCallerRounding) {
+  ASSERT_EXIT(([] {
+    auto *ctx = GPGPU_Context(); GPGPUSim_Context(ctx);
+    ctx->ptx_reorder_enabled = ctx->ptx_reorder_sass_guided = false;
+    auto *symbols = ctx->gpgpu_ptx_sim_load_ptx_from_string(
+        ".version 8.7\n.target sm_100\n.address_size 64\n"
+        ".entry scalar_add_rounding() { .reg .f32 a,b,d; "
+        "add.rn.f32 d,a,b; ret; }\n", 98770);
+    ASSERT_NE(symbols, nullptr);
+    auto *entry = symbols->lookup_function("scalar_add_rounding");
+    kernel_info_t kernel(dim3(1), dim3(32), entry, 0);
+    ptx_thread_info thread(kernel);
+    thread.init(ctx->the_gpgpusim->g_the_gpu, nullptr, 0, 0, 0, 0, true);
+    thread.set_info(entry);
+    const auto *inst = entry->get_dyn_inst(entry->get_start_PC());
+    ptx_reg_t a, b; a.u32 = 0x3f800000; b.u32 = 0x33800000;
+    thread.set_reg(inst->src1().get_symbol(), a);
+    thread.set_reg(inst->src2().get_symbol(), b);
+    const int saved = std::fegetround();
+    for (int mode : {FE_TONEAREST, FE_TOWARDZERO, FE_DOWNWARD, FE_UPWARD}) {
+      std::fesetround(mode);
+      add_impl(inst, &thread);
+      EXPECT_EQ(thread.get_reg(inst->dst().get_symbol()).u32, 0x3f800000u);
+      EXPECT_EQ(std::fegetround(), mode);
+    }
+    std::fesetround(saved);
+    std::exit(testing::Test::HasFailure() ? 1 : 0);
+  }()), testing::ExitedWithCode(0), "");
+}

@@ -922,6 +922,10 @@ void ptx_recognizer::end_vector_operand() {
         default: break;
       }
     }
+    if (std::find(g_options.begin(), g_options.end(), GATHER4_OPTION) != g_options.end()) {
+      parse_assert(expected == 2, "gather4 requires tensor rank two.");
+      expected = 5;  // One column coordinate and four gathered row indices.
+    }
     parse_assert(expected != 0 && components.size() == expected,
                  "tensor coordinate count does not match instruction rank.");
     for (const operand_info &component : components) {
