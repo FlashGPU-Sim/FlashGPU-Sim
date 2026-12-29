@@ -556,15 +556,18 @@ step_result execute_warpsync(const instruction &inst, warp_state &state,
       state.pc = path.pc;
       return {step_status::kAdvanced, {}};
     }
-    if (frame.arrived_mask != frame.participating_mask)
+    if (frame.arrived_mask != frame.participating_mask) {
+      if (resume_saved_path(state, state.yielded_paths))
+        return {step_status::kAdvanced, {}};
       return unsupported(inst, "WARPSYNC is missing a divergent path");
+    }
     state.active_mask = frame.participating_mask;
     state.warp_sync_stack.pop_back();
   }
 
-  // A forward branch need not target WARPSYNC directly. When the fallthrough
-  // arm reaches it first, run any earlier deferred arm before crossing the
-  // synchronization point, then merge that arm when it reaches the same PC.
+  // Branch targets and saved resume PCs need not precede this WARPSYNC.
+  // Merge arrived arms by rendezvous PC, then schedule missing live siblings;
+  // numerical PC order does not establish whether a path has arrived.
   for (auto path = state.independent_paths.begin();
        path != state.independent_paths.end();) {
     if (path->pc == inst.pc) {
@@ -601,15 +604,10 @@ step_result execute_warpsync(const instruction &inst, warp_state &state,
     }
   }
 
-  const auto earlier_path = std::find_if(
-      state.independent_paths.rbegin(), state.independent_paths.rend(),
-      [&inst](const reconvergence_path &path) { return path.pc < inst.pc; });
-  if (earlier_path != state.independent_paths.rend()) {
-    const reconvergence_path path = *earlier_path;
-    state.independent_paths.erase(std::next(earlier_path).base());
-    state.independent_paths.push_back({inst.pc, state.active_mask});
-    state.active_mask = path.active_mask;
-    state.pc = path.pc;
+  const reconvergence_path waiting{inst.pc, state.active_mask};
+  if (resume_saved_path(state, state.yielded_paths) ||
+      resume_independent_path(state)) {
+    state.independent_paths.push_back(waiting);
     return {step_status::kAdvanced, {}};
   }
   advance(inst, state);
@@ -1022,7 +1020,8 @@ step_result execute_exit(const instruction &inst, warp_state &state,
       state.pc = path.pc;
       return {step_status::kAdvanced, {}};
     }
-    if (resume_saved_path(state, state.yielded_paths))
+    if (resume_saved_path(state, state.yielded_paths) ||
+        resume_independent_path(state, frame.participating_mask))
       return {step_status::kAdvanced, {}};
     if (frame.arrived_mask != frame.participating_mask)
       return unsupported(inst, "EXIT is missing a BSSY divergent path");
@@ -1053,6 +1052,8 @@ step_result execute_exit(const instruction &inst, warp_state &state,
       state.pc = path.pc;
       return {step_status::kAdvanced, {}};
     }
+    if (resume_saved_path(state, state.yielded_paths))
+      return {step_status::kAdvanced, {}};
     if (frame.arrived_mask != frame.participating_mask)
       return unsupported(inst, "EXIT is missing a WARPSYNC divergent path");
     if (frame.arrived_mask) {
@@ -1062,13 +1063,10 @@ step_result execute_exit(const instruction &inst, warp_state &state,
     }
     state.warp_sync_stack.pop_back();
   }
-  if (state.active_mask == 0 && !state.independent_paths.empty()) {
-    const reconvergence_path path = state.independent_paths.back();
-    state.independent_paths.pop_back();
-    state.active_mask = path.active_mask;
-    state.pc = path.pc;
+  if (state.active_mask == 0 &&
+      (resume_saved_path(state, state.yielded_paths) ||
+       resume_independent_path(state)))
     return {step_status::kAdvanced, {}};
-  }
   if (state.active_mask == 0)
     return {step_status::kExited, {}};
   advance(inst, state);
