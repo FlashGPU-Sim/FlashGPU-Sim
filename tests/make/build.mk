@@ -22,12 +22,12 @@ $(OBJ_DIR)/$(1)/%.cu.o: $(TEST_SRC_DIR)/%.cu $(TEST_HEADERS) \
 $(TOP_MAKEFILE) $(BUILD_MK) arch/$(1).toml $(ARCH_MANIFEST_SCRIPT)
 	@mkdir -p $$(dir $$@)
 	$$(NVCC) $$(NVCC_COMPILE_FLAGS) $$(INCLUDES) $$(GPGPUSIM_FLAGS) \
-		-c $$< -o $$@
+		-MMD -MP -MF $$@.d -MT $$@ -c $$< -o $$@
 
 $(OBJ_DIR)/$(1)/%.cc.o: $(TEST_SRC_DIR)/%.cc $(TEST_HEADERS) $(TOP_MAKEFILE) \
 $(BUILD_MK) arch/$(1).toml $(ARCH_MANIFEST_SCRIPT)
 	@mkdir -p $$(dir $$@)
-	$$(CXX) $$(CXXFLAGS) $$(INCLUDES) $$(GPGPUSIM_FLAGS) -c $$< -o $$@
+	$$(CXX) $$(CXXFLAGS) $$(INCLUDES) $$(GPGPUSIM_FLAGS) -MMD -MP -MF $$@.d -MT $$@ -c $$< -o $$@
 endef
 
 $(foreach arch,$(ARCHITECTURES),$(eval $(call REGISTER_ARCH_COMPILE_RULES,$(arch))))
@@ -66,3 +66,11 @@ endef
 $(foreach arch,$(ARCHITECTURES),\
   $(foreach test_group,$(STANDARD_TEST_GROUPS_$(arch)),\
     $(eval $(call REGISTER_STANDARD_TEST_GROUP,$(arch),$(test_group)))))
+
+# Compiler-generated dependencies include simulator headers outside TEST_HEADERS.
+# Keep this after group registration so only declared standard-test objects
+# are considered; a missing depfile is normal on the first build.
+STANDARD_TEST_DEPFILES := $(foreach arch,$(ARCHITECTURES),\
+  $(foreach group,$(STANDARD_TEST_GROUPS_$(arch)),\
+    $(addsuffix .d,$(TEST_GROUP_OBJECTS_$(arch)_$(group)))))
+-include $(STANDARD_TEST_DEPFILES)
