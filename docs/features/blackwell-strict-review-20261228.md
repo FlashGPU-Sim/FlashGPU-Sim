@@ -118,7 +118,14 @@ TMEM transfers, some CP/control completion paths and unequal scale layouts are
 not universally calibrated. The latest TMEM/YIELD/finite-wait evidence entries
 supersede older pending-status prose; historical logs are not deleted.
 
-## Repeatability finding R5 — open, reproduced on the baseline
+## Repeatability finding R5 — original evidence and subsequent resolution
+
+**2026-12-29 update:** the two affected workloads now repeat exactly at one and
+four threads after independent NoC fix `9ff3a2f6`. The cause was host-order
+selection of a TMA multicast master. See the
+[follow-up report](noc-multicast-determinism-20261229.md) for before/after cycles,
+unchanged numerical qualification and scope. The observations below are the
+original 2026-12-28 evidence, retained without retroactively changing its claims.
 
 The targeted comparison also exposed cycle repeatability differences. Numerical
 qualification is unchanged and config/cubin/recovered-PTX hashes match:
@@ -168,9 +175,10 @@ separately from the runtime version. This is a targeted gate, not a new 117-case
 sweep or a new hardware-error measurement.
 
 The confirmed functional/backend defects in this review are repaired. The
-remaining repeatability finding below prevents an exact-cycle determinism claim.
+original repeatability finding was subsequently resolved for the two affected
+workloads; the follow-up report defines the narrower validated determinism scope.
 R1/R2 have separate fix commits, and the timing-adapter extraction is isolated.
-The branch is ready for a draft PR update with this limitation recorded,
+The branch is ready for a draft PR update with the documented validation scope,
 subject to normal remote CI/review; this
 local review did not push or change any PR. Remaining limits above are explicit,
 not reasons to fit more timing constants before submission.
