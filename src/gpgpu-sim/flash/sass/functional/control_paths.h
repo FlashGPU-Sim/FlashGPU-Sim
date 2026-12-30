@@ -2,6 +2,8 @@
 
 #include "internal.h"
 
+#include <iterator>
+
 namespace flash_gpgpu_sim {
 namespace sass {
 namespace functional_detail {
@@ -31,6 +33,41 @@ inline bool resume_saved_path(warp_state &state,
   return false;
 }
 
+// Save an arm's control context down to the selected common ancestor. The
+// same operation applies when the sibling is outside every active BSSY.
+inline collective_return_path suspend_path(warp_state &state, uint64_t pc,
+                                           size_t common_depth) {
+  collective_return_path path;
+  path.pc = pc;
+  path.active_mask = state.active_mask;
+  path.common_stack.assign(state.reconvergence_stack.begin(),
+                           state.reconvergence_stack.begin() + common_depth);
+  while (state.reconvergence_stack.size() > common_depth) {
+    const auto id = state.reconvergence_stack.back();
+    path.local_frames.emplace_back(id, std::move(state.reconvergence[id]));
+    state.reconvergence[id] = reconvergence_state{};
+    state.reconvergence_stack.pop_back();
+  }
+  return path;
+}
+
+// WARPSYNC can park a BSSY sibling in this queue. EXIT must consult it before
+// declaring an enclosing frame incomplete, but must not borrow an unrelated
+// arm.
+inline bool resume_independent_path(warp_state &state,
+                                    uint32_t participants = 0xffffffffu) {
+  for (auto it = state.independent_paths.rbegin();
+       it != state.independent_paths.rend(); ++it) {
+    if (it->active_mask & ~participants)
+      continue;
+    state.pc = it->pc;
+    state.active_mask = it->active_mask;
+    state.independent_paths.erase(std::next(it).base());
+    return true;
+  }
+  return false;
+}
+
 inline step_result yield_to_sibling(const instruction &inst,
                                     warp_state &state) {
   bool participates = false;
@@ -55,16 +92,7 @@ inline step_result yield_to_sibling(const instruction &inst,
                     });
     if (frame.pending_paths.empty() && !saved_sibling)
       continue;
-    collective_return_path current;
-    current.pc = inst.pc + kInstructionBytes;
-    current.active_mask = state.active_mask;
-    current.common_stack = common;
-    while (state.reconvergence_stack.size() > depth) {
-      const auto id = state.reconvergence_stack.back();
-      current.local_frames.emplace_back(id, std::move(state.reconvergence[id]));
-      state.reconvergence[id] = reconvergence_state{};
-      state.reconvergence_stack.pop_back();
-    }
+    auto current = suspend_path(state, inst.pc + kInstructionBytes, depth);
     if (!frame.pending_paths.empty()) {
       const auto next = frame.pending_paths.back();
       frame.pending_paths.pop_back();
@@ -76,21 +104,26 @@ inline step_result yield_to_sibling(const instruction &inst,
     state.yielded_paths.push_back(std::move(current));
     return {step_status::kAdvanced, {}};
   }
-  // Implicit WARPSYNC frames and unstructured independent paths have no
-  // arm-local BSSY frames to suspend when the explicit stack is empty.
-  if (state.reconvergence_stack.empty()) {
-    auto &paths = state.warp_sync_stack.empty()
-                      ? state.independent_paths
-                      : state.warp_sync_stack.back().pending_paths;
+  // An independent sibling may live outside a path-local BSSY. Suspend the
+  // whole local stack, rather than letting that scope hide runnable siblings.
+  auto &paths = state.warp_sync_stack.empty()
+                    ? state.independent_paths
+                    : state.warp_sync_stack.back().pending_paths;
+  const bool saved_root = std::any_of(
+      state.yielded_paths.begin(), state.yielded_paths.end(),
+      [](const collective_return_path &p) { return p.common_stack.empty(); });
+  if (!paths.empty() || saved_root) {
+    auto current = suspend_path(state, inst.pc + kInstructionBytes, 0);
     if (!paths.empty()) {
       const auto next = paths.back();
       paths.pop_back();
-      paths.insert(paths.begin(),
-                   {inst.pc + kInstructionBytes, state.active_mask});
       state.pc = next.pc;
       state.active_mask = next.active_mask;
-      return {step_status::kAdvanced, {}};
+    } else if (!resume_saved_path(state, state.yielded_paths)) {
+      return unsupported(inst, "YIELD cannot restore independent sibling");
     }
+    state.yielded_paths.push_back(std::move(current));
+    return {step_status::kAdvanced, {}};
   }
   advance(inst, state);
   return {step_status::kAdvanced, {}};
