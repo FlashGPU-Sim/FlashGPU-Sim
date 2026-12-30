@@ -15,7 +15,7 @@ The same standards apply to all contributions, whether written manually or with 
 
 **Applicability.** A contribution must satisfy all standards applicable to its scope and effects. Throughout this document, **must** indicates a requirement, **should** indicates a default expectation that permits justified exceptions, and **encouraged** indicates an optional practice.
 
-Use the [PR Checklist](pr-checklist.md) to prepare your contribution. The [PR Review Guidelines](pr-review-guidelines.md) explain how reviewers apply these standards.
+Use the [PR Checklist](pr-checklist.md) to prepare your contribution. See [PR Review](pr-review.md) for how reviewers apply these standards.
 
 ## Contribution Value
 
