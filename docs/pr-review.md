@@ -39,7 +39,9 @@ Start with the author's responses to the
   including unlinked work by the same author. Compare implementations beyond
   shared prerequisites. Shared files or merge conflicts alone do not establish
   duplication. Ask the author to consolidate fragmented or duplicate work
-  and reconcile incompatible changes. When authors propose competing
+  and reconcile incompatible changes. When requesting consolidation, identify
+  the overlap and what to preserve from each PR. Consider extracting shared
+  functionality into a prerequisite PR. When authors propose competing
   solutions, help them agree on an approach before requesting more work.
 - **Readiness** — Pause if essential evidence is missing or a recurring flaw
   calls for a broader self-check. For example, several tests for native
@@ -57,8 +59,8 @@ Begin technical review only after all [required CI checks](workflows.md#pr-tests
 pass on the latest revision.
 
 Compare each [claim](pr-checklist.md#pr-description) with the
-[PR contents](pr-checklist.md#pr-contents). Trace effects through callers and
-downstream consumers beyond the diff. Use [change-specific checks](pr-checklist.md#change-specific-checklists)
+[PR contents](pr-checklist.md#pr-contents). Use
+[change-specific checks](pr-checklist.md#change-specific-checklists)
 and [self-checks](pr-checklist.md#self-check) to guide independent verification
 in proportion to risk. Authors need not report each self-check.
 
@@ -67,19 +69,21 @@ in proportion to risk. Authors need not report each self-check.
 | [Contribution Value](pr-standards.md#contribution-value) | Does the implementation deliver the benefit identified in Stage 1? |
 | [Technical Correctness](pr-standards.md#technical-correctness) | Does execution preserve required results, ordering, safety, and determinism? |
 | [Implementation Completeness](pr-standards.md#implementation-completeness) | Can users exercise the claimed capability through the intended entry point? |
-| [Modeling Evidence](pr-standards.md#modeling-evidence) | What supports each new or changed mechanism, assumption, or parameter? |
+| [Modeling Evidence](pr-standards.md#modeling-evidence) | Have changes to timing mechanisms or modeling assumptions, including unintended side effects, been identified? Are the modeling decisions justified by evidence or technical reasoning proportionate to their impact? |
 | [Validation](pr-standards.md#validation) | Do the tests and comparisons exercise the claimed path and expose plausible failures? |
 | [Maintainability](pr-standards.md#maintainability) | What concrete maintenance risks does the change introduce or worsen? |
 
-- **Review coverage** — Check related paths for the same defect. Unless review
-  is paused, continue through all applicable standards. For example, after
-  finding a PTX arithmetic bug, check related forms and still verify timing
-  integration where applicable. Revisit [Stage 1](#stage-1-initial-assessment)
-  if another PR overlaps. Recheck the scope and report known blockers together.
+- **Change impact analysis** — Compare the affected execution paths before and
+  after the change. Identify which assumptions about state, ownership, ordering,
+  or resource usage may no longer hold. Check how these changes affect other
+  components, including unchanged code. For example, reserving queue capacity
+  earlier may affect backpressure, occupancy statistics, and concurrent access
+  to shared counters.
 - **Evidence** — Establish the trigger and impact by reproducing the failure
-  or tracing a code path that violates a requirement. If unsure, run a focused
-  test or ask a question. A check you have yet to run does not imply that
-  the author omitted required evidence.
+  or tracing a code path that violates a requirement. Where useful, identify
+  invariants and design targeted checks that could expose violations.
+  If unsure, run a focused test or ask a question. A check you have yet to run
+  does not imply that the author omitted required evidence.
 - **[Regression coverage](pr-standards.md#regression-coverage)** — Would the
   test catch the original failure for the right reason? Compare both revisions
   or restore the defect in an isolated copy if needed. Check that the suite
@@ -88,6 +92,17 @@ in proportion to risk. Authors need not report each self-check.
 - **Maintainability** — When a PR adds or substantially expands a C++ source
   or header file over 1,000 lines, check for duplication or unrelated
   responsibilities. Length alone never blocks approval.
+- **Review coverage** — After finding a blocker, check related paths for similar
+  defects and continue through all applicable standards. Before reaching a
+  decision, check that the review covers all three areas.
+
+  - The capabilities claimed by the PR.
+  - The mechanisms actually changed and their downstream effects.
+  - All applicable [PR Standards](pr-standards.md).
+
+  Investigate remaining gaps that could affect the decision. Report known
+  blockers together, and revisit [Stage 1](#stage-1-initial-assessment) if
+  another PR overlaps.
 
 #### Review Scope and Responsibility
 
@@ -114,8 +129,10 @@ the affected behavior. The author may avoid the faulty path, depend on a
   rewrites in full. Revisit [Stage 1](#stage-1-initial-assessment) if the goal
   or scope has materially changed.
 - **Verification** — Recheck prior blockers under the original conditions.
-  Look for regressions and lost test coverage. Reopen settled questions only
-  when changes or [new evidence](#newly-identified-issues) warrant it.
+  Look for regressions and lost test coverage. After consolidation, verify
+  that the resulting PR preserves the agreed functionality and regression
+  coverage from each original PR. Reopen settled questions only when changes
+  or [new evidence](#newly-identified-issues) warrant it.
 
 ### Stage 4. Pre-merge Review
 
@@ -141,6 +158,10 @@ A confirmed violation of a *must* requirement blocks approval. Accept justified
 exceptions to *should* requirements. Missing required evidence can block
 approval. Treat *encouraged* practices, personal preferences, and improvements
 outside the agreed scope as optional.
+
+A difference from the previous implementation alone does not establish a
+regression. When the intent or rationale behind a modeling change is unclear,
+seek clarification before treating it as a blocker.
 
 ### Review Outcomes
 
@@ -180,7 +201,13 @@ Acknowledge any missed blocker and explain changes to earlier conclusions.
 ## Review Feedback
 
 Keep feedback concise, professional, and actionable. Group related findings
-and omit trivial, unrelated comments. Adapt this optional template as needed.
+and omit trivial, unrelated comments. Leave implementation details to the author.
+
+When the implementation differs from the PR description, explain the discrepancy.
+If the project has a clear preference, state the expected behavior. Otherwise,
+ask the author to clarify the intent and resolve the discrepancy.
+
+Adapt this optional template as needed.
 
 ```markdown
 [Briefly acknowledge the contribution and summarize your assessment.]

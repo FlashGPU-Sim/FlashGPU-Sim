@@ -34,6 +34,8 @@ link to detailed evidence. If several checks use the same evidence, report it on
 #### Changes
 
 - [ ] Explain how the implementation addresses the problem in [Motivation](#motivation).
+- [ ] Describe any changes to timing mechanisms or modeling assumptions,
+  including those introduced as side effects of other changes.
 
 #### Modeling Evidence
 
@@ -42,6 +44,8 @@ and examples of supporting evidence.
 
 - [ ] Explain how the evidence supports each modeling decision.
   Distinguish measurements, inferences, and assumptions.
+  A concise technical rationale may be sufficient for minor modeling changes,
+  particularly when direct hardware measurements are impractical.
 - [ ] Give the meaning, source, and units of new or changed parameters,
   including GPU configuration values, where applicable.
 
