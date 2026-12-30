@@ -87,6 +87,8 @@ Disabling Online tracking suppresses launch and argument capture while the origi
 
 Before an enabled launch, TritonTrace serializes tensor inputs and keeps tensor snapshots. After the launch, it synchronizes the device and compares each tensor with its snapshot. Modified tensors are saved as reference outputs and included in the launch-specific validation harness.
 
+Dense tensors are captured as raw bytes, preserving BF16 and FP8 payloads even though NumPy does not support every PyTorch dtype. BF16 output validation is supported. Generated harnesses do not yet validate FP8 output values and report those dtypes as unsupported. FP8 inputs are compared by their byte representation when detecting modified outputs.
+
 ### Offline Capture
 
 Offline mode intercepts the same `kernel[grid](*args)` call and compiles it for an explicit CUDA architecture before Triton queries an active device:

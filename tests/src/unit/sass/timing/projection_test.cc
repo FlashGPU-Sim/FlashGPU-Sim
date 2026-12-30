@@ -1348,6 +1348,28 @@ TEST(SassTimingProjectionTest, UnpackDecoderRejectsInvalidSelectors) {
     EXPECT_EQ(std::vector<int>(inst.arch_reg.src, inst.arch_reg.src + inst.incount), expected);
   }
 }
+} // namespace
+
+namespace {
+TEST(SassTimingProjectionTest, ReviewCreduxFloatHasTimingAndDependencies) {
+  ASSERT_EXIT({
+    const timing_instruction inst(official_instruction(0, "CREDUX.MAX.F32", "UR4,R2"));
+    EXPECT_EQ(inst.outcount, 1u);
+    EXPECT_EQ(inst.arch_reg.dst[0], 261);
+    EXPECT_EQ(inst.incount, 1u);
+    EXPECT_EQ(inst.arch_reg.src[0], 3);
+    std::exit(testing::Test::HasFailure() ? 1 : 0);
+  }, testing::ExitedWithCode(0), "");
+}
+TEST(SassTimingProjectionTest, ReviewDiscardedWideConversionDoesNotWriteUniformRegister) {
+  const timing_instruction inst(official_instruction(0, "F2I.U64.TRUNC", "RZ,R1"));
+  EXPECT_EQ(inst.outcount, 0u);
+  EXPECT_EQ(inst.get_register_file_destination_count(), 0u);
+  EXPECT_EQ(inst.incount, 1u);
+}
+} // namespace
+
+namespace {
 TEST(SassTimingProjectionTest, GatherImplicitRegisterSpans) {
   for (const char *opcode : {"UTMALDG.2D.GATHER4", "UTMALDG.2D.GATHER4.2CTA",
                               "UTMAPF.L2.2D.GATHER4"}) {
