@@ -83,6 +83,9 @@ TEST_GROUP_EXTRA_OBJECTS_sm120_unit := \
 	$(OBJ_DIR)/sm120/support/sass_functional_wgmma.cc.o \
 	$(OBJ_DIR)/sm120/support/sass_tensor_map.cc.o \
 	$(OBJ_DIR)/sm120/support/sass_timing_projection.cc.o \
+	$(OBJ_DIR)/sm120/support/sass_projection_classification.cc.o \
+	$(OBJ_DIR)/sm120/support/sass_projection_registers.cc.o \
+	$(OBJ_DIR)/sm120/support/sass_timing_profile.cc.o \
 	$(OBJ_DIR)/sm120/support/sass_sassir_decoder.cc.o \
 	$(OBJ_DIR)/sm120/support/sass_operand_parser.cc.o \
 	$(OBJ_DIR)/sm120/support/sm90_control.cc.o \
@@ -629,3 +632,18 @@ $(OBJ_DIR)/sm100/host_checks/tcgen05_boundary_test.cc.o: \
   $(SRC_DIR)/gpgpu-sim/flash/tb_cluster.h \
   $(SRC_DIR)/abstract_hardware_model.h \
   $(UNIT_SIM_BUILD_DIR)/cuda-sim/ptx.tab.h
+
+$(OBJ_DIR)/sm120/support/sass_projection_classification.cc.o: \
+$(SRC_DIR)/gpgpu-sim/flash/sass/timing/projection_classification.cc $(SASS_HOST_HEADERS) $(UNIT_MK)
+	@mkdir -p $(dir $@)
+	$(CXX) $(CXXFLAGS) $(INCLUDES) $(GPGPUSIM_FLAGS) -c $< -o $@
+
+$(OBJ_DIR)/sm120/support/sass_projection_registers.cc.o: \
+$(SRC_DIR)/gpgpu-sim/flash/sass/timing/projection_registers.cc $(SASS_HOST_HEADERS) $(UNIT_MK)
+	@mkdir -p $(dir $@)
+	$(CXX) $(CXXFLAGS) $(INCLUDES) $(GPGPUSIM_FLAGS) -c $< -o $@
+
+$(OBJ_DIR)/sm120/support/sass_timing_profile.cc.o: \
+$(SRC_DIR)/gpgpu-sim/flash/sass/timing/timing_profile.cc $(SASS_HOST_HEADERS) $(UNIT_MK)
+	@mkdir -p $(dir $@)
+	$(CXX) $(CXXFLAGS) $(INCLUDES) $(GPGPUSIM_FLAGS) -c $< -o $@
