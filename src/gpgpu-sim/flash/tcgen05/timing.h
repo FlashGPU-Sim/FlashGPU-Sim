@@ -32,6 +32,8 @@ struct tcgen05_thread_stream_key_t {
 struct tcgen05_warp_stream_key_t {
   unsigned hw_cta_id = 0;
   unsigned warp_id = 0;
+  // Service placement metadata, deliberately excluded from key identity:
+  // waits drain the warp stream across scheduler partitions.
   unsigned partition = 0;
 
   bool operator<(const tcgen05_warp_stream_key_t &other) const;

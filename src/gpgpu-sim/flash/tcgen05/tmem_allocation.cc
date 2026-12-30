@@ -59,7 +59,7 @@ bool tcgen05_tmem_manager_t::can_alloc(const tcgen05_tmem_scope_t &scope,
                                        const tcgen05_tmem_scope_t *peer) const {
   std::lock_guard<tcgen05_tmem_spinlock_t> lock(m_mutex);
   const auto *state = find_scope(scope);
-  if (peer && state && state->pending_pair) {
+  if (peer && state && state->allocation_receipt_pending) {
     assert(state->pair_receipt.ncols == ncols);
     return true;
   }
@@ -71,14 +71,14 @@ bool tcgen05_tmem_manager_t::prepare_alloc(const tcgen05_tmem_scope_t &scope,
                                            const tcgen05_tmem_scope_t *peer) {
   std::lock_guard<tcgen05_tmem_spinlock_t> lock(m_mutex);
   auto &state = get_or_create_scope(scope);
-  if (state.pending_pair) {
+  if (state.allocation_receipt_pending) {
     assert(state.pair_receipt.ncols == ncols);
     return true;
   }
   if (peer) {
     state.requested_pair_columns = ncols;
     auto &other = get_or_create_scope(*peer);
-    if (other.pending_pair || !other.requested_pair_columns)
+    if (other.allocation_receipt_pending || !other.requested_pair_columns)
       return false;
     assert(other.requested_pair_columns == ncols &&
            "Mismatched paired allocation sizes");
@@ -89,13 +89,13 @@ bool tcgen05_tmem_manager_t::prepare_alloc(const tcgen05_tmem_scope_t &scope,
   // Reserve while holding the same lock as the capacity test. A peer SM may
   // issue concurrently; a check-then-allocate sequence would race with it.
   reserve(state, scope, base, ncols);
-  state.pending_pair = true;
+  state.allocation_receipt_pending = true;
   state.pair_receipt = {base, ncols};
   state.requested_pair_columns = 0;
   if (peer) {
     auto &other = get_or_create_scope(*peer);
     reserve(other, *peer, base, ncols);
-    other.pending_pair = true;
+    other.allocation_receipt_pending = true;
     other.pair_receipt = {base, ncols};
     other.requested_pair_columns = 0;
   }
@@ -129,9 +129,9 @@ uint32_t tcgen05_tmem_manager_t::alloc(const tcgen05_tmem_scope_t &scope,
                                        const tcgen05_tmem_scope_t *peer) {
   std::lock_guard<tcgen05_tmem_spinlock_t> lock(m_mutex);
   auto &state = get_or_create_scope(scope);
-  if (state.pending_pair) {
+  if (state.allocation_receipt_pending) {
     assert(state.pair_receipt.ncols == ncols);
-    state.pending_pair = false;
+    state.allocation_receipt_pending = false;
     return state.pair_receipt.base;
   }
   const auto base = free_base(scope, ncols, peer);
@@ -139,9 +139,9 @@ uint32_t tcgen05_tmem_manager_t::alloc(const tcgen05_tmem_scope_t &scope,
   reserve(state, scope, base, ncols);
   if (peer) {
     auto &other = get_or_create_scope(*peer);
-    assert(!other.pending_pair && "Unconsumed paired allocation");
+    assert(!other.allocation_receipt_pending && "Unconsumed paired allocation");
     reserve(other, *peer, base, ncols);
-    other.pending_pair = true;
+    other.allocation_receipt_pending = true;
     other.pair_receipt = {base, ncols};
   }
   return base;

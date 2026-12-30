@@ -154,7 +154,9 @@ private:
     tcgen05_a_collectors a_collectors;
     uint32_t last_allocation_ncols = 0;
     bool permit_relinquished = false;
-    bool pending_pair = false;
+    // prepare_alloc reserves capacity before alloc consumes the receipt.
+    // This phase applies to both single-CTA and paired allocations.
+    bool allocation_receipt_pending = false;
     allocation_t pair_receipt{};
     uint32_t requested_pair_columns = 0;
     bool requested_pair_free = false;
