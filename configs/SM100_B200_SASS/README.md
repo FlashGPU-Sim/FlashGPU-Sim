@@ -1,8 +1,14 @@
 # B200 SASS calibrated profile
 
-Status: qualified as the current B200 SASS production baseline on 2026-11-28, with the timing limitations listed below. All 59 workloads completed; numerical acceptance is documented in `qualification.json`. This is not a claim that all outputs are bit-exact or every kernel is within 15% timing error.
+Status: historical B200 SASS profile qualification from 2026-11-28, for source `f34fd18c` and the frozen runtime listed below. These measurements do not automatically qualify later simulator revisions. All 59 workloads completed; numerical acceptance is documented in `qualification.json`. This is not a claim that all outputs are bit-exact or every kernel is within 15% timing error.
 
-Use all three files together in the simulation working directory: `gpgpusim.config`, `config_ampere_islip.icnt`, `sass_primary_hints.rules`. SASS is explicitly experimental. This opt-in profile does not change the public PTX/B200 default preset.
+Use all three files together in the simulation working directory: `gpgpusim.config`, `config_ampere_islip.icnt`, `sass_primary_hints.rules`. SASS is explicitly experimental. Selecting this opt-in profile does not modify the separate `SM100_B200` preset. The two presets differ in timing and scheduling choices, not only frontend selection.
+
+## Profile identity and version boundary
+
+`SM100_B200` explicitly enables `-gpgpu_tmem_b200_extended_timing 1`. This historical SASS profile omits that option and uses its disabled default. Its GTO and transport choices also differ. Do not use the two presets as a controlled PTX-versus-SASS comparison; use the same configuration and change only frontend selection for that purpose.
+
+`qualification.json` preserves the original source/runtime and configuration hashes. The three configuration files still match those hashes. Current-source functional tests, timing calibration and full-workload performance acceptance are separate claims; see `docs/features/blackwell-integration-20261230.md` for the latest integration boundary. No timing switch is changed by this documentation update.
 
 ## Fixed choices
 
@@ -32,7 +38,7 @@ Scope is the 59 original DSV4 DeepInfer B200 SASS workloads, global B4096 / loca
 
 ## Confirmed regression attribution (2026-11-28)
 
-Restoring only ready-MSHR release width 2 on the frozen feature runtime changes the C4/C128/Index compression projection cycle errors from +78.11/+75.91/+69.74% to +17.74/+17.24/+14.62%; QKV-A changes from +34.60% to -2.89%. Historical private errors were +18.51/+16.90/+12.89% and -2.08%. All four complete sparse residual sets are identical to their reviewed references. This explains approximately 97–102% of the added private-to-feature cycles without enabling transport optimizations. The complete profile qualification is now finished; see the results below.
+Restoring only ready-MSHR release width 2 on the frozen feature runtime changes the C4/C128/Index compression projection cycle errors from +78.11/+75.91/+69.74% to +17.74/+17.24/+14.62%; QKV-A changes from +34.60% to -2.89%. Historical private errors were +18.51/+16.90/+12.89% and -2.08%. All four complete sparse residual sets are identical to their reviewed references. This explains approximately 97–102% of the added private-to-feature cycles without enabling transport optimizations. The historical profile qualification completed at the frozen source above; its results follow.
 
 ## Final 59-workload qualification
 
@@ -56,4 +62,4 @@ Known cycle-error exceptions:
 | pro-compressed-norm-rope-store-c4-d128 | 1 | 6.400 | +16.21% |
 | indexer-schedule | 0 | 10.368 | -15.23% |
 
-These are retained limitations, not accepted as accurate hardware predictions. In particular, some small-kernel errors remain worse than the historical private branch. No kernel-specific switch overrides are used. Public PTX defaults and the legacy width-1 default remain unchanged.
+These are retained limitations, not accepted as accurate hardware predictions. In particular, some small-kernel errors remain worse than the historical private branch. No kernel-specific switch overrides are used. This SASS preset does not override the separate PTX preset. The shared release-width option retains its legacy default of 1.

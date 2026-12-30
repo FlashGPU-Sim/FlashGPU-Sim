@@ -1,0 +1,103 @@
+# Blackwell draft integration — 2026-12-30
+
+PR #71 remains draft. This document supersedes the integration/dependency status
+in the December 25 review; dated hardware and performance evidence retains its
+original source, binary and configuration boundaries.
+
+## Integration and scope
+
+Public `flash` is integrated through `ad8ff932`. PR #76 is integrated through
+`59b62668`, including backward WARPSYNC, early EXIT, local BSSY and independent
+barrier-register reuse regressions. Existing published branch history is retained
+with explicit merge commits; no force-push or duplicated control implementation.
+
+The previously listed #64, #65, #77 and #185 prerequisites are already in public.
+Outstanding independent prerequisites are #76 and public fixes #187–190:
+
+| PR | Existing equivalent in this draft | Reconciliation |
+|---|---|---|
+| #187 | Deterministic multicast admission | Production patch reverse-applies cleanly; retained NoC regressions |
+| #188 | Static shared alignment | Production patch reverse-applies cleanly; retained both explicit-alignment and uneven-array tests |
+| #189 | Transitive test header dependencies | `tests/make/build.mk` matches; CI includes dependency tests alongside feature checks |
+| #190 | Retired CTA ready-event cleanup | Same ready-event erase block; feature also cleans owner maps; existing regression covers arrivals, LD/ST releases and slot reuse |
+
+These fixes are not new TCGen05 features and should be reviewed/merged separately.
+No additional independent public bug was established by this cleanup.
+
+Scope remains Blackwell/SM100, with shared functional/timing backends and PTX/SASS
+adapters. Rubin/SM107, 3D placement, custom mesh and ICC/GCC remain excluded.
+Unmeasured instruction combinations and timing fallbacks are not qualified by a
+successful workload sweep; see the functional coverage matrix and strict review.
+
+## Behavior-preserving organization
+
+The former 1,608-line SASS timing projection is separated into:
+
+- `projection_classification.cc`: execution class, timing and instruction metadata.
+- `projection_registers.cc`: dependency and physical register-file spans.
+- `timing_profile.cc`: configuration parsing and validation.
+- `timing_projection.cc`: normalized instruction assembly and dynamic barrier effects.
+- `projection_internal.h`: private shared helpers and projection entry points.
+
+All 43 original function bodies retain identical C++ tokens and multiplicity,
+including dependency order and timing metadata. Formatting, namespace placement
+and linkage are excluded from that mechanical comparison. Existing projection
+fixtures independently verify register spans, zero registers, masks, transfer
+widths and copied metadata. Both production and standalone SM120 test builds
+include the new translation units; duplicate tests/manifests introduced by
+integration are reconciled rather than compiled twice.
+
+TMEM's `pending_pair` flag is renamed `allocation_receipt_pending`: it also marks
+a single-CTA reservation awaiting consumption. This changes no state transition.
+Warp-stream keys explicitly document that scheduler partition is service metadata,
+not part of warp-scoped wait identity. No lock, capacity or latency policy changes.
+
+The broader typed transfer-description consolidation is left as a nonblocking
+follow-up. This cleanup does not rewrite adapters or add another timing model.
+
+## Configuration and evidence boundaries
+
+No configuration values change. `SM100_B200` explicitly selects extended B200 TMEM
+timing; the historical `SM100_B200_SASS` profile leaves it disabled and differs in
+scheduling/transport choices too. These are separate hardware-model profiles,
+not a frontend-only A/B comparison. Frontend comparisons use the same profile.
+
+The SASS profile's three configuration hashes still match its November 28 receipt.
+Its performance figures qualify source `f34fd18c` and that frozen runtime only.
+The last completed full 59-SASS/58-PTX DeepInfer acceptance belongs to `17be370a`.
+Neither historical result is attributed to the new candidate without rerunning it.
+
+## Current validation
+
+Production-code checkpoint: `58a20b32`; subsequent `ebfb693d` adds only the PR188
+host test. Frozen runtime and decoder hashes are recorded in
+`runs/pr71-cleanup-20261230/runtime/runtime-provenance.json` in the evidence workspace.
+
+Completed on the assembled candidate:
+
+- Release library build; 475 SM100 unit tests, 739 SM120/SASS unit tests and 20
+  PTX host/parser tests pass. The latest PR76 control regressions are included.
+- 43-function projection token comparison, recurrence regeneration and architecture
+  manifest validation pass. C++ and NVCC transitive-header dependency checks pass.
+- The 175-test PTX half of the numerical fixture gate passes. The SASS half is
+  running at publication; this is not yet a completed dual-frontend qualification.
+
+The local queue runs the full 175-test dual-frontend suite, then repeats the PTX
+gate and SASS FP4 indexer at 1/4 threads. Only if those checks pass (including
+complete numerical-residual and cycle/counter comparisons) does it start the
+117-entry DeepInfer sweep. The sweep uses four workers with four simulator
+threads each, retaining the existing two-heavy-MoE memory limit while other jobs
+fill available slots. Captured inputs, cubins and correctness profiles are reused;
+there is no new native collection, preprocessing or production-profile claim.
+
+Live workspace evidence: `runs/pr71-cleanup-20261230/pipeline.json`,
+`functional-gate-final/report.json`, `fixed-summary.json`, `preflight.json`, and
+`regression/report.json` when created. Pending stages are not counted as passed.
+The final report must be reviewed before this draft can become ready.
+
+The first direct host invocation used container-compiled absolute fixture paths:
+SM120 stopped on a missing SASS file, and two SM100 checks could not locate the
+repository config. The complete suites were rerun in their build container and
+passed; these were harness path failures, not disabled tests or relaxed checks.
+
+This evidence does not replace hosted CI on the pushed head or maintainer review.
