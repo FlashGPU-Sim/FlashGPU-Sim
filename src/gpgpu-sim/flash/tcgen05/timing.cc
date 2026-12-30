@@ -244,6 +244,14 @@ tcgen05_unit_t::take_completion_events() {
 }
 
 void tcgen05_unit_t::cleanup_cta(unsigned hw_cta_id) {
+  // A ready event can still be waiting for shader delivery. Do not let an
+  // arrival or wait release from this CTA reach a later occupant of its slot.
+  m_completion_events.erase(
+      std::remove_if(m_completion_events.begin(), m_completion_events.end(),
+                     [hw_cta_id](const tcgen05_completion_event_t &event) {
+                       return event.hw_cta_id == hw_cta_id;
+                     }),
+      m_completion_events.end());
   m_pending_ops.erase(
       std::remove_if(m_pending_ops.begin(), m_pending_ops.end(),
                      [hw_cta_id](const pending_op_t &op) {
