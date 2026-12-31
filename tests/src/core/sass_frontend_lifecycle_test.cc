@@ -729,4 +729,76 @@ TEST(SassBarrierTimingTest, StoredInitialParityReachesTiming) {
   ASSERT_EXIT(CheckNativeBarrierEffects(true, true, true),
               testing::ExitedWithCode(0), "");
 }
+
+void CheckNativeArrivalWakesBeforeTimeout(bool expect_tx) {
+  gpgpu_context ctx;
+  gpgpu_sim_config config(&ctx);
+  auto *options = option_parser_create();
+  ctx.ptx_reg_options(options);
+  ctx.instruction_timing.reg_options(options);
+  icnt_reg_options(options);
+  config.reg_options(options);
+  option_parser_cfgfile(options, "gpgpusim.config");
+  const char *args[] = {"arrival-wake-test", "-gpgpu_n_clusters", "1",
+                       "-gpgpu_n_cores_per_cluster", "1", "-network_mode", "2",
+                       "-gpgpu_mbarrier_trywait_latency", "1000",
+                       "-gpgpu_mbarrier_arrive_latency", "0",
+                       "-gpgpu_mbarrier_predicate_latency", "0",
+                       "-gpgpu_mbarrier_phase_wakeup_latency", "7"};
+  option_parser_cmdline(options, sizeof(args) / sizeof(args[0]), args);
+  config.init();
+  TestGpu gpu(config, &ctx);
+  gpu.init();
+  auto *core = gpu.core();
+  active_mask_t mask;
+  mask.set(0);
+  warp_set_t warps;
+  for (unsigned w = 0; w < 2; ++w) {
+    core->get_shd_warp(w)->init(0, 0, w, mask, w, 0);
+    warps.set(w);
+  }
+  barrier_set_t barriers(core, 64, 32, 16, 32);
+  barriers.allocate_barrier(0, warps);
+  barriers.initialize_native_stored_barrier(0, 0, 0x100, 1, false);
+  warp_inst_t wait(gpu.getShaderCoreConfig());
+  wait.op = MBARRIER_OP;
+  wait.issue(mask, 0, 0, 0, 0, 0);
+  inst_t::mbarrier_static_info_t op;
+  op.operation = inst_t::mbarrier_static_info_t::MBARRIER_TRY_WAIT;
+  wait.set_mbarrier_static_info(op);
+  inst_t::mbarrier_info_t info;
+  info.bar_id = 0x100;
+  info.bar_parity = false;
+  wait.set_mbarrier_info(0, info);
+  barriers.warp_reaches_mbarrier(0, 0, wait, mask, nullptr, 0);
+  if (!barriers.warp_waiting_at_barrier(0)) std::exit(2);
+
+  gpu.gpu_sim_cycle = 10;
+  warp_inst_t arrive(gpu.getShaderCoreConfig());
+  arrive.op = MBARRIER_OP;
+  arrive.issue(mask, 1, 10, 1, 0, 0);
+  op.operation = inst_t::mbarrier_static_info_t::MBARRIER_ARRIVE_EXPECT_TX;
+  op.arrive = true;
+  op.expect_tx = expect_tx;
+  arrive.set_mbarrier_static_info(op);
+  // A zero-byte expect_tx still arrives and can complete the phase.
+  info.bar_count = expect_tx ? 0 : 1;
+  arrive.set_mbarrier_info(0, info);
+  barriers.warp_reaches_mbarrier(0, 1, arrive, mask, nullptr, 1);
+  for (; gpu.gpu_sim_cycle < 17; ++gpu.gpu_sim_cycle) {
+    barriers.cycle();
+    if (!barriers.warp_waiting_at_barrier(0)) std::exit(3);
+  }
+  barriers.cycle();
+  std::exit(barriers.warp_waiting_at_barrier(0) ? 4 : 0);
+}
+
+TEST(SassBarrierTimingTest, NativeArrivalNotifiesSuspendedQuery) {
+  ASSERT_EXIT(CheckNativeArrivalWakesBeforeTimeout(false),
+              testing::ExitedWithCode(0), "");
+}
+TEST(SassBarrierTimingTest, NativeArriveExpectTxNotifiesSuspendedQuery) {
+  ASSERT_EXIT(CheckNativeArrivalWakesBeforeTimeout(true),
+              testing::ExitedWithCode(0), "");
+}
 }  // namespace

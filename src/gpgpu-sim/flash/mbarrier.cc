@@ -2096,13 +2096,13 @@ void barrier_set_t::warp_reaches_mbarrier(
         auto released_warps = m_mbarrier_manager.arrive(
             m_shader->get_gpu(), thread_index, addr, arrival_count);
         trace_state("arrive_expect_tx", addr, count, false);
-        release_warps(released_warps);
+        notify_mbarrier_phase_change(released_warps);
 
       } else if (is_arrive) {
         auto released_warps = m_mbarrier_manager.arrive(
             m_shader->get_gpu(), thread_index, addr, count);
         trace_state("arrive", addr, count, false);
-        release_warps(released_warps);
+        notify_mbarrier_phase_change(released_warps);
 
       } else if (is_expect_tx) {
         m_mbarrier_manager.expect_tx(m_shader->get_gpu(), thread_index, addr,
