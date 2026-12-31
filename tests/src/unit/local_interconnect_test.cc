@@ -1,4 +1,7 @@
 #include <gtest/gtest.h>
+#include <atomic>
+#include <thread>
+#include <numeric>
 
 #include "../../../libcuda/gpgpu_context.h"
 #include "../../../src/gpgpu-sim/gpu-sim.h"
@@ -170,6 +173,107 @@ TEST(LocalInterconnectTest, RequestMulticastOrdersGenerationBoundariesByInput) {
       EXPECT_EQ(router.packets_num, 3u);
       EXPECT_FALSE(router.Busy());
     }
+  }
+}
+
+TEST(LocalInterconnectTest, ParallelBackpressureCountersEqualPerInputSum) {
+  auto config = NumericConfig(iSLIP, 1, 1);
+  config.in_buffer_limit = 1;
+  config.tma_request_multicast = 1;
+  xbar_router router(0, REQ_NET, 4, 1, config);
+  // Staging reserves slots without dereferencing the payload until admission.
+  int payload[4] = {};
+  for (unsigned input = 0; input < 4; ++input)
+    router.Push(input, 4, &payload[input], 32);
+  std::atomic<bool> start{false};
+  std::vector<std::thread> workers;
+  for (unsigned input = 0; input < 4; ++input)
+    workers.emplace_back([&, input] {
+      while (!start.load(std::memory_order_acquire)) {}
+      for (unsigned i = 0; i < 100000; ++i)
+        router.Has_Buffer_In(input, 1, true);
+    });
+  start.store(true, std::memory_order_release);
+  for (auto &worker : workers) worker.join();
+  const auto sum = std::accumulate(router.input_full_events.begin(),
+                                   router.input_full_events.end(), 0ull);
+  EXPECT_EQ(sum, 400000u);
+  EXPECT_EQ(router.in_buffer_full, sum);
+}
+
+TEST(LocalInterconnectTest, PeakOccupancyCountsReservedSlotsBeforeMerging) {
+  memory_config memory(GPGPU_Context());
+  memory.SST_mode = true;
+  memory.icnt_flit_size = 32;
+  mem_access_t x(TMA_ACC_R, 0x100, 32, false, GPGPU_Context());
+  mem_access_t y(TMA_ACC_R, 0x200, 32, false, GPGPU_Context());
+  mem_fetch master(x, nullptr, 0, 8, 0, 0, 0, &memory, 0);
+  mem_fetch waiter(x, nullptr, 0, 8, 0, 1, 1, &memory, 0);
+  mem_fetch other(y, nullptr, 0, 8, 0, 1, 1, &memory, 0);
+  for (bool reverse : {false, true}) {
+    auto config = NumericConfig(iSLIP, 1, 1);
+    config.in_buffer_limit = 2;
+    config.tma_request_multicast = 1;
+    xbar_router router(0, REQ_NET, 2, 1, config);
+    router.Push(0, 2, &master, 32);
+    router.Push(1, 2, reverse ? &other : &waiter, 32);
+    router.Push(1, 2, reverse ? &waiter : &other, 32);
+    EXPECT_EQ(router.max_input_occupancy[1], 2u);
+    router.Advance();
+    EXPECT_EQ(router.max_input_occupancy[1], 2u);
+    EXPECT_EQ(router.packets_num, 2u);
+    EXPECT_EQ(router.input_pushes[1], 1u);
+  }
+}
+
+TEST(LocalInterconnectTest, PopAdmitsEarlierPushBeforeClosingMasterGeneration) {
+  memory_config memory(GPGPU_Context());
+  memory.SST_mode = true;
+  memory.icnt_flit_size = 32;
+  mem_access_t access(TMA_ACC_R, 0x100, 32, false, GPGPU_Context());
+  mem_fetch first(access, nullptr, 0, 8, 0, 0, 0, &memory, 0);
+  mem_fetch second(access, nullptr, 0, 8, 0, 1, 1, &memory, 0);
+  for (auto arbiter : {NAIVE_RR, iSLIP}) {
+    auto config = NumericConfig(arbiter, 1, 1);
+    config.tma_request_multicast = 1;
+    xbar_router router(0, REQ_NET, 2, 1, config);
+    router.Push(0, 2, &first, 32);
+    router.Advance();
+    router.Push(1, 2, &second, 32);
+    // Production L2 consumers pop before the next interconnect Advance.
+    EXPECT_EQ(router.Pop(2), &first);
+    EXPECT_EQ(router.Pop(2), &second);
+    router.Advance();
+    EXPECT_EQ(router.Pop(2), nullptr);
+    EXPECT_EQ(router.packets_num, 1u);
+    EXPECT_EQ(router.input_grants[0] + router.input_grants[1], 1u);
+    EXPECT_FALSE(router.Busy());
+  }
+}
+
+TEST(LocalInterconnectTest, ParallelPushAndPreAdvancePopKeepCanonicalMaster) {
+  memory_config memory(GPGPU_Context());
+  memory.SST_mode = true;
+  memory.icnt_flit_size = 32;
+  mem_access_t access(TMA_ACC_R, 0x100, 32, false, GPGPU_Context());
+  std::vector<std::unique_ptr<mem_fetch>> requests;
+  for (unsigned input = 0; input < 4; ++input)
+    requests.emplace_back(new mem_fetch(access, nullptr, 0, 8, 0, input, input, &memory, 0));
+  for (unsigned repeat = 0; repeat < 32; ++repeat) {
+    auto config = NumericConfig(iSLIP, 1, 1);
+    config.tma_request_multicast = 1;
+    xbar_router router(0, REQ_NET, 4, 1, config);
+    std::vector<std::thread> workers;
+    for (unsigned input = 0; input < 4; ++input)
+      workers.emplace_back([&, input] { router.Push(input, 4, requests[input].get(), 32); });
+    for (auto &worker : workers) worker.join();
+    EXPECT_EQ(router.Pop(4), nullptr);  // Admission does not transfer packets.
+    router.Advance();
+    for (unsigned input = 0; input < 4; ++input)
+      EXPECT_EQ(router.Pop(4), requests[input].get());
+    EXPECT_EQ(router.packets_num, 1u);
+    EXPECT_EQ(router.input_grants[0], 1u);
+    EXPECT_FALSE(router.Busy());
   }
 }
 

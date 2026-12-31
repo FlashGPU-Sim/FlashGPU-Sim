@@ -34,6 +34,7 @@
 #include <iostream>
 #include <map>
 #include <mutex>
+#include <atomic>
 #include <unordered_map>
 #include <vector>
 
@@ -152,7 +153,7 @@ class xbar_router {
   unsigned long long reqs_util;
   unsigned long long out_buffer_full;
   unsigned long long out_buffer_util;
-  unsigned long long in_buffer_full;
+  std::atomic<unsigned long long> in_buffer_full{0};
   unsigned long long in_buffer_util;
   unsigned long long packets_num;
   std::vector<unsigned long long> input_pushes;
@@ -161,6 +162,7 @@ class xbar_router {
   std::vector<unsigned long long> output_grants;
   std::vector<unsigned long long> input_full_events;
   std::vector<unsigned long long> output_full_events;
+  // Peak reserved slots, including requests awaiting multicast admission.
   std::vector<unsigned> max_input_occupancy;
   std::vector<unsigned> max_output_occupancy;
   std::vector<memory_transport_service_stats> input_service_stats;
@@ -205,6 +207,9 @@ class xbar_router {
   vector<vector<deque<Packet> > > in_buffers;
   // Cluster-private staging; reserve input capacity until serial admission.
   vector<deque<Packet> > pending_requests;
+  // Push may run on distinct cluster threads; Pop/Advance run after their
+  // phase barrier. This flag avoids rescanning all inputs at every L2 Pop.
+  std::atomic<bool> pending_request_admission{false};
   vector<deque<Packet> > out_buffers;
   vector<deque<Packet> > multicast_delivery_buffers;
   vector<unsigned> in_buffer_occupancy;
