@@ -101,6 +101,7 @@ and examples of supporting evidence.
   unless existing tests already cover the change. For a fix, verify that
   the test catches the original failure. Test timing or dependencies directly
   when a regression could leave functional output unchanged.
+  Integrate new regression tests into existing test suites where appropriate.
 - [ ] Update affected documentation and explain non-obvious design decisions.
   Document new configuration options and any necessary migration steps.
 - [ ] Remove unrelated changes, temporary logs, local build products,

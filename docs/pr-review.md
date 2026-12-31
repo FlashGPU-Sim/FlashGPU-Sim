@@ -55,8 +55,9 @@ dependencies, or superseded work.
 
 ### Stage 2. Technical Review
 
-Begin technical review only after all [required CI checks](workflows.md#pr-tests)
-pass on the latest revision.
+Technical review may proceed in parallel with CI execution and failure diagnosis.
+All [required CI checks](workflows.md#pr-tests) must pass on the latest revision
+before approval or merge.
 
 Compare each [claim](pr-checklist.md#pr-description) with the
 [PR contents](pr-checklist.md#pr-contents). Use

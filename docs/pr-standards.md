@@ -204,7 +204,9 @@ Changes to test expectations or baselines must have an independent technical jus
 
 When automated testing is impractical, reproducible evidence and an explanation of the limitation are required. Hardware experiments, calibration studies, and large-scale workload comparisons may rely on reproducible experimental methods and results.
 
-Committing a test does not require adding it to routine CI.
+Inexpensive, deterministic regression tests that can run in the existing CI environment should be included in the relevant CI test suites.
+
+Tests that require specialized hardware or substantial computational resources may be run manually or on a schedule, provided that the execution procedure is documented and reproducible.
 
 ### Comparisons and Accuracy
 
