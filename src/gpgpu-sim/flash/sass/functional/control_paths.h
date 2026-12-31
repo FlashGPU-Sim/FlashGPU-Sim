@@ -10,21 +10,31 @@ namespace functional_detail {
 
 // Restore only arm-local frames: common ancestors may have acquired arrivals
 // while this arm was suspended and must not be overwritten by a snapshot.
+// A rendezvous can merge a context-free arm into one with extra local frames.
+inline bool restore_path_frames(warp_state &state, collective_return_path &path,
+                                bool merging = false) {
+  if ((!merging && path.common_stack != state.reconvergence_stack) ||
+      path.common_stack.size() > state.reconvergence_stack.size() ||
+      !std::equal(path.common_stack.begin(), path.common_stack.end(),
+                  state.reconvergence_stack.begin()))
+    return false;
+  for (const auto &entry : path.local_frames)
+    if (state.reconvergence[entry.first].valid)
+      return false;
+  for (auto entry = path.local_frames.rbegin();
+       entry != path.local_frames.rend(); ++entry) {
+    state.reconvergence[entry->first] = std::move(entry->second);
+    state.reconvergence_stack.push_back(entry->first);
+  }
+  return true;
+}
+
 inline bool resume_saved_path(warp_state &state,
-                              std::vector<collective_return_path> &paths) {
+                              std::vector<collective_return_path> &paths,
+                              uint32_t participants = 0xffffffffu) {
   for (auto it = paths.begin(); it != paths.end(); ++it) {
-    if (it->common_stack != state.reconvergence_stack)
+    if ((it->active_mask & ~participants) || !restore_path_frames(state, *it))
       continue;
-    bool available = true;
-    for (const auto &entry : it->local_frames)
-      available &= !state.reconvergence[entry.first].valid;
-    if (!available)
-      continue;
-    for (auto entry = it->local_frames.rbegin();
-         entry != it->local_frames.rend(); ++entry) {
-      state.reconvergence[entry->first] = std::move(entry->second);
-      state.reconvergence_stack.push_back(entry->first);
-    }
     state.pc = it->pc;
     state.active_mask = it->active_mask;
     paths.erase(it);
@@ -109,9 +119,15 @@ inline step_result yield_to_sibling(const instruction &inst,
   auto &paths = state.warp_sync_stack.empty()
                     ? state.independent_paths
                     : state.warp_sync_stack.back().pending_paths;
+  const uint32_t participants =
+      state.warp_sync_stack.empty()
+          ? 0xffffffffu
+          : state.warp_sync_stack.back().participating_mask;
   const bool saved_root = std::any_of(
       state.yielded_paths.begin(), state.yielded_paths.end(),
-      [](const collective_return_path &p) { return p.common_stack.empty(); });
+      [&](const collective_return_path &p) {
+        return p.common_stack.empty() && !(p.active_mask & ~participants);
+      });
   if (!paths.empty() || saved_root) {
     auto current = suspend_path(state, inst.pc + kInstructionBytes, 0);
     if (!paths.empty()) {
@@ -119,7 +135,7 @@ inline step_result yield_to_sibling(const instruction &inst,
       paths.pop_back();
       state.pc = next.pc;
       state.active_mask = next.active_mask;
-    } else if (!resume_saved_path(state, state.yielded_paths)) {
+    } else if (!resume_saved_path(state, state.yielded_paths, participants)) {
       return unsupported(inst, "YIELD cannot restore independent sibling");
     }
     state.yielded_paths.push_back(std::move(current));

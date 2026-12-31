@@ -557,12 +557,27 @@ step_result execute_warpsync(const instruction &inst, warp_state &state,
       return {step_status::kAdvanced, {}};
     }
     if (frame.arrived_mask != frame.participating_mask) {
-      if (resume_saved_path(state, state.yielded_paths))
+      if (resume_saved_path(state, state.yielded_paths,
+                            frame.participating_mask))
         return {step_status::kAdvanced, {}};
       return unsupported(inst, "WARPSYNC is missing a divergent path");
     }
     state.active_mask = frame.participating_mask;
     state.warp_sync_stack.pop_back();
+  }
+
+  // Restore contexts parked at this rendezvous before merging their lanes.
+  // A BSSY owned by one arm must never be left live while another arm runs.
+  for (auto it = state.warp_sync_waiting.begin();
+       it != state.warp_sync_waiting.end();) {
+    if (it->pc != inst.pc) {
+      ++it;
+      continue;
+    }
+    if (!restore_path_frames(state, *it, true))
+      return unsupported(inst, "WARPSYNC has incompatible saved BSSY frames");
+    state.active_mask |= it->active_mask;
+    it = state.warp_sync_waiting.erase(it);
   }
 
   // Branch targets and saved resume PCs need not precede this WARPSYNC.
@@ -604,10 +619,24 @@ step_result execute_warpsync(const instruction &inst, warp_state &state,
     }
   }
 
-  const reconvergence_path waiting{inst.pc, state.active_mask};
-  if (resume_saved_path(state, state.yielded_paths) ||
-      resume_independent_path(state)) {
-    state.independent_paths.push_back(waiting);
+  // Unlike a sibling in the same BSSY, an independent arm has its own
+  // local barrier registers. Suspend the suffix down to its common ancestor.
+  for (const auto &path : state.yielded_paths) {
+    const auto depth = path.common_stack.size();
+    if (depth > state.reconvergence_stack.size() ||
+        !std::equal(path.common_stack.begin(), path.common_stack.end(),
+                    state.reconvergence_stack.begin()))
+      continue;
+    auto waiting = suspend_path(state, inst.pc, depth);
+    if (!resume_saved_path(state, state.yielded_paths))
+      return unsupported(inst, "WARPSYNC cannot restore yielded context");
+    state.warp_sync_waiting.push_back(std::move(waiting));
+    return {step_status::kAdvanced, {}};
+  }
+  if (!state.independent_paths.empty()) {
+    auto waiting = suspend_path(state, inst.pc, 0);
+    resume_independent_path(state);
+    state.warp_sync_waiting.push_back(std::move(waiting));
     return {step_status::kAdvanced, {}};
   }
   advance(inst, state);
@@ -1052,7 +1081,7 @@ step_result execute_exit(const instruction &inst, warp_state &state,
       state.pc = path.pc;
       return {step_status::kAdvanced, {}};
     }
-    if (resume_saved_path(state, state.yielded_paths))
+    if (resume_saved_path(state, state.yielded_paths, frame.participating_mask))
       return {step_status::kAdvanced, {}};
     if (frame.arrived_mask != frame.participating_mask)
       return unsupported(inst, "EXIT is missing a WARPSYNC divergent path");
@@ -1065,6 +1094,7 @@ step_result execute_exit(const instruction &inst, warp_state &state,
   }
   if (state.active_mask == 0 &&
       (resume_saved_path(state, state.yielded_paths) ||
+       resume_saved_path(state, state.warp_sync_waiting) ||
        resume_independent_path(state)))
     return {step_status::kAdvanced, {}};
   if (state.active_mask == 0)
