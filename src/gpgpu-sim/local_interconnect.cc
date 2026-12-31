@@ -138,20 +138,26 @@ void xbar_router::Push(unsigned input_deviceID, unsigned output_deviceID,
   assert(input_deviceID < total_nodes);
   assert(output_deviceID < total_nodes);
   const Packet packet(data, output_deviceID, size, data_sectors);
+  ++in_buffer_occupancy[input_deviceID];
+  max_input_occupancy[input_deviceID] = std::max(
+      max_input_occupancy[input_deviceID], in_buffer_occupancy[input_deviceID]);
   if (tma_request_multicast) {
     // Push runs in parallel on cluster-private inputs. A mutex around admit()
     // would prevent data races but let host scheduling choose the master port.
-    // Reserve capacity now; select masters at the serial arbitration boundary.
+    // Reserve capacity now; select masters at the next serial consumer or
+    // arbitration boundary. Push never races Pop/Advance in the cycle driver.
+    if (pending_requests[input_deviceID].empty())
+      pending_request_admission.store(true, std::memory_order_relaxed);
     pending_requests[input_deviceID].push_back(packet);
-    ++in_buffer_occupancy[input_deviceID];
     return;
   }
-  ++in_buffer_occupancy[input_deviceID];
   EnqueuePacket(input_deviceID, packet);
 }
 
 void xbar_router::AdmitRequestMulticast() {
-  if (!tma_request_multicast) return;
+  if (!tma_request_multicast ||
+      !pending_request_admission.exchange(false, std::memory_order_relaxed))
+    return;
   // Preserve each input's issue order, with input ID as the inter-input tie
   // breaker. Include writes/non-TMA accesses so generation boundaries follow
   // the same deterministic ordering. No extra NoC tick is inserted.
@@ -188,8 +194,6 @@ void xbar_router::EnqueuePacket(unsigned input_deviceID, const Packet &packet) {
   packets_num++;
   input_pushes[input_deviceID]++;
   output_pushes[output_deviceID]++;
-  max_input_occupancy[input_deviceID] = std::max(
-      max_input_occupancy[input_deviceID], in_buffer_occupancy[input_deviceID]);
   if (router_type == REQ_NET && GPTRACE(INTERCONNECT)) {
     Trace::request_noc_packet_event(
         cycles, "PUSH", input_deviceID, output_deviceID,
@@ -233,6 +237,10 @@ void xbar_router::PushMulticast(
 
 void *xbar_router::Pop(unsigned ouput_deviceID) {
   assert(ouput_deviceID < total_nodes);
+  // The L2 consumer runs before the next NoC Advance. Admit the completed
+  // producer phase before retiring a master, preserving its merge window.
+  // This moves no physical packets and performs no arbitration.
+  AdmitRequestMulticast();
   if (tma_request_multicast || tma_response_multicast) {
     std::lock_guard<std::mutex> lock(tma_multicast_mutex);
     if (!multicast_delivery_buffers[ouput_deviceID].empty()) {
@@ -299,7 +307,7 @@ bool xbar_router::Has_Buffer_In(unsigned input_deviceID, unsigned size,
   bool has_buffer = (in_buffer_occupancy[input_deviceID] + size <=
                      in_buffer_limit);
   if (update_counter && !has_buffer) {
-    in_buffer_full++;
+    in_buffer_full.fetch_add(1, std::memory_order_relaxed);
     input_full_events[input_deviceID]++;
   }
 
