@@ -36,6 +36,9 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v5
 
+      - name: Check PR label automation
+        run: node --test tests/ci/test_pr_labels.js
+
       - name: Check SASS medium regression gate
         run: python3 -m unittest discover -s tests/runner/tests -p 'test_sass*gate.py' -v
 

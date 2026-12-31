@@ -20,9 +20,10 @@ in-progress runs in the same group, even when a draft becomes ready for
 review without a new commit. Manual runs and re-runs use the workflow run
 ID instead, so re-running an older commit leaves the current PR tests running.
 
-`plan-tests` runs the SASS regression and determinism gate unit tests
-(`test_sass*gate.py`) and builds two job matrices. The functional and
-performance jobs can then run in parallel.
+`plan-tests` runs the [PR Labels tests](#testing-pr-labels) and the SASS
+regression and determinism gate unit tests (`test_sass*gate.py`) in separate
+steps before building the two job matrices. The functional and performance
+jobs can then run in parallel.
 
 | Jobs | What to check |
 | --- | --- |
@@ -115,6 +116,21 @@ Automatic runs apply label changes directly. To preview changes, run
 Enter a PR number or leave it blank for all open PRs. The run summary shows
 the proposed labels and reasons. Disable `dry_run` to apply changes to the
 same selection.
+
+### Testing PR Labels
+
+The `Check PR label automation` step runs the [label tests](../tests/ci/test_pr_labels.js)
+against the script in `pr-labels.yml` with mocked GitHub API responses. The tests
+check label changes for PR lifecycle events, CI results, review handoffs and stale
+warnings. They also check that dry runs and decisions based on an outdated PR
+head make no writes.
+
+Run the same checks locally from the repository root with Node.js 18 or later.
+No package installation, GitHub credentials or simulator build is required.
+
+```bash
+node --test tests/ci/test_pr_labels.js
+```
 
 ## PR Stale
 
