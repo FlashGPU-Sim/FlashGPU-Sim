@@ -372,6 +372,18 @@ void ptx_recognizer::add_identifier(const char *identifier, int array_dim,
   new_addr_type addr;
   ti.type_decode(num_bits, basic_type);
 
+  // type_decode describes scalar instruction operands. Storage declarations
+  // need the full vector width before applying any array extent. Keep this
+  // separate from operand decoding and from other address-space allocators.
+  size_t shared_element_bytes = num_bits / 8;
+  if (ti.is_shared()) {
+    unsigned lanes = 1;
+    if (ti.vector_spec() == V2_TYPE) lanes = 2;
+    if (ti.vector_spec() == V4_TYPE) lanes = 4;
+    num_bits *= lanes;
+    shared_element_bytes = num_bits / 8;
+  }
+
   bool duplicates = check_for_duplicates(identifier);
   if (duplicates) {
     symbol *s = g_current_symbol_table->lookup(identifier);
@@ -419,7 +431,20 @@ void ptx_recognizer::add_identifier(const char *identifier, int array_dim,
       fflush(stdout);
       assert((num_bits % 8) == 0);
       addr = g_current_symbol_table->get_shared_next();
+      // An unsized extern is a launch-time allocation, not a zero-byte
+      // static object with padding. alloc_dyn_shared_mem applies its declared
+      // alignment after all static objects have been laid out.
+      if (array_ident == ARRAY_IDENTIFIER_NO_DIM) {
+        g_last_symbol->set_address(addr);
+        break;
+      }
       addr_pad = pad_address(addr, num_bits / 8, 128);
+      if (ti.vector_spec() == V2_TYPE || ti.vector_spec() == V4_TYPE) {
+        const unsigned vector_pad =
+            (shared_element_bytes - addr % shared_element_bytes) %
+            shared_element_bytes;
+        if (vector_pad > addr_pad) addr_pad = vector_pad;
+      }
       // Keep the legacy placement unless the declaration requires stronger
       // alignment. Compilers use .align to fold address bits in descriptors;
       // capping a declared 1024-byte alignment at 128 bytes corrupts them.
@@ -586,6 +611,8 @@ void ptx_recognizer::add_extern_spec() {
 
 void ptx_recognizer::add_alignment_spec(int spec) {
   PTX_PARSE_GPPRINTF("add_alignment_spec");
+  parse_assert(spec > 0 && (spec & (spec - 1)) == 0,
+               "alignment must be a positive power of two");
   parse_assert(
       g_alignment_spec == -1,
       "multiple .align specifiers per variable declaration not allowed.");

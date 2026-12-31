@@ -112,6 +112,7 @@ class type_info_key {
   bool is_tex() const { return m_space_spec == tex_space; }
   bool is_func_addr() const { return m_is_function ? true : false; }
   int scalar_type() const { return m_scalar_type_spec; }
+  int vector_spec() const { return m_vector_spec; }
   int get_alignment_spec() const { return m_alignment_spec; }
   unsigned type_decode(size_t &size, int &t) const;
   static unsigned type_decode(int type, size_t &size, int &t);

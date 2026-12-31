@@ -559,7 +559,7 @@ var_spec_list: var_spec
 	 | var_spec_list var_spec;
 
 var_spec: space_spec 
-	| type_spec
+	| variable_type_spec
 	| align_spec
 	| VISIBLE_DIRECTIVE
 	| EXTERN_DIRECTIVE { recognizer->add_extern_spec(); }
@@ -581,6 +581,16 @@ addressable_spec: CONST_DIRECTIVE {  recognizer->add_space_spec(const_space,$1);
 	| SSTARR_DIRECTIVE    {  recognizer->add_space_spec(sstarr_space,0); }
 	| SURF_DIRECTIVE 	  {  recognizer->add_space_spec(surf_space,0); }
 	| TEX_DIRECTIVE 	  {  recognizer->add_space_spec(tex_space,0); }
+	;
+
+// Declaration vectors belong to the type, not the next instruction's options.
+variable_type_spec: scalar_type
+	| variable_vector_spec scalar_type
+	| scalar_type variable_vector_spec
+	;
+
+variable_vector_spec: V2_TYPE { recognizer->add_vector_spec(V2_TYPE); recognizer->func_header_info(".v2"); }
+	| V4_TYPE { recognizer->add_vector_spec(V4_TYPE); recognizer->func_header_info(".v4"); }
 	;
 
 type_spec: scalar_type 
