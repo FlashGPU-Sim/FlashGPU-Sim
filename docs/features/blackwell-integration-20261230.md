@@ -1,5 +1,50 @@
 # Blackwell draft integration — 2026-12-30
 
+## December 31 superseding review checkpoint
+
+The production checkpoint is now `baab708f`. It integrates PR #76's
+`9dfa6fd3`, PR #188's `3097b884` and PR #187's `2fbcc694` repairs. PRs #189
+and #190 have merged upstream; their equivalent fixes remain in this draft.
+The December 30 sections below describe their original checkpoints, not the
+current qualification result.
+
+The invariant review added coverage for shared-vector size/nonoverlap,
+declaration-option isolation, static versus dynamic shared allocation,
+divergent arm-local BSSY ownership, collective participant masks, parallel
+NoC counter accuracy, reserved-slot occupancy and the pre-Pop multicast
+merge window. These belong to the independent public fixes, not TCGen05.
+Their regression tests fail before the respective repairs and pass afterward.
+
+The assembled runtime passes 479 SM100 unit tests, 767 SM120/SASS unit
+tests, 27 host/parser tests and four native barrier core tests. Linear bulk
+descriptor replay passes all four selected tests on each frontend. The CI
+expected count is corrected from three to four. The former SM100 core job
+is split into core, integration and TMA jobs with identical suite and
+post-check definitions; its prior failure exhausted the total job budget.
+
+This checkpoint is **not ready for merge**. The full SASS FA3 numerical
+reference passes, but its 116,966 kernel cycles differ by -1.2612% from the
+frozen 118,460-cycle baseline, beyond the existing 0.5% gate. A diagnostic
+that restores the old path's 43-cycle phase-wakeup cost gives 117,599 cycles
+(-0.7268%); it explains only part of the change. Neither this diagnostic
+configuration nor a baseline/threshold change is committed. The shared
+bounded-wait transition remains under investigation.
+
+The 175-test-per-frontend numerical gate and repeated 1/4-thread checks are
+running. A new 117-workload sweep is gated on those checks and actual PTX/SASS
+driver smoke tests. The previous sweep failed in its harness because the
+runtime receipt lacked `runtime-source.patch`; it is not a passing workload
+qualification. The new immutable runtime includes that source patch and
+source, library and decoder hashes. The latest completed full acceptance
+still belongs to `17be370a` until replacement results are reviewed.
+
+Evidence workspace: `runs/pr-invariant-fixes-20261231/REVIEW.md` and
+`runs/pr-invariant-pr71-20261231/`. Pending stages are recorded separately in
+`runs/CURRENT.json`, `pipeline.json` and the per-suite reports. Hosted CI and
+maintainer review remain separate gates.
+
+## December 30 checkpoint (historical)
+
 PR #71 remains draft. This document supersedes the integration/dependency status
 in the December 25 review; dated hardware and performance evidence retains its
 original source, binary and configuration boundaries.
