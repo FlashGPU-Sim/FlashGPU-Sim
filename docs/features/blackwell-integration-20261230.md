@@ -12,9 +12,45 @@ Both native arrival paths now notify the common state. The H100 profile also
 preserves its existing 43-cycle phase-release cost in the separate wakeup
 setting; the suspension bound stays unchanged. Two targeted regressions fail
 before and pass after the repair, and all six native barrier core tests pass.
-The first repaired FA3 holdout, D128 causal, validates O/LSE and takes 97,456
-kernel cycles (+0.39% versus the frozen97,073 reference), within the unchanged
-0.5% gate. The other three medium shape checks are running.
+All four repaired FA3 shapes validate O/LSE. Against the unchanged frozen
+references, D128 causal takes97,456 cycles (+0.3945%), D64 full178,019
+(+0.4571%), and D64 causal122,461 (-0.1517%); those pass the0.5% gate.
+D128 full takes116,902 (-1.3152%) and still fails. The notification repair
+does not close the cycle gate, and its conditional push was not performed.
+
+A diagnostic that changes only native no-hint TRYWAIT to indefinite waiting
+takes119,300 cycles, versus118,911 on the public PR76 control. Both execute
+564,101,492 lane instructions; production's bounded wait executes587,103,966
+and returns false415,189 times. Trace shows why more polling can still run
+faster: after the first false return, SM0/warp4 executes independent address
+setup at6327--6379 while the transfer is pending. Indefinite waiting delays
+that setup to11344--11395. The common continuation starts52 cycles earlier
+in the bounded example. This demonstrates overlap, not an attribution of the
+whole kernel to a single wait.
+
+The public and common indefinite-wait traces also expose a one-cycle release
+boundary difference: TMA completion at11301 releases public's warp at11343
+because its countdown decrements immediately; the common absolute deadline
+releases at11344. This identifies the first difference, not all389 remaining
+kernel cycles. H100's configured43 was historically a release cost; using43
+as a suspension bound has not been hardware-calibrated. Diagnostic indefinite
+waiting is not a production fix: valid false-return programs can deadlock.
+No cycle tolerance or reference is changed. The complete policy matrix and
+cutoff-trace receipts live in `fa3-wait-policy-matrix.json` and
+`fa3-wait-policy-traces.json` under the evidence directory below.
+
+The final isolated diagnostic also reproduces the old inclusive countdown
+without changing the configured43. With indefinite native TRYWAIT, it restores
+the public result exactly:118,911 kernel cycles,564,101,492 lane instructions,
+and identical O/LSE digests. This closes the remaining389-cycle attribution;
+see `fa3-legacy-countdown-comparison.json`. Plain-query bounded blocking alone
+gives117,903 versus116,902 for the correct immediate query; with indefinite
+TRYWAIT, both plain-query policies give119,300. These effects interact through
+the compiler's predicated polling helper and are not additive hardware costs.
+All diagnostic overrides have been removed, and the default release library
+has been rebuilt from production sources. This identifies why the versions
+differ; it does not make the production cycle gate pass or establish new
+hardware calibration.
 
 The 175 PTX and 175 SASS numerical fixtures have completed successfully on
 `baab708f`. The repeated gate/indexer checks match total cycles and numerical
