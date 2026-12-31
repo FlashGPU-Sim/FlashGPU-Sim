@@ -82,6 +82,7 @@ xbar_router::xbar_router(unsigned router_id, enum Interconnect_type m_type,
   for (unsigned i = 0; i < total_nodes; ++i) {
     in_buffers[i].resize(queues_per_input);
   }
+  pending_requests.resize(total_nodes);
   out_buffers.resize(total_nodes);
   multicast_delivery_buffers.resize(total_nodes);
   in_buffer_occupancy.assign(total_nodes, 0);
@@ -136,45 +137,70 @@ void xbar_router::Push(unsigned input_deviceID, unsigned output_deviceID,
                        void *data, unsigned int size, unsigned data_sectors) {
   assert(input_deviceID < total_nodes);
   assert(output_deviceID < total_nodes);
-  mem_fetch *mf = static_cast<mem_fetch *>(data);
+  const Packet packet(data, output_deviceID, size, data_sectors);
+  ++in_buffer_occupancy[input_deviceID];
+  max_input_occupancy[input_deviceID] = std::max(
+      max_input_occupancy[input_deviceID], in_buffer_occupancy[input_deviceID]);
   if (tma_request_multicast) {
-    // Shader clusters inject concurrently under FLASH_GPGPU_SIM_OMP. The
-    // ordinary input queues are cluster-private, but multicast generations
-    // are shared across all request-network inputs.
-    std::lock_guard<std::mutex> lock(tma_multicast_mutex);
-    const unsigned long long sector_addr =
-        mf->get_addr() - (mf->get_addr() % SECTOR_SIZE);
-    if (!mf->get_is_write() && mf->get_access_type() == TMA_ACC_R &&
-        mf->get_data_size() == SECTOR_SIZE) {
-      unsigned long long waiter_count = 0;
-      if (!tma_multicast_groups.admit(sector_addr, data, waiter_count)) {
-        ++tma_multicast_merged_sectors;
-        tma_multicast_max_waiters =
-            std::max(tma_multicast_max_waiters, waiter_count);
-        return;
+    // Push runs in parallel on cluster-private inputs. A mutex around admit()
+    // would prevent data races but let host scheduling choose the master port.
+    // Reserve capacity now; select masters at the next serial consumer or
+    // arbitration boundary. Push never races Pop/Advance in the cycle driver.
+    if (pending_requests[input_deviceID].empty())
+      pending_request_admission.store(true, std::memory_order_relaxed);
+    pending_requests[input_deviceID].push_back(packet);
+    return;
+  }
+  EnqueuePacket(input_deviceID, packet);
+}
+
+void xbar_router::AdmitRequestMulticast() {
+  if (!tma_request_multicast ||
+      !pending_request_admission.exchange(false, std::memory_order_relaxed))
+    return;
+  // Preserve each input's issue order, with input ID as the inter-input tie
+  // breaker. Include writes/non-TMA accesses so generation boundaries follow
+  // the same deterministic ordering. No extra NoC tick is inserted.
+  for (unsigned input = 0; input < active_in_buffers; ++input) {
+    auto &pending = pending_requests[input];
+    while (!pending.empty()) {
+      const Packet packet = pending.front();
+      pending.pop_front();
+      const auto *mf = static_cast<const mem_fetch *>(packet.data);
+      const auto address = mf->get_addr() - mf->get_addr() % SECTOR_SIZE;
+      if (!mf->get_is_write() && mf->get_access_type() == TMA_ACC_R &&
+          mf->get_data_size() == SECTOR_SIZE) {
+        unsigned long long waiter_count = 0;
+        if (!tma_multicast_groups.admit(address, packet.data, waiter_count)) {
+          ++tma_multicast_merged_sectors;
+          tma_multicast_max_waiters =
+              std::max(tma_multicast_max_waiters, waiter_count);
+          --in_buffer_occupancy[input];
+          continue;
+        }
+        ++tma_multicast_master_sectors;
+      } else {
+        tma_multicast_groups.close_address(address);
       }
-      ++tma_multicast_master_sectors;
-    } else {
-      // A non-eligible access establishes an ordering boundary for this
-      // address. This includes writes, atomics, and non-sector TMA requests.
-      tma_multicast_groups.close_address(sector_addr);
+      EnqueuePacket(input, packet);
     }
   }
+}
+
+void xbar_router::EnqueuePacket(unsigned input_deviceID, const Packet &packet) {
+  const unsigned output_deviceID = packet.output_deviceID;
   in_buffers[input_deviceID][InputQueueIndex(output_deviceID)].push_back(
-      Packet(data, output_deviceID, size, data_sectors));
-  in_buffer_occupancy[input_deviceID]++;
+      packet);
   packets_num++;
   input_pushes[input_deviceID]++;
   output_pushes[output_deviceID]++;
-  max_input_occupancy[input_deviceID] = std::max(
-      max_input_occupancy[input_deviceID], in_buffer_occupancy[input_deviceID]);
   if (router_type == REQ_NET && GPTRACE(INTERCONNECT)) {
     Trace::request_noc_packet_event(
         cycles, "PUSH", input_deviceID, output_deviceID,
         output_deviceID - active_out_buffer_base, 0, 0,
         in_buffer_occupancy[input_deviceID],
-        out_buffers[output_deviceID].size(), static_cast<mem_fetch *>(data),
-        size, "IN_NOC");
+        out_buffers[output_deviceID].size(),
+        static_cast<mem_fetch *>(packet.data), packet.size, "IN_NOC");
   }
 }
 
@@ -211,6 +237,10 @@ void xbar_router::PushMulticast(
 
 void *xbar_router::Pop(unsigned ouput_deviceID) {
   assert(ouput_deviceID < total_nodes);
+  // The L2 consumer runs before the next NoC Advance. Admit the completed
+  // producer phase before retiring a master, preserving its merge window.
+  // This moves no physical packets and performs no arbitration.
+  AdmitRequestMulticast();
   if (tma_request_multicast || tma_response_multicast) {
     std::lock_guard<std::mutex> lock(tma_multicast_mutex);
     if (!multicast_delivery_buffers[ouput_deviceID].empty()) {
@@ -277,7 +307,7 @@ bool xbar_router::Has_Buffer_In(unsigned input_deviceID, unsigned size,
   bool has_buffer = (in_buffer_occupancy[input_deviceID] + size <=
                      in_buffer_limit);
   if (update_counter && !has_buffer) {
-    in_buffer_full++;
+    in_buffer_full.fetch_add(1, std::memory_order_relaxed);
     input_full_events[input_deviceID]++;
   }
 
@@ -289,6 +319,7 @@ bool xbar_router::Has_Buffer_Out(unsigned output_deviceID, unsigned size) {
 }
 
 void xbar_router::Advance() {
+  AdmitRequestMulticast();
   std::fill(input_tick_service_slots.begin(), input_tick_service_slots.end(), 0);
   std::fill(output_tick_service_slots.begin(), output_tick_service_slots.end(),
             0);
