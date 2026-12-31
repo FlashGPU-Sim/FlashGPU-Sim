@@ -2,6 +2,39 @@
 
 ## December 31 superseding review checkpoint
 
+### Subsequent cycle attribution and repair
+
+Commit `4f2fafb0` fixes a missed notification in native ARRIVE and
+ARRIVE.EXPECT_TX: they still used the old delayed warp release while native
+queries had moved to the common pending-wait state. That state correctly
+rejects the old release event, so only its timeout recheck observed completion.
+Both native arrival paths now notify the common state. The H100 profile also
+preserves its existing 43-cycle phase-release cost in the separate wakeup
+setting; the suspension bound stays unchanged. Two targeted regressions fail
+before and pass after the repair, and all six native barrier core tests pass.
+The first repaired FA3 holdout, D128 causal, validates O/LSE and takes 97,456
+kernel cycles (+0.39% versus the frozen97,073 reference), within the unchanged
+0.5% gate. The other three medium shape checks are running.
+
+The 175 PTX and 175 SASS numerical fixtures have completed successfully on
+`baab708f`. The repeated gate/indexer checks match total cycles and numerical
+outcomes at one/four host threads, but gate's instruction/multicast counters
+differ. The queue correctly stopped before the117-workload sweep.
+
+The counter difference is now traced to ordinary global visibility: at cycle
+6027, SM72 stores64 to the same flag that SM76 reads; one host thread observes
+64, while four observe the old582. This changes one five-instruction polling
+iteration and later TMA traffic. Immediate functional global stores/loads in
+the parallel core phase also exist in public. This requires an independent
+common-backend visibility repair; the ARRIVE patch does not fix it. Keep this
+PR draft and the full-workload queue blocked until that issue is repaired.
+
+Detailed immutable traces and test attempts are in the evidence workspace's
+`runs/pr-invariant-pr71-20261231/ATTRIBUTION.md`, `root-causes.json` and
+`GLOBAL-VISIBILITY-FIX.md`. No diagnostic instrumentation remains in production.
+
+### Earlier December 31 checkpoint
+
 The production checkpoint is now `baab708f`. It integrates PR #76's
 `9dfa6fd3`, PR #188's `3097b884` and PR #187's `2fbcc694` repairs. PRs #189
 and #190 have merged upstream; their equivalent fixes remain in this draft.
