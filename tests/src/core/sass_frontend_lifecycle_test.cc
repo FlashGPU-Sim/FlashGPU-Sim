@@ -693,6 +693,9 @@ void CheckNativeBarrierEffects(bool per_lane, bool parity, bool imported) {
   barriers.warp_reaches_mbarrier(0, 0, inst, mask, nullptr, 0);
   // Try-wait must park on the requested initial phase until both lane
   // completions arrive. The legacy uniform form contributes only once.
+  // TRY_WAIT is a per-lane query even when INIT/ARRIVE are uniform. Supply
+  // operands for every active lane, as both functional frontends do.
+  inst.set_mbarrier_info(1, info);
   op.operation = inst_t::mbarrier_static_info_t::MBARRIER_TRY_WAIT;
   inst.set_mbarrier_static_info(op);
   barriers.warp_reaches_mbarrier(0, 0, inst, mask, nullptr, 0);

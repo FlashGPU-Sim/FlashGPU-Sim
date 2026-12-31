@@ -76,8 +76,23 @@ pre_checks = ["tests/scripts/test_opcode_build_dependencies.py",
 tests = [
   { name = "unit", group = "unit" },
   { name = "host-checks", group = "host_checks" },
-  { name = "integration", group = "integration" },
   { name = "barrier", group = "barrier", gtest_filter = "*-ClusterLifecycle.*", post_check = "tests/ci/check_cluster_reuse_dual.py" },
+]
+
+# Full integration took 36 minutes in run52671860138, after 25 minutes of
+# build/unit work. TMA then hit the aggregate 80-minute job deadline. Preserve
+# every test and post-check while giving these suites independent budgets.
+[jobs.sm100-integration]
+arch = "sm100"
+cuda = "13.3"
+tests = [
+  { name = "integration", group = "integration" },
+]
+
+[jobs.sm100-tma]
+arch = "sm100"
+cuda = "13.3"
+tests = [
   { name = "tma", group = "tma", post_check = "tests/ci/check_gather4_sass.py" },
 ]
 
