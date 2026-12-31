@@ -65,6 +65,19 @@ the parallel core phase also exist in public. This requires an independent
 common-backend visibility repair; the ARRIVE patch does not fix it. Keep this
 PR draft and the full-workload queue blocked until that issue is repaired.
 
+The subsequent backing-store audit strengthens this finding: ordinary global
+stores publish bytes at scheduler issue, and ordinary global loads sample
+bytes at issue. Timing responses only release dependencies or acknowledge
+stores. In the gate trace, the load samples at6027 but its first dependent
+subtraction issues at6356. A cycle-boundary-only publication fix would remove
+host-order variation without correcting premature memory visibility. That
+earlier proposal is superseded: service-point value publication/sampling,
+stable response payloads, forwarding and ordinary acquire/release ordering
+must be designed together. Ordinary PTX ST_OP also does not propagate the
+release flag used by RED_OP's scheduler gate. The detailed audit and limits are
+in `GLOBAL-MEMORY-VISIBILITY-TIMING.md` in the evidence workspace; no production
+memory change has been made.
+
 Detailed immutable traces and test attempts are in the evidence workspace's
 `runs/pr-invariant-pr71-20261231/ATTRIBUTION.md`, `root-causes.json` and
 `GLOBAL-VISIBILITY-FIX.md`. No diagnostic instrumentation remains in production.
