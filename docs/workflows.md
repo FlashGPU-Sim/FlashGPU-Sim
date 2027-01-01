@@ -7,7 +7,7 @@ and maintainers can use the results.
 | Workflow | When it runs | Result |
 | --- | --- | --- |
 | [PR Tests](../.github/workflows/pr-tests.yml) | PR opened, reopened, updated with new commits, or marked ready for review. Also available manually. | Functional test status, failure logs and a cycle validation report |
-| [PR Labels](../.github/workflows/pr-labels.yml) | PR lifecycle events, review requests, completion of PR Tests, hourly and manual runs | Updates review queue labels or previews changes in the run summary |
+| [PR Labels](../.github/workflows/pr-labels.yml) | PR lifecycle events, review requests, [queue commands](#queue-commands) in conversation comments, completion of PR Tests, hourly and manual runs | Updates review queue labels or previews changes in the run summary |
 | [PR Stale](../.github/workflows/pr-stale.yml) | Daily at 03:32 UTC or manually | Warns authors of inactive PRs and closes them after a further 14 days without activity |
 
 The PR workflows target `flash`. Opening or pushing to a draft can still
@@ -55,7 +55,7 @@ apply to all PRs targeting `flash`, regardless of when they were opened.
 | Queue label | Who acts next |
 | --- | --- |
 | `needs-review` | A maintainer reviews, decides, approves a workflow run or merges the PR. An approved PR waiting for merge stays here. |
-| `needs-author` | The author responds to requested changes or fixes a functional failure. |
+| `needs-author` | The author answers a question, addresses requested changes or fixes a functional failure. |
 | Neither | The PR is a draft, closed or merged. |
 
 The [PR Stale](#pr-stale) workflow can add a separate `stale` warning
@@ -68,24 +68,46 @@ becomes a draft, closes or merges. Other labels are left untouched.
 Keep dependent PRs in **Draft** and link the prerequisite in the description.
 Once the prerequisite is resolved, mark the PR **Ready for review**.
 
-When a maintainer requests changes, the PR stays in `needs-author` through
-new commits, comments and successful tests. After addressing the feedback,
-use **Re-request review**. Anyone with permission can request a review from
-the original reviewer, another reviewer or a team. A request that predates
-the latest change request does not hand the PR back.
+A maintainer's **Request changes** puts the PR in `needs-author`. New
+commits, ordinary replies and passing tests leave that request in place.
+After addressing the feedback, use **Re-request review** or `/needs-review`.
+Anyone with permission can request review from the original reviewer,
+another reviewer or a team.
 
-The latest formal decision from a human reviewer with write access determines
-whose turn it is. Another maintainer can approve the PR to end the wait for an
-author response. Dismissed reviews no longer count. GitHub still enforces
-the repository's review and merge requirements independently of the labels.
+### Queue commands
+
+Put a command on its own line in the PR conversation or in the summary of
+a **Comment** review. You can include an explanation in the same message.
+
+| Command | Who can use it | Effect |
+| --- | --- | --- |
+| `/needs-author` | Maintainers | Ask the author to respond. The [14 + 14 day inactivity policy](#pr-stale) applies. |
+| `/needs-review` | PR author or maintainers | Hand the PR back for review, subject to [CI status](#how-ci-affects-the-queue). |
+
+Maintainers need write access or higher. The workflow ignores bots, inline
+review threads, quoted commands, code blocks and messages containing both
+commands. A maintainer can ask for clarification like this.
+
+```text
+Could you explain how you chose this latency?
+
+/needs-author
+```
+
+On each sync, the latest valid command, maintainer decision or review
+request determines whose turn it is. A later approval or review request
+ends the wait for the author. Dismissed reviews do not count. Post a new
+command to change turns. Editing a comment preserves its original timestamp.
+Commands only change the queue. They do not request a specific reviewer
+or dismiss a blocking GitHub review.
 
 ### How CI affects the queue
 
-An outstanding change request takes priority. Otherwise the latest **PR Tests**
-run for the PR's current source repository, branch and commit determines the
-label. The workflow waits for the entire PR-triggered run to finish before
-using its test results. Runs started with `workflow_dispatch` and performance
-results do not affect the label.
+An outstanding change request or `/needs-author` takes priority. Otherwise
+the latest **PR Tests** run for the PR's current source repository, branch
+and commit determines the label. The workflow waits for the entire
+PR-triggered run to finish before using its test results. Runs started
+with `workflow_dispatch` and performance results do not affect the label.
 
 | Functional test status | Queue label |
 | --- | --- |
@@ -98,6 +120,8 @@ results do not affect the label.
 For a test failure alone, passing the tests on a new commit returns the PR
 to the review queue automatically. An environment error inside the simulation
 step can look like a test failure. Check the job logs to confirm the cause.
+If a failed run has no job details, the PR returns to `needs-review` for
+investigation. The label alone does not imply that CI passed.
 
 ### When labels update
 
@@ -107,9 +131,11 @@ run, as does completion of a PR-triggered **PR Tests** run. The workflow
 uses GitHub metadata from the base repository. It never checks out PR code
 or downloads artifacts from the PR.
 
-Submitting or dismissing a review alone does not trigger a run. At 17 minutes
-past each hour, the workflow checks all open PRs and removes leftover queue
-labels from closed PRs. GitHub may delay scheduled runs.
+Posting a new conversation comment with a command triggers a check of that PR.
+Submitting or dismissing a review alone does not trigger a run. Commands in
+**Comment** reviews take effect at the next sync. At 17 minutes past each
+hour, the workflow checks all open PRs and removes leftover queue labels
+from closed PRs. GitHub may delay scheduled runs.
 
 Automatic runs apply label changes directly. To preview changes, run
 **PR Labels** manually on `flash` with `dry_run` enabled (the default).
@@ -121,9 +147,9 @@ same selection.
 
 The `Check PR label automation` step runs the [label tests](../tests/ci/test_pr_labels.js)
 against the script in `pr-labels.yml` with mocked GitHub API responses. The tests
-check label changes for PR lifecycle events, CI results, review handoffs and stale
-warnings. They also check that dry runs and decisions based on an outdated PR
-head make no writes.
+check PR lifecycle events, CI results, review handoffs, command permissions
+and stale warnings. They also check that dry runs and decisions based on
+an outdated PR head make no writes.
 
 Run the same checks locally from the repository root with Node.js 18 or later.
 No package installation, GitHub credentials or simulator build is required.
@@ -136,8 +162,9 @@ node --test tests/ci/test_pr_labels.js
 
 The daily run uses [actions/stale](https://github.com/actions/stale) to
 check open, non-draft PRs labeled `needs-author`. The same deadlines apply
-to requested changes and failed functional tests. PRs with `needs-review`,
-PRs without `needs-author`, drafts, locked PRs and issues are exempt.
+to `/needs-author`, requested changes and failed functional tests. PRs with
+`needs-review`, PRs without `needs-author`, drafts, locked PRs and issues
+are exempt.
 
 1. After **14 days without activity**, the workflow posts a reminder and
    adds `stale`. Even a long-inactive PR gets the full warning period.

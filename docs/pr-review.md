@@ -77,9 +77,15 @@ in proportion to risk. Authors need not report each self-check.
 - **Change impact analysis** — Compare the affected execution paths before and
   after the change. Identify which assumptions about state, ownership, ordering,
   or resource usage may no longer hold. Check how these changes affect other
-  components, including unchanged code. For example, reserving queue capacity
-  earlier may affect backpressure, occupancy statistics, and concurrent access
-  to shared counters.
+  components, including unchanged code.
+
+  For changes involving complex state management, trace the lifecycle of the
+  affected state, including alternative ways it can be stored, transferred,
+  restored, or retired. Check whether the operations that depend on it account
+  for these possibilities and agree on ownership and lifetime.
+
+  For example, reserving queue capacity earlier may affect backpressure,
+  occupancy statistics, and concurrent access to shared counters.
 - **Evidence** — Establish the trigger and impact by reproducing the failure
   or tracing a code path that violates a requirement. Where useful, identify
   invariants and design targeted checks that could expose violations.
@@ -94,8 +100,14 @@ in proportion to risk. Authors need not report each self-check.
   or header file over 1,000 lines, check for duplication or unrelated
   responsibilities. Length alone never blocks approval.
 - **Review coverage** — After finding a blocker, check related paths for similar
-  defects and continue through all applicable standards. Before reaching a
-  decision, check that the review covers all three areas.
+  defects and continue through all applicable standards.
+
+  Assess coverage by the distinct behaviors exercised and the outcomes
+  verified. Consider whether repeated operations, different execution orders,
+  or interactions with other mechanisms could expose additional failures.
+  Check observable results even when execution completes successfully.
+
+  Before reaching a decision, check that the review covers all three areas.
 
   - The capabilities claimed by the PR.
   - The mechanisms actually changed and their downstream effects.
@@ -127,8 +139,14 @@ the affected behavior. The author may avoid the faulty path, depend on a
   concern. Finish any review left incomplete by a pause.
 - **Scope** — Start with changes since the last reviewed revision. Apply
   [Stage 2](#stage-2-technical-review) to affected paths. Review substantial
-  rewrites in full. Revisit [Stage 1](#stage-1-initial-assessment) if the goal
-  or scope has materially changed.
+  rewrites in full.
+
+  If similar defects recur across revisions, reconsider the underlying
+  assumptions and examine other paths that rely on them before requesting
+  another round of changes.
+
+  Revisit [Stage 1](#stage-1-initial-assessment) if the goal or scope has
+  materially changed.
 - **Verification** — Recheck prior blockers under the original conditions.
   Look for regressions and lost test coverage. After consolidation, verify
   that the resulting PR preserves the agreed functionality and regression
@@ -171,6 +189,12 @@ seek clarification before treating it as a blocker.
 | **Approve** | Technical review is complete, applicable standards are met, and prior blockers are resolved. You can include optional suggestions. [Stage 4](#stage-4-pre-merge-review) still applies before merging. |
 | **Comment** | You found no blocker but need further review or clarification to decide. State what remains open. |
 | **Request changes** | The change is worthwhile and the author can resolve a blocker. Identify the correction or evidence needed. |
+
+If you need an answer before continuing, put `/needs-author` on its own
+line in the review summary or PR conversation. Omit it for optional
+suggestions. **Request changes** already puts the PR in the author's queue.
+After responding, the author can use `/needs-review` or **Re-request review**.
+See [Queue commands](workflows.md#queue-commands) for details.
 
 ### PR Disposition
 

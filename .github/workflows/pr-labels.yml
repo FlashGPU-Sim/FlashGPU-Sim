@@ -14,6 +14,8 @@ on:
       - review_requested
       - review_request_removed
       - closed
+  issue_comment:
+    types: [created]
   workflow_run:
     workflows: [PR Tests]
     types: [completed]
@@ -37,11 +39,15 @@ jobs:
     if: >-
       github.repository == 'FlashGPU-Sim/FlashGPU-Sim' &&
       github.ref == 'refs/heads/flash' &&
+      (github.event_name != 'issue_comment' ||
+        (github.event.issue.pull_request &&
+          (contains(github.event.comment.body, '/needs-author') ||
+           contains(github.event.comment.body, '/needs-review')))) &&
       (github.event_name != 'workflow_run' || github.event.workflow_run.event == 'pull_request')
     runs-on: ubuntu-latest
     timeout-minutes: 15
     concurrency:
-      group: pr-labels-${{ github.event.number || github.event.workflow_run.pull_requests[0].number || github.run_id }}
+      group: pr-labels-${{ github.event.number || github.event.issue.number || github.event.workflow_run.pull_requests[0].number || github.run_id }}
       cancel-in-progress: false
     permissions:
       actions: read
@@ -73,6 +79,11 @@ jobs:
 
             async function targets() {
               if (eventName === 'pull_request_target') return [payload.number];
+              if (eventName === 'issue_comment') {
+                const { issue, comment } = payload;
+                if (!issue?.pull_request || !await queueCommand(comment, issue.user.id)) return [];
+                return [issue.number];
+              }
               if (eventName === 'workflow_run') {
                 const run = payload.workflow_run;
                 if (run.pull_requests?.length) return run.pull_requests.map(pr => pr.number);
@@ -116,44 +127,99 @@ jobs:
               return maintainers.get(login);
             }
 
-            async function awaitingReply(pr) {
-              const reviews = await list(pulls.listReviews, { pull_number: pr.number });
+            // Only a standalone line in prose counts. Ignore quoted examples,
+            // indented code, fenced blocks and messages with competing commands.
+            function parseCommand(body) {
+              if (!body?.includes('/needs-')) return null;
+              let fence, target;
+              for (const line of body.split(/\r?\n/)) {
+                if (fence) {
+                  if (fence.test(line)) fence = null;
+                  continue;
+                }
+                const marker = line.match(/^ {0,3}(`{3,}|~{3,})/)?.[1];
+                if (marker) {
+                  fence = new RegExp(`^ {0,3}${marker[0]}{${marker.length},}[ \\t]*$`);
+                  continue;
+                }
+                if (/^ {0,3}<!--/.test(line)) {
+                  if (!line.includes('-->')) fence = /-->/;
+                  continue;
+                }
+                const match = line.match(/^ {0,3}\/(needs-author|needs-review)[ \t]*$/);
+                if (!match) continue;
+                if (target && target !== match[1]) return null;
+                target = match[1];
+              }
+              return target;
+            }
+
+            async function queueCommand({ user, body }, authorId) {
+              if (!user || user.type === 'Bot') return null;
+              const target = parseCommand(body);
+              if (!target) return null;
+              if (target === review && user.id === authorId) return target;
+              return (await canReview(user.login)) ? target : null;
+            }
+
+            async function reviewHandoff(pr) {
+              // Replay the same history on events, hourly sweeps and dry runs.
+              const [reviews, comments] = await Promise.all([
+                list(pulls.listReviews, { pull_number: pr.number }),
+                list(issues.listComments, { issue_number: pr.number }),
+              ]);
               const latest = new Map();
               for (const r of reviews) {
+                if (r.state === 'COMMENTED') {
+                  comments.push(r);
+                  continue;
+                }
                 if (!r.user || r.user.id === pr.user.id || r.user.type === 'Bot') continue;
                 if (r.state === 'DISMISSED') latest.delete(r.user.id);
                 if (['APPROVED', 'CHANGES_REQUESTED'].includes(r.state)) latest.set(r.user.id, r);
               }
-              const decisions = [...latest.values()];
-              if (!decisions.some(r => r.state === 'CHANGES_REQUESTED')) return false;
 
-              // A later maintainer decision takes over the queue for the whole PR.
+              let handoff;
+              for (const comment of comments) {
+                const at = comment.submitted_at || comment.created_at;
+                if (!at || (handoff && at < handoff.at)) continue;
+                const target = await queueCommand(comment, pr.user.id);
+                if (target) handoff = { at, target, reason: '/' + target };
+              }
+
+              // A formal decision wins a timestamp tie with a command.
+              const decisions = [...latest.values()];
+              if (!handoff && !decisions.some(r => r.state === 'CHANGES_REQUESTED')) return null;
               decisions.sort((a, b) => b.submitted_at.localeCompare(a.submitted_at));
               for (const r of decisions) {
+                if (handoff && r.submitted_at < handoff.at) break;
                 if (!await canReview(r.user.login)) continue;
-                if (r.state === 'APPROVED') return false;
-                if (pr.requested_reviewers?.some(user => user.id === r.user.id)) return false;
+                if (r.state === 'APPROVED') return null;
+                if (pr.requested_reviewers?.some(user => user.id === r.user.id)) return null;
+                handoff = { at: r.submitted_at, target: author, reason: 'changes requested' };
+                break;
+              }
+              if (handoff?.target !== author) return handoff;
 
-                // Another reviewer or team may have been invited before this round.
-                const { repository } = await github.graphql(`
-                  query($owner: String!, $repo: String!, $number: Int!) {
-                    repository(owner: $owner, name: $repo) {
-                      pullRequest(number: $number) {
-                        timelineItems(last: 1, itemTypes: [REVIEW_REQUESTED_EVENT]) {
-                          nodes { ... on ReviewRequestedEvent { createdAt } }
-                        }
+              // A review invitation from before /needs-author cannot cancel it.
+              const { repository } = await github.graphql(`
+                query($owner: String!, $repo: String!, $number: Int!) {
+                  repository(owner: $owner, name: $repo) {
+                    pullRequest(number: $number) {
+                      timelineItems(last: 1, itemTypes: [REVIEW_REQUESTED_EVENT]) {
+                        nodes { ... on ReviewRequestedEvent { createdAt } }
                       }
                     }
-                  }`, { ...repo, number: pr.number });
-                const request = repository.pullRequest.timelineItems.nodes[0];
-                return !request || request.createdAt <= r.submitted_at;
-              }
-              return false;
+                  }
+                }`, { ...repo, number: pr.number });
+              const request = repository.pullRequest.timelineItems.nodes[0];
+              return request?.createdAt > handoff.at ? null : handoff;
             }
 
             async function decide(pr) {
               if (pr.state === 'closed' || pr.draft) return [null, pr.draft ? 'draft' : 'closed'];
-              if (await awaitingReply(pr)) return [author, 'changes requested'];
+              const handoff = await reviewHandoff(pr);
+              if (handoff?.target === author) return [author, handoff.reason];
 
               const runs = await list(actions.listWorkflowRuns, {
                 workflow_id: 'pr-tests.yml', event: 'pull_request', head_sha: pr.head.sha,
@@ -166,7 +232,7 @@ jobs:
               }
               if (run.conclusion === 'action_required') return [review, 'workflow approval needed'];
               // PR Tests requires verify-status. Only inspect job details for non-green runs.
-              if (run.conclusion === 'success') return [review, 'functional tests passed'];
+              if (run.conclusion === 'success') return [review, handoff?.reason ?? 'functional tests passed'];
 
               // Match step names from pr-tests.yml across all matrix jobs. A failed
               // verify-status alone can also mean checkout or image preparation failed.
