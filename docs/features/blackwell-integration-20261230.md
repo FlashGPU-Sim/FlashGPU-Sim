@@ -1,5 +1,11 @@
 # Blackwell draft integration — 2026-12-30
 
+Current integration status: [January 1 checkpoint](blackwell-integration-20270101.md).
+The entries below describe their dated checkpoints. In particular, the user
+subsequently deferred ordinary global-memory visibility repair; it no longer
+blocks the independent functional workload queue. Its counter test has not
+been declared passed.
+
 ## December 31 superseding review checkpoint
 
 ### Subsequent cycle attribution and repair
