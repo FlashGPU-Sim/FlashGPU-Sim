@@ -60,7 +60,7 @@ public:
 
     active_mask_t &mask = active_masks_.at(warp_id);
     mask.reset();
-    const uint32_t sass_mask = runtime_.active_mask(warp_id);
+    const uint32_t sass_mask = runtime_.issue_mask(warp_id);
     for (unsigned lane = 0; lane < core_.m_config->warp_size; ++lane)
       mask.set(lane, (sass_mask & (uint32_t{1} << lane)) != 0);
     return mask;
@@ -72,27 +72,54 @@ public:
         inst.warp_id(), inst,
         core_.m_gpu->gpu_tot_sim_cycle + core_.m_gpu->gpu_sim_cycle,
         core_.m_gpu->get_config().get_core_freq());
-    for (const auto &initial : inst.native_mbarrier_initializations) {
-      auto *owner = &core_;
-      unsigned warp = inst.warp_id();
-      unsigned cta = core_.m_warp[warp]->get_cta_id();
-      if (initial.target_cta_rank != UINT32_MAX) {
-        tb_cluster_target_t target;
-        if (!resolve_tb_cluster_rank(&core_, cta, initial.target_cta_rank,
-                                     &target))
-          panic("stored mbarrier import targets a nonresident CTA");
-        owner = dynamic_cast<exec_shader_core_ctx *>(target.core);
-        if (!owner)
-          panic("stored mbarrier import requires an execution frontend");
-        cta = target.cta_slot;
-        const auto warps = owner->active_warp_mask(cta);
-        for (warp = 0; warp < warps.size() && !warps.test(warp); ++warp) {
-        }
-        if (warp == warps.size())
-          panic("stored mbarrier import target has no active warp");
+    if (result.clc.valid)
+      core_.enqueue_clc(inst.warp_id(), result.clc.response_address,
+                        result.clc.barrier_address, result.clc.broadcast);
+    const unsigned own_cta = core_.m_warp[inst.warp_id()]->get_cta_id();
+    const bool cluster = core_.get_kernel()->is_cluster_launch();
+    auto target_for = [&](uint32_t &address) {
+      flash_gpgpu_sim::tb_cluster_target_t target;
+      if (cluster) {
+        const unsigned rank = address >> 24;
+        if (!flash_gpgpu_sim::resolve_tb_cluster_rank(&core_, own_cta, rank,
+                                                      &target))
+          panic("native mbarrier owner is not an admitted cluster rank");
+        address &= 0xffffff;
+      } else {
+        target.core = &core_;
+        target.cta_slot = own_cta;
+        target.local_sm = core_.m_config->sid_to_cid(core_.m_sid);
       }
-      owner->m_barriers.initialize_native_stored_barrier(
-          cta, warp, initial.bar_id, initial.bar_count, initial.bar_parity);
+      return target;
+    };
+    for (auto initial : inst.native_mbarrier_initializations) {
+      if (initial.target_cta_rank != UINT32_MAX)
+        initial.bar_id =
+            (initial.bar_id & 0xffffffu) | (initial.target_cta_rank << 24);
+      const auto target = target_for(initial.bar_id);
+      const auto warps = target.core->active_warp_mask(target.cta_slot);
+      unsigned owner_warp = 0;
+      while (owner_warp < warps.size() && !warps.test(owner_warp))
+        ++owner_warp;
+      if (owner_warp == warps.size())
+        panic("native barrier owner has no active warp");
+      target.core->initialize_stored_mbarrier(target.cta_slot, owner_warp,
+                                              initial.bar_id, initial.bar_count,
+                                              initial.bar_parity);
+    }
+    for (unsigned lane = 0; lane < core_.m_config->warp_size; ++lane) {
+      auto info = inst.get_mbarrier_info(lane);
+      if (info.bar_id == unsigned(-1))
+        continue;
+      const auto target = target_for(info.bar_id);
+      info.is_remote = target.core != &core_ || target.cta_slot != own_cta;
+      info.remote_cid = target.local_sm;
+      info.remote_hw_cta = target.cta_slot;
+      if (inst.tcgen05_info.operation ==
+              inst_t::tcgen05_static_info_t::COMMIT &&
+          info.is_remote && !info.tcgen_multicast_mask)
+        panic("remote unicast native TCGen05 commit is not qualified");
+      inst.set_mbarrier_info(lane, info);
     }
     if (result.instruction_refill_delay != 0) {
       // A target can be fetched two cycles before issue. Start the refill
@@ -119,11 +146,12 @@ public:
       // Decode can prefetch one of them before EXIT executes, so retire that
       // buffered instruction just as the PTX thread-completion path does.
       core_.m_warp[inst.warp_id()]->ibuffer_flush();
-      core_.m_barriers.warp_exit(inst.warp_id());
+      // Share PTX retirement: pending arrivals retain participation, and
+      // cluster phases must be cleared before this warp slot is reused.
+      core_.warp_exit(inst.warp_id());
     }
     if (inst.space.is_local() && (inst.is_load() || inst.is_store())) {
-      const unsigned num_shader = core_.m_config->n_simt_clusters *
-                                  core_.m_config->n_simt_cores_per_cluster;
+      const unsigned num_shader = core_.m_config->num_shader();
       for (unsigned lane = 0; lane < core_.m_config->warp_size; ++lane) {
         if (!inst.active(lane))
           continue;
@@ -141,7 +169,7 @@ public:
     if (inst.isatomic())
       for (unsigned lane = 0; lane < core_.m_config->warp_size; ++lane)
         if (inst.active(lane))
-          core_.m_warp[inst.warp_id()]->inc_n_atomic();
+          core_.m_warp[inst.warp_id()]->inc_n_atomic(inst.is_async_reduction());
     return;
   }
 
@@ -171,8 +199,10 @@ public:
         end_thread / core_.m_config->warp_size +
         ((end_thread % core_.m_config->warp_size) != 0 ? 1 : 0);
     const unsigned warp_count = end_warp - start_warp;
-    runtime_.bind(kernel, core_.m_cluster->get_gpu()->get_global_memory());
+    runtime_.bind(kernel, core_.m_cluster->get_gpu()->get_global_memory(),
+                  &core_.m_gpu->get_tcgen05_tmem_manager());
     runtime_.start_cta(cta_id, start_warp, warp_count, ctaid);
+    core_.bind_frontend_shared_memory(cta_id, runtime_.shared_memory(cta_id));
 
     for (unsigned warp_id = start_warp; warp_id < end_warp; ++warp_id) {
       core_.reset_shared_proxy_warp(warp_id);
@@ -193,6 +223,10 @@ public:
       core_.m_not_completed += n_active;
       ++core_.m_active_warps;
     }
+    if (runtime_.uses_paired_allocator())
+      core_.m_barriers.initialize_native_stored_barrier(
+          cta_id, start_warp, 0x48, 1,
+          !(core_.get_cta_cluster_rank(cta_id) & 1));
   }
 
   void complete_lane(warp_inst_t &, unsigned, unsigned) override {}
@@ -226,17 +260,23 @@ public:
     return true;
   }
 
-  void complete_barrier_wait(unsigned warp_id) override {
+  void complete_clc(unsigned cta, uint32_t barrier) override {
+    runtime_.complete_clc(cta, barrier);
+  }
 
-    if (runtime_.complete_mbarrier_try_wait(warp_id) ==
+  void complete_barrier_wait(unsigned warp_id, uint32_t queried_mask,
+                             uint32_t completed_mask) override {
+
+    if (runtime_.complete_mbarrier_try_wait(warp_id, queried_mask,
+                                            completed_mask) ==
         flash_gpgpu_sim::sass::mbarrier_try_wait_state::kNone)
       flash_gpgpu_sim::panic(
           "SASS mbarrier released a warp without a pending try-wait");
   }
 
   bool can_issue(unsigned warp_id) override {
-    return runtime_.deferred_barrier_can_issue(
-        warp_id, core_.m_gpu->gpu_tot_sim_cycle + core_.m_gpu->gpu_sim_cycle);
+    return runtime_.control_can_issue(warp_id, core_.m_gpu->gpu_tot_sim_cycle +
+                                                   core_.m_gpu->gpu_sim_cycle);
   }
   void release_cta(unsigned cta_id) override { runtime_.release_cta(cta_id); }
   void reset() override { runtime_.reset(); }

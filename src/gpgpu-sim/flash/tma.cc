@@ -3,8 +3,11 @@
 #include "tb_cluster.h"
 #include "tensormap.h"
 #include "tma_agu.h"
+#include "tma_cluster_targets.h"
 #include "tma_gather4.h"
+#include "tma_load_convert.h"
 #include "tma_opaque_tensormap.h"
+#include "tma_packed.h"
 #include "tma_reduction.h"
 #include "tma_store_source.h"
 #include <algorithm>
@@ -83,7 +86,7 @@ static void complete_cluster_mbarriers_masked(shader_core_ctx *core,
                                               uint32_t mbar_addr,
                                               uint32_t size_in_bytes,
                                               uint16_t cta_mask);
-static void complete_gather_mbarriers(shader_core_ctx *core, unsigned cta,
+static void complete_tensor_mbarriers(shader_core_ctx *core, unsigned cta,
                                       uint32_t bar, uint32_t bytes,
                                       uint32_t targets) {
   complete_cluster_mbarriers_masked(core, cta, bar, bytes, uint16_t(targets));
@@ -659,6 +662,9 @@ private:
     bool m_memory_complete = false;
     unsigned long long m_store_source_release_cycle = 0;
     uint32_t m_bytes_completed = 0;
+    uint32_t m_generated_bytes = 0;
+    uint32_t m_shared_tile_bytes = 0;
+    uint64_t m_shared_landing_done = 0;
     bool m_store_source_released = false;
     tma_agu_state_t agu_state; // AGU state for this transaction
 
@@ -684,6 +690,9 @@ private:
       m_memory_complete = false;
       m_store_source_release_cycle = 0;
       m_bytes_completed = 0;
+      m_generated_bytes = 0;
+      m_shared_tile_bytes = 0;
+      m_shared_landing_done = 0;
       m_store_source_released = false;
       agu_state = tma_agu_state_t(); // Reset to default state
       m_mf_issued_count = 0;
@@ -697,6 +706,38 @@ private:
   std::list<unsigned> issue_queue;
   std::unordered_map<unsigned, unsigned> m_mf_to_tx;
   std::unordered_map<unsigned, uint32_t> m_mf_pending_bytes;
+  std::unordered_map<unsigned, uint32_t> m_mf_tile_offset;
+
+  bool models_shared_landing(const tma_transaction_t &tx) const {
+    // Cluster/DSM landing retains its existing transport/service model.
+    // Qualified swizzles permute within 128B blocks; an aligned tile base
+    // therefore preserves the 128KiB region of each logical destination byte.
+    return m_shader_ctx->get_config()->gpgpu_shared_region_write_model &&
+           !m_shader_ctx->get_config()->gpgpu_dsm_enable &&
+           !is_write_transaction(tx) && !tx.m_static_info.multicast_cluster &&
+           !tx.m_dyn_info.mapped_cluster_copy &&
+           !tx.m_dyn_info.has_completion_mask && !tx.m_arch_arrive_cycle &&
+           tx.m_dyn_info.dst_addr % 128 == 0;
+  }
+
+  void reserve_shared_landing(tma_transaction_t &tx, uint32_t offset,
+                              uint32_t bytes) {
+    if (!models_shared_landing(tx) || !bytes)
+      return;
+    const uint64_t input = tx.m_dyn_info.size_in_bytes;
+    assert(input && uint64_t(offset) + bytes <= input);
+    // Include expanded packed-element padding in SRAM traffic. The AGU walks
+    // the logical tile in order; each parent request retains its tile offset,
+    // so out-of-order sector returns never change the destination region.
+    const uint64_t begin = uint64_t(offset) * tx.m_shared_tile_bytes / input;
+    const uint64_t end =
+        (uint64_t(offset) + bytes) * tx.m_shared_tile_bytes / input;
+    const auto regions = flash_gpgpu_sim::shared_bandwidth_t::split(
+        tx.m_dyn_info.dst_addr + begin, end - begin, 128 * 1024);
+    tx.m_shared_landing_done = std::max(
+        tx.m_shared_landing_done,
+        m_shader_ctx->reserve_tma_shared_write(current_cycle() + 1, regions));
+  }
 
   // Idealized TMA stores: do not complete at issue. Wait until the warp
   // commits the tx, then finish on a later cycle so wait_group can park.
@@ -924,6 +965,8 @@ private:
             : m_shader_ctx->get_config()->gpgpu_mbarrier_arrive_latency;
     if (is_cluster_read && !tx.m_arch_arrive_cycle)
       arrive_latency += m_shader_ctx->get_config()->gpgpu_tma_multicast_latency;
+    if (!is_write && tx.m_shared_landing_done > current_cycle())
+      arrive_latency += tx.m_shared_landing_done - current_cycle();
     if (!is_write && tx.m_arch_arrive_cycle) {
       tx.m_memory_complete = true;
       // Preserve the multicast penalty even when memory service exceeds
@@ -943,7 +986,7 @@ private:
     } else {
       if (!is_write) {
         if (tx.m_dyn_info.has_completion_mask) {
-          complete_gather_mbarriers(
+          complete_tensor_mbarriers(
               m_shader_ctx, cta_id, tx.m_dyn_info.mbar_addr,
               tx.m_dyn_info.size_in_bytes, tx.m_dyn_info.completion_mask);
         } else if (tx.m_dyn_info.mapped_cluster_copy) {
@@ -981,6 +1024,7 @@ private:
     // Remove all mappings for this transaction
     for (auto map_it = m_mf_to_tx.begin(); map_it != m_mf_to_tx.end();) {
       if (map_it->second == tx_uid) {
+        m_mf_tile_offset.erase(map_it->first);
         map_it = m_mf_to_tx.erase(map_it);
       } else {
         ++map_it;
@@ -1257,6 +1301,7 @@ public:
               (multicast ? config->gpgpu_tma_multicast_latency : 0);
         }
 
+        tx.m_shared_tile_bytes = tx.m_dyn_info.size_in_bytes;
         // Initialize address generator
         if (tma_static_info.tma_type == inst_t::tma_static_info_t::TMA_TENSOR) {
           tensormap_descriptor_t tensormap;
@@ -1283,6 +1328,10 @@ public:
             fflush(stdout);
             exit(1);
           }
+          tx.m_shared_tile_bytes =
+              tma_static_info.tensor_gather4
+                  ? 4 * tma_gather4_smem_row_bytes(tensormap)
+                  : tensormap.get_tile_smem_size_bytes();
           if (tma_static_info.tensor_gather4)
             m_agu.init_tensor_gather4(tx.agu_state, tensormap,
                                       tma_dyn_info.coords);
@@ -1345,6 +1394,8 @@ public:
           m_deferred_idealized_writes.push_back(
               {tx_uid, cta_id, warp_id, /*commit_cycle=*/0});
         } else if (idealized) {
+          reserve_shared_landing(m_transactions.at(tx_uid), 0,
+                                 tx.m_dyn_info.size_in_bytes);
           finalize_transaction(tx_uid);
         } else {
           issue_queue.push_back(tx_uid);
@@ -1511,7 +1562,7 @@ public:
       if (tx.m_memory_complete && !tx.m_arch_arrive_done &&
           tx.m_arch_arrive_cycle && now >= tx.m_arch_arrive_cycle) {
         if (tx.m_dyn_info.has_completion_mask) {
-          complete_gather_mbarriers(
+          complete_tensor_mbarriers(
               m_shader_ctx, tx.m_cta_id, tx.m_dyn_info.mbar_addr,
               tx.m_dyn_info.size_in_bytes, tx.m_dyn_info.completion_mask);
         } else if (tx.m_dyn_info.has_cta_mask) {
@@ -1628,7 +1679,7 @@ public:
                          m_shader_ctx->get_sid());
           if (!entry.is_write) {
             if (entry.has_completion_mask) {
-              complete_gather_mbarriers(m_shader_ctx, entry.cta_id,
+              complete_tensor_mbarriers(m_shader_ctx, entry.cta_id,
                                         entry.mbar_addr, entry.size_in_bytes,
                                         entry.completion_mask);
             } else if (entry.mapped_cluster_copy) {
@@ -1785,6 +1836,13 @@ public:
       // L2 returns whole sectors, but edge sectors can contain fewer valid
       // bytes than their 32-byte packet size.
       unsigned bytes_to_add = response_payload_bytes(mf, parent_mf);
+      if (!is_write && models_shared_landing(tx)) {
+        const uint64_t relative = mf->get_addr() > parent_mf->get_addr()
+                                      ? mf->get_addr() - parent_mf->get_addr()
+                                      : 0;
+        reserve_shared_landing(tx, m_mf_tile_offset.at(parent_uid) + relative,
+                               bytes_to_add);
+      }
       tx.m_bytes_completed += bytes_to_add;
       record_tma_mf_response(is_write, bytes_to_add);
 
@@ -1802,6 +1860,7 @@ public:
         assert(tx.m_mf_tx_inflight_bytes >= parent_bytes);
         tx.m_mf_tx_inflight_bytes -= parent_bytes;
         m_mf_pending_bytes.erase(pending_it);
+        m_mf_tile_offset.erase(parent_uid);
         m_mf_to_tx.erase(parent_uid);
         parent_complete = true;
       } else {
@@ -1946,6 +2005,8 @@ public:
           while (m_agu.gen_next_req(tx.agu_state, addr, size,
                                     request_granularity)) {
             made_progress = true;
+            const uint32_t tile_offset = tx.m_generated_bytes;
+            tx.m_generated_bytes += size;
             bool first_request = tx.m_mf_issued_count == 0;
             if (first_request) {
               GPPRINTF_TMA(TMA,
@@ -1966,6 +2027,8 @@ public:
               if (request_bytes_per_cycle > 0)
                 m_request_byte_credit -= std::min<unsigned>(
                     m_request_byte_credit, std::max(size, request_granularity));
+              if (!is_write)
+                reserve_shared_landing(tx, tile_offset, size);
               tx.m_bytes_completed += size;
               record_tma_bytes_completed(size);
               if (tx.m_bytes_completed >= tx.m_dyn_info.size_in_bytes) {
@@ -2007,6 +2070,8 @@ public:
                 (unsigned long long)-1);
 
             m_mf_to_tx.emplace(mf->get_request_uid(), tx_uid);
+            if (models_shared_landing(tx))
+              m_mf_tile_offset.emplace(mf->get_request_uid(), tile_offset);
             m_mf_pending_bytes.emplace(mf->get_request_uid(), size);
 
             unsigned long long issue_cycle = current_cycle();
@@ -2430,9 +2495,12 @@ public:
       // NaN pattern (depends on dtype)
       nan_supported[dtype] = false;
       switch (dtype) {
-      case TMA_DTYPE_F32: {
+      case TMA_DTYPE_F32:
+      case TMA_DTYPE_F32_FTZ:
+      case TMA_DTYPE_TF32:
+      case TMA_DTYPE_TF32_FTZ: {
         nan_supported[dtype] = true;
-        uint32_t nan_val = 0x7FFFFFFF;
+        uint32_t nan_val = flash_gpgpu_sim::tma_float_oob_bits(dtype);
         for (uint32_t i = 0; i < CHUNK_SIZE / sizeof(uint32_t); i++) {
           memcpy(patterns[TMA_OOB_NAN][dtype] + i * sizeof(uint32_t), &nan_val,
                  sizeof(uint32_t));
@@ -2505,6 +2573,23 @@ static void do_tma_transfer(
     memory_space *shared_mem, memory_space *global_mem, uint32_t smem_addr,
     ptx_thread_info *thread, const ptx_instruction *pI, bool is_load,
     tma_reduction_op_t reduction_op = tma_reduction_op_t::NONE) {
+  if (tensormap.is_packed_u4()) {
+    std::vector<uint8_t> tile;
+    if (!is_load || !flash_gpgpu_sim::tma_packed4_load(
+                        tensormap, coords,
+                        [&](uint64_t address, void *data, size_t bytes) {
+                          global_mem->read(address, bytes, data);
+                          return true;
+                        },
+                        tile))
+      flash_gpgpu_sim::panic("unsupported packed U4 tensor transfer");
+    for (size_t offset = 0; offset < tile.size(); offset += 8)
+      shared_mem->write(smem_addr +
+                            flash_gpgpu_sim::tma_gather4_shared_offset(
+                                offset, smem_addr, tensormap.fields.swizzle),
+                        8, tile.data() + offset, thread, pI);
+    return;
+  }
   // For load operations, pre-fill the entire tile in shared memory with OOB
   // fill value
   if (is_load) {
@@ -2543,6 +2628,8 @@ static void do_tma_transfer(
     if (is_load) {
       // Load: global -> shared
       global_mem->read(global_req_addr, req_size, data_buffer);
+      flash_gpgpu_sim::convert_tma_load(tensormap.fields.tensorDataType,
+                                        data_buffer, req_size);
 
       GPPRINTF_THREAD_CORE(
           TMA, thread,
@@ -2855,25 +2942,20 @@ static tma_shared_target_t resolve_tma_shared_target(ptx_thread_info *thread,
                                                      bool cluster_space) {
   using namespace flash_gpgpu_sim;
   auto *core = dynamic_cast<shader_core_ctx *>(thread->get_core());
-  unsigned rank = core ? core->get_cta_cluster_rank(thread->get_hw_ctaid()) : 0;
-  if (address < SHARED_MEM_SIZE_MAX)
-    return {thread->m_shared_mem, address, rank, false};
-  unsigned owner = address / SHARED_MEM_SIZE_MAX - 1;
+  const unsigned local_rank =
+      core ? core->get_cta_cluster_rank(thread->get_hw_ctaid()) : 0;
+  const uint32_t offset = shared_cluster_offset(address);
+  if (!cluster_space)
+    return {thread->m_shared_mem, offset, local_rank, false};
   tb_cluster_target_t target;
-  if (!core || !resolve_tb_cluster_owner_sm(core, thread->get_hw_ctaid(), owner,
-                                            &target)) {
-    abort_tb_cluster_dead_owner(owner, thread->get_hw_sid(),
-                                thread->get_hw_ctaid(), address);
+  if (!decode_ptx_shared_cluster(thread, address, &target)) {
+    abort_tb_cluster_dead_rank(shared_cluster_rank(address),
+                               thread->get_hw_sid(), thread->get_hw_ctaid());
     abort();
   }
-  bool remote =
+  const bool remote =
       target.core != core || target.cta_slot != thread->get_hw_ctaid();
-  if (!cluster_space && remote) {
-    fprintf(stderr, "TMA ERROR: shared::cta address targets a peer CTA\n");
-    abort();
-  }
-  return {target.smem, static_cast<uint32_t>(address % SHARED_MEM_SIZE_MAX),
-          target.core->get_cta_cluster_rank(target.cta_slot), remote};
+  return {target.smem, offset, shared_cluster_rank(address), remote};
 }
 
 // Handle TMA linear copy instruction (non-tensor).
@@ -3047,23 +3129,19 @@ static void handle_tma_copy(ptx_instruction *pI, ptx_thread_info *thread) {
   } else if (dst_option == CLUSTER_OPTION && src_option == CTA_OPTION &&
              completion_option == TMA_MBAR_COMPLETE_BYTES) {
     auto mapped_dst = get_operand_u32(thread, pI->dst());
-    auto src_addr = get_operand_u32(thread, pI->src1());
+    auto src_addr = shared_cluster_offset(get_operand_u32(thread, pI->src1()));
     auto size_in_bytes = get_operand_u32(thread, pI->src2());
     auto mapped_mbar = get_operand_u32(thread, pI->src3());
-    if (mapped_dst < SHARED_MEM_SIZE_MAX || mapped_mbar < SHARED_MEM_SIZE_MAX) {
-      printf("TMA ERROR: shared::cluster destination is not mapa-derived\n");
-      pI->print_insn();
-      abort();
-    }
-    const unsigned owner_smid = mapped_dst / SHARED_MEM_SIZE_MAX - 1;
-    const uint32_t dst_addr = mapped_dst % SHARED_MEM_SIZE_MAX;
-    const uint32_t mbar_addr = mapped_mbar % SHARED_MEM_SIZE_MAX;
+    const uint32_t dst_addr = shared_cluster_offset(mapped_dst);
+    const uint32_t mbar_addr = shared_cluster_offset(mapped_mbar);
+    if (shared_cluster_rank(mapped_dst) != shared_cluster_rank(mapped_mbar))
+      reject_unsupported_tma(
+          "shared copy destination and barrier owners differ", pI);
     auto *core = dynamic_cast<shader_core_ctx *>(thread->get_core());
     tb_cluster_target_t target;
-    if (!core || !resolve_tb_cluster_owner_sm(core, thread->get_hw_ctaid(),
-                                              owner_smid, &target)) {
-      abort_tb_cluster_dead_owner(owner_smid, thread->get_hw_sid(),
-                                  thread->get_hw_ctaid(), mapped_dst);
+    if (!decode_ptx_shared_cluster(thread, mapped_dst, &target)) {
+      abort_tb_cluster_dead_rank(shared_cluster_rank(mapped_dst),
+                                 thread->get_hw_sid(), thread->get_hw_ctaid());
       if (cluster_fatal_latched())
         return;
     }
@@ -3100,7 +3178,7 @@ static void handle_tma_copy(ptx_instruction *pI, ptx_thread_info *thread) {
              completion_option == BULK_GROUP_OPTION) {
     // global <- shared::cta with bulk group completion
     auto dst_addr = get_operand_u64(thread, pI->dst());
-    auto src_addr = get_operand_u32(thread, pI->src1());
+    auto src_addr = shared_cluster_offset(get_operand_u32(thread, pI->src1()));
     auto size_in_bytes = get_operand_u32(thread, pI->src2());
     auto laneid = thread->get_laneid();
 
@@ -3312,8 +3390,11 @@ static void handle_tma_tensor(ptx_instruction *pI, ptx_thread_info *thread) {
     setup_tensor_tma(global_mem, tensormap_addr, inst_dim,
                      pI->get_operands()[2], thread, tensormap, coords,
                      size_in_bytes);
-    if (!gather4 &&
-        (tma_gather4_packed(tensormap) || tensormap.fields.swizzle > 3))
+    const bool packed = !gather4 && tensormap.is_packed_u4();
+    if (packed && (!tma_packed4_supported(tensormap) || coords[0] % 16))
+      reject_unsupported_tma("unsupported packed U4 tensor geometry", pI);
+    if (!gather4 && ((!packed && tma_gather4_packed(tensormap)) ||
+                     tensormap.fields.swizzle > 3))
       reject_unsupported_tma(
           "extended packed/swizzle layouts are qualified for gather4 only", pI);
     if (gather4) {
@@ -3343,18 +3424,17 @@ static void handle_tma_tensor(ptx_instruction *pI, ptx_thread_info *thread) {
         multicast_cluster ? destination.offset : dst_addr;
     dst_addr = destination.offset;
     mbar_addr = barrier.offset;
-    uint32_t gather_completions = 0;
-    if (gather4) {
+    uint32_t tensor_completions = 0;
+    if (gather4 || paired) {
       const auto shape = thread->get_kernel().get_cluster_dim();
       const unsigned cluster_size = std::max(1u, shape.x * shape.y * shape.z);
       if (!multicast_cluster)
         cta_mask = uint16_t(1u << destination.rank);
       has_cta_mask = is_cluster || multicast_cluster || paired;
-      if (!tma_gather4_completion_targets(cluster_size, cta_mask, barrier.rank,
-                                          paired, multicast_cluster,
-                                          gather_completions))
+      if (!tma_completion_targets(cluster_size, cta_mask, barrier.rank, paired,
+                                  multicast_cluster, tensor_completions))
         reject_unsupported_tma(
-            "invalid gather4 destination/completion CTA relationship", pI);
+            "invalid tensor destination/completion CTA relationship", pI);
     } else if (!multicast_cluster && barrier.remote) {
       cta_mask = static_cast<uint16_t>(1u << barrier.rank);
       has_cta_mask = true;
@@ -3387,9 +3467,9 @@ static void handle_tma_tensor(ptx_instruction *pI, ptx_thread_info *thread) {
     for (unsigned i = 0; i < 5; ++i)
       tma_dyn_info.coords[i] = coords[i];
     cache_tensormap_descriptor(tma_dyn_info, tensormap);
-    if (gather4) {
+    if (gather4 || paired) {
       tma_dyn_info.has_completion_mask = true;
-      tma_dyn_info.completion_mask = gather_completions;
+      tma_dyn_info.completion_mask = tensor_completions;
     }
     pI->set_tma_dyn_info(thread->get_laneid(), tma_dyn_info);
 
@@ -3432,7 +3512,8 @@ static void handle_tma_tensor(ptx_instruction *pI, ptx_thread_info *thread) {
         transfer(multicast_cluster ? shared_mem : destination.memory);
 
       if (multicast_to_issuer && core) {
-        multicast_smem_to_cluster(shared_mem, dst_addr, size_in_bytes, thread,
+        multicast_smem_to_cluster(shared_mem, dst_addr,
+                                  tensormap.get_tile_smem_size_bytes(), thread,
                                   pI, cta_mask);
       } else if (multicast_cluster && !multicast_to_issuer && core) {
         for_each_cluster_peer_cta(
@@ -3454,7 +3535,7 @@ static void handle_tma_tensor(ptx_instruction *pI, ptx_thread_info *thread) {
            "cp.async.bulk.tensor.Nd.shared::cta.global");
 
     auto tensormap_addr = get_operand_u64(thread, pI->dst());
-    auto src_addr = get_operand_u32(thread, pI->src2());
+    auto src_addr = shared_cluster_offset(get_operand_u32(thread, pI->src2()));
 
     tensormap_descriptor_t tensormap;
     int32_t coords[5];
@@ -3462,6 +3543,9 @@ static void handle_tma_tensor(ptx_instruction *pI, ptx_thread_info *thread) {
     setup_tensor_tma(global_mem, tensormap_addr, inst_dim,
                      pI->get_operands()[1], thread, tensormap, coords,
                      size_in_bytes);
+    if (tensormap.fields.tensorDataType == TMA_DTYPE_TF32 ||
+        tensormap.fields.tensorDataType == TMA_DTYPE_TF32_FTZ)
+      reject_unsupported_tma("TF32 tensor stores are not qualified", pI);
     if (tma_gather4_packed(tensormap) || tensormap.fields.swizzle > 3)
       reject_unsupported_tma(
           "extended packed/swizzle layouts are qualified for gather4 only", pI);

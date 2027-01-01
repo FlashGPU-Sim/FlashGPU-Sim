@@ -1,3 +1,6 @@
+#include "../../bit_scan.h"
+#include "../../funnel_shift.h"
+#include "../../ternary_logic.h"
 #include "../decode/operand_parser.h"
 #include "internal.h"
 
@@ -285,10 +288,16 @@ step_result execute_shf(const instruction &inst, warp_state &state,
     // their word width. Wrapping a 64-bit readiness bitmap's index at 32
     // aliases its high bits onto low bits, and XOR notifications cancel.
     const unsigned amount = std::min(shift_value, 32u);
-    if (inst.opcode == "USHF.R.U32" || inst.opcode == "SHF.R.U32") {
-      if (high != 0)
+    if (inst.opcode == "SHF.R.W.U32") {
+      result = funnel_shift32(low, high, shift_value, false, true);
+    } else if (inst.opcode == "SHF.R.W.U32.HI") {
+      // Qualified compiler lowering of a wrapping scalar bit-test. Other
+      // source forms need a separate native probe before accepting them.
+      if (low != 0)
         return false;
-      result = amount == 32 ? 0 : low >> amount;
+      result = high >> (shift_value & 31u);
+    } else if (inst.opcode == "USHF.R.U32" || inst.opcode == "SHF.R.U32") {
+      result = funnel_shift32(low, high, shift_value, false, false);
     } else if (inst.opcode == "SHF.L.U32" || inst.opcode == "USHF.L.U32") {
       result = amount == 32 ? 0 : low << amount;
     } else if (inst.opcode == "SHF.R.S32.HI" ||
@@ -379,7 +388,7 @@ step_result execute_lop3(const instruction &inst, warp_state &state,
   if (destination == nullptr || lut == nullptr || predicate == nullptr ||
       (predicate_output && output_predicate == nullptr) ||
       (predicate_and && !predicate_output) ||
-      (!predicate_and &&
+      (!predicate_output &&
        (predicate->index != kTruePredicate || !predicate->negated)) ||
       lut->immediate < 0 || lut->immediate > 0xff ||
       (uniform &&
@@ -397,12 +406,7 @@ step_result execute_lop3(const instruction &inst, warp_state &state,
         !read_u32_operand(inst.operands[first_source + 1], state, lane, bv) ||
         !read_u32_operand(inst.operands[first_source + 2], state, lane, cv))
       return false;
-    value = 0;
-    for (unsigned bit = 0; bit < 32; ++bit) {
-      const unsigned index = (((av >> bit) & 1u) << 2) |
-                             (((bv >> bit) & 1u) << 1) | ((cv >> bit) & 1u);
-      value |= ((static_cast<uint64_t>(lut->immediate) >> index) & 1u) << bit;
-    }
+    value = ternary_logic(av, bv, cv, static_cast<uint8_t>(lut->immediate));
     return true;
   };
   if (uniform) {
@@ -411,8 +415,14 @@ step_result execute_lop3(const instruction &inst, warp_state &state,
       if (!compute(0, value))
         return unsupported(inst, "unsupported ULOP3.LUT source");
       state.write_uniform_register(destination->index, value);
-      if (predicate_output)
-        state.write_uniform_predicate(output_predicate->index, value != 0);
+      if (predicate_output) {
+        bool input = false;
+        if (!read_predicate_operand(*predicate, state, 0, input))
+          return unsupported(inst, "invalid ULOP3 predicate input");
+        state.write_uniform_predicate(
+            output_predicate->index,
+            ternary_logic_predicate(value, input, false));
+      }
     }
   } else {
     for (unsigned lane = 0; lane < kWarpLanes; ++lane) {
@@ -424,12 +434,12 @@ step_result execute_lop3(const instruction &inst, warp_state &state,
         return unsupported(inst, "unsupported LOP3.LUT source");
       state.write_register(lane, destination->index, value);
       if (predicate_output) {
-        bool input = true;
-        if (predicate_and &&
-            !read_predicate_operand(*predicate, state, lane, input))
+        bool input = false;
+        if (!read_predicate_operand(*predicate, state, lane, input))
           return unsupported(inst, "invalid LOP3 predicate input");
-        state.write_predicate(lane, output_predicate->index,
-                              value != 0 && input);
+        state.write_predicate(
+            lane, output_predicate->index,
+            ternary_logic_predicate(value, input, predicate_and));
       }
     }
   }
@@ -716,19 +726,18 @@ step_result execute_popc(const instruction &inst, warp_state &state,
 
 step_result execute_flo(const instruction &inst, warp_state &state,
                         execution_context &) {
-  const bool uniform =
-      inst.opcode == "UFLO.U32" || inst.opcode == "UFLO.U32.SH";
+  const bool uniform = inst.opcode == "UFLO" || inst.opcode == "UFLO.SH" ||
+                       inst.opcode == "UFLO.U32" ||
+                       inst.opcode == "UFLO.U32.SH";
   if (!has_typed_operands(inst, 2) ||
       (uniform && inst.operands[0].kind != operand_kind::kUniformRegister) ||
       (!uniform && inst.operands[0].kind != operand_kind::kRegister) ||
       (uniform && inst.has_guard))
     return unsupported(inst, "unsupported FLO.U32 operand form");
   const auto find_leading_one = [&](uint32_t source) {
-    if (inst.opcode == "FLO.U32.SH" || inst.opcode == "UFLO.U32.SH")
-      return source == 0 ? 0xffffffffu
-                         : static_cast<uint32_t>(__builtin_clz(source));
-    return source == 0 ? 0xffffffffu
-                       : 31u - static_cast<uint32_t>(__builtin_clz(source));
+    return flash_gpgpu_sim::find_non_sign_bit(
+        source, 32, inst.opcode.find(".U32") == std::string::npos,
+        inst.opcode.find(".SH") != std::string::npos);
   };
   if (uniform) {
     uint32_t source = 0;
@@ -1469,6 +1478,8 @@ void register_integer_semantics(frontend &target) {
   target.register_semantics("UIADD3.X", execute_uiadd3x);
   target.register_semantics("SHF.L.U32", execute_shf);
   target.register_semantics("SHF.R.U32", execute_shf);
+  target.register_semantics("SHF.R.W.U32", execute_shf);
+  target.register_semantics("SHF.R.W.U32.HI", execute_shf);
   target.register_semantics("SHF.L.W.U32.HI", execute_shf);
   target.register_semantics("SHF.R.S32.HI", execute_shf);
   target.register_semantics("SHF.R.U32.HI", execute_shf);
@@ -1512,6 +1523,10 @@ void register_integer_semantics(frontend &target) {
   target.register_semantics("POPC", execute_popc);
   target.register_semantics("BREV", execute_popc);
   target.register_semantics("UBREV", execute_popc);
+  target.register_semantics("FLO", execute_flo);
+  target.register_semantics("FLO.SH", execute_flo);
+  target.register_semantics("UFLO", execute_flo);
+  target.register_semantics("UFLO.SH", execute_flo);
   target.register_semantics("FLO.U32", execute_flo);
   target.register_semantics("FLO.U32.SH", execute_flo);
   target.register_semantics("UFLO.U32", execute_flo);

@@ -68,6 +68,19 @@ TEST(PtxTensorCoordinates, OrdinaryLoadAndStoreRanksOneThroughFive) {
     }
   }
 }
+TEST(PtxTensorCoordinates, ParsingAndPredecodeDoNotConstructTimingGpu) {
+  auto *ctx = host_parser_test::context();
+  ASSERT_EQ(ctx->the_gpgpusim->g_the_gpu, nullptr);
+  ASSERT_EQ(ctx->the_gpgpusim->the_context, nullptr);
+  ASSERT_EQ(ctx->the_gpgpusim->g_stream_manager, nullptr);
+  auto *f = parse_coords("host_only_tensor_parse",
+      "cp.async.bulk.tensor.1d.shared::cta.global.mbarrier::complete_tx::bytes "
+      "[x],[a,{1}],[b];");
+  ASSERT_NE(f->get_dyn_inst(f->get_start_PC()), nullptr);
+  EXPECT_EQ(ctx->the_gpgpusim->g_the_gpu, nullptr);
+  EXPECT_EQ(ctx->the_gpgpusim->the_context, nullptr);
+  EXPECT_EQ(ctx->the_gpgpusim->g_stream_manager, nullptr);
+}
 void reject_coords(const char *name, const std::string &body) {
   // The parser prints diagnostics to stdout; death tests capture stderr.
   std::fflush(stdout);

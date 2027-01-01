@@ -38,6 +38,50 @@ constexpr int kTmaTileBytes = kTmaTileElements * static_cast<int>(sizeof(float))
 constexpr int kTmaScratchBytes = 256;
 constexpr uint32_t kCompletionWakeHintNs = 100000;
 
+__device__ bool test_wait_parity(uint64_t* barrier, unsigned parity) {
+  unsigned ready;
+  asm volatile("{ .reg .pred p; "
+               "mbarrier.test_wait.parity.shared::cta.b64 p,[%1],%2; "
+               "selp.u32 %0,1,0,p; }"
+               : "=r"(ready) : "r"(smem_u32_addr(barrier)), "r"(parity)
+               : "memory");
+  return ready != 0;
+}
+
+__global__ void mbarrier_nonblocking_query_kernel(uint32_t* output) {
+  __shared__ uint64_t barrier;
+  if (threadIdx.x != 0) return;
+  mbarrier_init(&barrier, 1);
+  // The same thread must be able to arrive after observing false. Treating
+  // test_wait as a suspending wait deadlocks this producer/consumer sequence.
+  output[0] = test_wait_parity(&barrier, 0);
+  mbarrier_arrive_expect_tx(&barrier, 0);
+  unsigned polls = 0;
+  while (!test_wait_parity(&barrier, 0) && ++polls < kPollLimit) {}
+  output[1] = polls < kPollLimit;
+  output[2] = test_wait_parity(&barrier, 0);
+  output[3] = test_wait_parity(&barrier, 1);
+}
+
+// Mixed addresses/results in a partial warp. No-hint try_wait must be able
+// to return false so the same lane can perform the missing arrival.
+__global__ void mbarrier_nohint_per_lane_kernel(uint32_t* output) {
+  __shared__ uint64_t barriers[32];
+  const unsigned lane = threadIdx.x;
+  mbarrier_init(&barriers[lane], 1);
+  if ((lane & 1) == 0) mbarrier_arrive_expect_tx(&barriers[lane], 0);
+  __syncthreads();
+  unsigned value = 77;
+  if (lane < 16) {
+    value = mbarrier_try_wait_parity(&barriers[lane], 0);
+    if (lane & 1) mbarrier_arrive_expect_tx(&barriers[lane], 0);
+    unsigned polls = 0;
+    while (!mbarrier_try_wait_parity(&barriers[lane], 0) && ++polls < kPollLimit) {}
+    value |= (polls < kPollLimit) ? 4u : 0u;
+  }
+  output[lane] = value;
+}
+
 // Capture MBAR events and restore the caller's trace configuration.
 class ScopedMBarrierTrace {
  public:
@@ -527,6 +571,24 @@ TEST_F(MBarrierSanityTest, HintAndActiveMask) {
                 TraceNumber(completed[0], "deadline"));
     }
   }
+}
+
+TEST_F(MBarrierSanityTest, NonblockingQueryAllowsFollowingArrival) {
+  mbarrier_nonblocking_query_kernel<<<1, 32>>>(d_output_);
+  SynchronizeAndAssert();
+  const auto output = CopyOutput(4);
+  EXPECT_EQ(output[0], 0u);
+  EXPECT_EQ(output[1], 1u);
+  EXPECT_EQ(output[2], 1u);
+  EXPECT_EQ(output[3], 0u);
+}
+
+TEST_F(MBarrierSanityTest, NoHintTryWaitPerLane) {
+  mbarrier_nohint_per_lane_kernel<<<1, 32>>>(d_output_);
+  SynchronizeAndAssert();
+  const auto output = CopyOutput(32);
+  for (unsigned lane = 0; lane < 32; ++lane)
+    EXPECT_EQ(output[lane], lane >= 16 ? 77u : (lane & 1) ? 4u : 5u) << lane;
 }
 
 TEST_F(MBarrierSanityTest, DivergentLaneResults) {

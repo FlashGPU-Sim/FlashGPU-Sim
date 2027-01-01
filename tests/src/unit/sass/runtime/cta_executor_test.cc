@@ -330,10 +330,10 @@ TEST(SassCtaExecutorTest, PendingMbarrierTryWaitCompletesTheOriginalPredicate) {
   timing_instruction projected(*sass.fetch("pending_mbarrier_predicate", 0));
   flash_gpgpu_sim::sass::project_mbarrier_effects(context, projected);
   EXPECT_EQ(projected.get_mbarrier_info(0).bar_id, 0x100u);
-  // Duplicate active lanes must not produce duplicate backend releases.
+  // Retain all lanes; the common pending wait owns one completion callback.
   context.mbarrier_effects[1] = context.mbarrier_effects[0];
   flash_gpgpu_sim::sass::project_mbarrier_effects(context, projected);
-  EXPECT_EQ(projected.get_mbarrier_info(1).bar_id, UINT32_MAX);
+  EXPECT_EQ(projected.get_mbarrier_info(1).bar_id, 0x100u);
   context.clear_instruction_effects();
   flash_gpgpu_sim::sass::project_mbarrier_effects(context, projected);
   EXPECT_EQ(projected.get_mbarrier_info(0).bar_id, UINT32_MAX);
@@ -344,6 +344,63 @@ TEST(SassCtaExecutorTest, PendingMbarrierTryWaitCompletesTheOriginalPredicate) {
   EXPECT_EQ(state.mbarrier_try_wait, mbarrier_try_wait_state::kNone);
   EXPECT_EQ(state.pending_mbarrier_try_wait_mask, 0u);
   EXPECT_EQ(state.complete_mbarrier_try_wait(), mbarrier_try_wait_state::kNone);
+}
+
+TEST(SassCtaExecutorTest, NonblockingPhaseQueryUsesPerLaneTimingResults) {
+  kernel image;
+  image.name = "nonblocking_mbarrier_predicate";
+  image.arch = architecture::kSm100;
+  image.instruction_bytes = 16;
+  image.instructions = {
+      official_instruction(0x00, "SYNCS.PHASECHK.TRANS64", "P0[R0+URZ],R2"),
+  };
+  frontend sass;
+  sass.add_kernel(std::move(image));
+  register_sm90_functional_semantics(sass);
+
+  cta_execution_state cta(1);
+  ASSERT_TRUE(cta.initialize_mbarrier(0x100, 1));
+  ASSERT_TRUE(cta.initialize_mbarrier(0x108, 1));
+  ASSERT_TRUE(cta.arrive_mbarrier(0x100, 1, 0));
+  warp_state state;
+  state.active_mask = 3;
+  state.write_register(0, 0, 0x100);
+  state.write_register(1, 0, 0x108);
+  state.write_register(0, 2, 0);
+  state.write_register(1, 2, 0);
+  state.write_predicate(2, 0, true);  // Inactive lane must remain untouched.
+  execution_context context;
+  context.cta = &cta;
+  context.warp_id = 0;
+  const auto result = sass.step("nonblocking_mbarrier_predicate", state, context);
+  ASSERT_EQ(result.status, step_status::kAdvanced) << result.detail;
+  EXPECT_TRUE(state.read_predicate(0, 0));
+  EXPECT_FALSE(state.read_predicate(1, 0));
+
+  timing_instruction projected(*sass.fetch("nonblocking_mbarrier_predicate", 0));
+  EXPECT_TRUE(projected.get_mbarrier_static_info().nonblocking_query);
+  project_mbarrier_effects(context, projected);
+  EXPECT_EQ(projected.get_mbarrier_info(0).bar_id, 0x100u);
+  EXPECT_EQ(projected.get_mbarrier_info(1).bar_id, 0x108u);
+  EXPECT_EQ(projected.get_mbarrier_info(2).bar_id, UINT32_MAX);
+
+  // Eager functional async completion is not authoritative for timing.
+  // The timing callback can turn true back to false, without touching lane 2.
+  EXPECT_EQ(state.complete_mbarrier_try_wait(3, 2),
+            mbarrier_try_wait_state::kFunctionalPending);
+  EXPECT_FALSE(state.read_predicate(0, 0));
+  EXPECT_TRUE(state.read_predicate(1, 0));
+  EXPECT_TRUE(state.read_predicate(2, 0));
+  EXPECT_EQ(state.mbarrier_try_wait, mbarrier_try_wait_state::kNone);
+
+  // Even an entirely functionally-complete observation may still be pending
+  // in the timing backend (for example a TMA transaction).
+  state.record_mbarrier_try_wait(0, 0);
+  EXPECT_EQ(state.complete_mbarrier_try_wait(3, 0),
+            mbarrier_try_wait_state::kFunctionalComplete);
+  EXPECT_FALSE(state.read_predicate(0, 0));
+  EXPECT_FALSE(state.read_predicate(1, 0));
+  EXPECT_TRUE(state.read_predicate(2, 0));
 }
 
 TEST(SassCtaExecutorTest, CompletedMbarrierTryWaitIsAValidTimingReleaseNoOp) {
@@ -397,9 +454,10 @@ TEST(SassCtaExecutorTest, CompletedMbarrierTryWaitIsAValidTimingReleaseNoOp) {
     ASSERT_TRUE(context.mbarrier_effects[0].valid);
     ASSERT_TRUE(context.mbarrier_effects[1].valid);
     timing_instruction projected(*sass.fetch("completed_mbarrier_predicate", 0));
-    EXPECT_DEATH(
-        flash_gpgpu_sim::sass::project_mbarrier_effects(context, projected),
-        "nonuniform SASS mbarrier try-wait");
+    flash_gpgpu_sim::sass::project_mbarrier_effects(context, projected);
+    EXPECT_EQ(projected.get_mbarrier_info(1).bar_id,
+              different_address ? 0x108u : 0x100u);
+    EXPECT_EQ(projected.get_mbarrier_info(1).bar_parity, !different_address);
   }
 }
 

@@ -1394,3 +1394,292 @@ TEST(SassTimingProjectionTest, GatherImplicitRegisterSpans) {
   }
 }
 } // namespace
+
+namespace {
+TEST(SassTcgenTiming, PreservesWideTmemDependenciesAcrossPipelineCopies) {
+  for (unsigned width : {4u, 16u, 32u, 64u, 128u}) {
+    timing_instruction load(official_instruction(
+        0, "LDTM.x" + std::to_string(width), "R8,tmem[UR4]"));
+    timing_instruction store(official_instruction(
+        16, "STTM.x" + std::to_string(width), "tmem[UR4+0x10],R8"));
+    const warp_inst_t copied_load = load, copied_store = store;
+    EXPECT_EQ(copied_load.outcount + copied_load.extra_out.size(), width);
+    EXPECT_EQ(copied_store.incount + copied_store.extra_in.size(), width + 1);
+    ASSERT_EQ(copied_load.get_register_file_destination_count(), width);
+    ASSERT_EQ(copied_store.get_register_file_source_count(), width);
+    for (unsigned i = 0; i < width; ++i) {
+      EXPECT_EQ(copied_load.get_register_file_destination(i).reg, 8 + i);
+      EXPECT_EQ(copied_store.get_register_file_source(i).reg, 8 + i);
+    }
+    EXPECT_EQ(load.tcgen05_info.operation, inst_t::tcgen05_static_info_t::LOAD);
+    EXPECT_EQ(store.tcgen05_info.operation,
+              inst_t::tcgen05_static_info_t::STORE);
+  }
+}
+
+TEST(SassTcgenTiming, Narrow16DpStoresPreservePayloadAndTimingClass) {
+  for (const auto &shape : {".16dp64bit.x4", ".16dp128bit.x2", ".16dp128bit.x4"}) {
+    const unsigned words = std::string(shape) == ".16dp128bit.x4" ? 8 : 4;
+    timing_instruction store(official_instruction(
+        0, "STTM" + std::string(shape), "tmem[UR4],R8"));
+    EXPECT_EQ(store.tcgen05_info.operation, inst_t::tcgen05_static_info_t::STORE);
+    EXPECT_EQ(store.tcgen05_info.timing_index, words == 8 ? 3 : 2);
+    EXPECT_EQ(store.incount + store.extra_in.size(), words + 1);
+    ASSERT_EQ(store.get_register_file_source_count(), words);
+    for (unsigned i = 0; i < words; ++i)
+      EXPECT_EQ(store.get_register_file_source(i).reg, 8 + i);
+  }
+}
+
+}  // namespace
+
+TEST(SassTimingProjectionTest, TcgenMmaReadsAllDescriptorAndScaleRegisters) {
+  for (const char *op :
+       {"UTCQMMA", "UTCOMMA", "UTCOMMA.4X", "UTCOMMA.2CTA.4X"}) {
+    const auto inst = official_instruction(
+        0, op,
+        "gdesc[UR2],gdesc[UR4],tmem[UR6],tmem[URZ],idesc[UR8],tmem[UR10],UP0");
+    ASSERT_TRUE(inst.operands_structured);
+    const timing_instruction projected(inst);
+    EXPECT_EQ(projected.outcount, 0u);
+    std::vector<unsigned> sources;
+    for (unsigned i = 0; i < projected.incount; ++i)
+      sources.push_back(projected.arch_reg.src[i]);
+    for (unsigned reg : {2u, 3u, 4u, 5u, 6u, 8u, 10u, 11u})
+      EXPECT_NE(std::find(sources.begin(), sources.end(), 257u + reg),
+                sources.end())
+          << reg;
+    EXPECT_EQ(projected.tcgen05_info.operation,
+              inst_t::tcgen05_static_info_t::MMA);
+    EXPECT_EQ(projected.op, TENSOR_CORE_OP);
+  }
+}
+
+TEST(SassTimingProjectionTest, SparseMmaReadsMetadataAddress) {
+  for (const char *op : {"UTCHMMA", "UTCHMMA.2CTA", "UTCQMMA", "UTCQMMA.2CTA",
+                         "UTCIMMA", "UTCIMMA.2CTA", "UTCOMMA", "UTCOMMA.2CTA",
+                         "UTCOMMA.4X", "UTCOMMA.2CTA.4X"}) {
+    const bool compact = std::string(op).find("UTCOMMA") == 0;
+    const timing_instruction inst(official_instruction(
+        0, op, std::string("gdesc[UR2],gdesc[UR4],tmem[UR6],tmem[UR12],idesc[UR8],") +
+                   (compact ? "tmem[UR20],UP0" : "UP0")));
+    std::vector<unsigned> sources;
+    for (unsigned i = 0; i < inst.incount; ++i)
+      sources.push_back(inst.arch_reg.src[i]);
+    for (unsigned reg : {2u, 3u, 4u, 5u, 6u, 8u, 12u})
+      EXPECT_NE(std::find(sources.begin(), sources.end(), 257u + reg),
+                sources.end())
+          << op << ':' << reg;
+    if (compact)
+      for (unsigned reg : {20u, 21u})
+        EXPECT_NE(std::find(sources.begin(), sources.end(), 257u + reg), sources.end());
+    EXPECT_EQ(inst.tcgen05_info.operation, inst_t::tcgen05_static_info_t::MMA);
+  }
+}
+
+TEST(SassTimingProjectionTest, TmemCopyUsesCommonShapeTimingIndices) {
+  const char *opcodes[] = {
+      "UTCCP.T.S", "UTCCP.T.S.128dp128bit", "UTCCP.T.S.2x64dp128bit_lw02_lw13",
+      "UTCCP.T.S.2x64dp128bit_lw01_lw23", "UTCCP.T.S.4x32dp128bit"};
+  const unsigned expected[] = {0, 1, 2, 2, 3};
+  for (unsigned i = 0; i < 5; ++i) {
+    const timing_instruction projected(
+        official_instruction(0, opcodes[i], "tmem[UR0],gdesc[UR2]"));
+    EXPECT_EQ(projected.tcgen05_info.timing_index, expected[i]) << opcodes[i];
+  }
+}
+
+TEST(SassTimingProjectionTest, DenseMmaProjectsWholeOutputMaskGroup) {
+  for (const auto &entry :
+       {std::make_pair("UTCHMMA.WS", 2u), std::make_pair("UTCQMMA.WS", 2u),
+        std::make_pair("UTCIMMA.WS", 2u), std::make_pair("UTCHMMA", 4u),
+        std::make_pair("UTCHMMA.2CTA", 8u), std::make_pair("UTCIMMA", 4u),
+        std::make_pair("UTCIMMA.2CTA", 8u)}) {
+    const unsigned words = entry.second;
+    const timing_instruction inst(official_instruction(
+        0, entry.first,
+        "gdesc[UR0],gdesc[UR2],tmem[UR4],tmem[UR5],idesc[UR6],UR12,!UP1"));
+    EXPECT_EQ(inst.outcount, 0u);
+    EXPECT_EQ(inst.op, TENSOR_CORE_OP);
+    EXPECT_EQ(inst.tcgen05_info.operation, inst_t::tcgen05_static_info_t::MMA);
+    EXPECT_EQ(inst.tcgen05_info.cta_group, words == 8 ? 2u : 1u);
+    const std::vector<int> sources(inst.arch_reg.src,
+                                   inst.arch_reg.src + inst.incount);
+    for (int reg : {257, 258, 259, 260})
+      EXPECT_NE(std::find(sources.begin(), sources.end(), reg), sources.end());
+    for (unsigned i = 0; i < words; ++i)
+      EXPECT_NE(std::find(sources.begin(), sources.end(), 257 + 12 + i),
+                sources.end());
+    EXPECT_EQ(std::find(sources.begin(), sources.end(), 257 + 12 + words),
+              sources.end());
+  }
+}
+
+TEST(SassTimingProjectionTest, Fp8MaskAndBlockScaleHaveDifferentRegisterSpans) {
+  for (const auto &mask : {std::string("UR12"), std::string("URZ"),
+                           std::string("tmem[UR12]")}) {
+    const timing_instruction inst(official_instruction(
+        0, "UTCQMMA",
+        "gdesc[UR0],gdesc[UR2],tmem[UR4],tmem[UR5],idesc[UR6]," + mask + ",UP1"));
+    const std::vector<int> sources(inst.arch_reg.src,
+                                  inst.arch_reg.src + inst.incount);
+    const unsigned words = mask == "UR12" ? 4 : mask == "URZ" ? 0 : 2;
+    for (unsigned i = 0; i < 5; ++i)
+      EXPECT_EQ(std::find(sources.begin(), sources.end(), 257 + 12 + i) !=
+                    sources.end(), i < words) << mask << ':' << i;
+  }
+}
+
+TEST(SassTcgenTiming, TransferGeometrySurvivesPipelineCopy) {
+  using info = inst_t::tcgen05_static_info_t;
+  for (const char *base : {"LDTM", "STTM"}) {
+    for (const auto &entry : {
+             std::make_pair(".x32", info::ROWS32),
+             std::make_pair(".16dp32bit_t0_t15.x8", info::ROWS16_32B),
+             std::make_pair(".16dp32bit_t16_t31.x8", info::ROWS16_32B),
+             std::make_pair(".16dp64bit.x4", info::ROWS16_64B),
+             std::make_pair(".16dp128bit.x2", info::ROWS16_128B),
+             std::make_pair(".16dp256bit.x2", info::ROWS16_256B)}) {
+      timing_instruction inst(official_instruction(
+          0, std::string(base) + entry.first,
+          std::string(base) == "LDTM" ? "R8,tmem[UR4]" : "tmem[UR4],R8"));
+      warp_inst_t copied = inst;
+      EXPECT_EQ(copied.tcgen05_info.transfer_shape, entry.second);
+      EXPECT_FALSE(copied.tcgen05_info.packed_transfer);
+      const std::string packed_opcode = std::string(base) + entry.first +
+          (std::string(base) == "LDTM" ? ".PACK16BIT" : ".EXPAND16BIT");
+      const timing_instruction packed(official_instruction(
+          0, packed_opcode,
+          std::string(base) == "LDTM" ? "R8,tmem[UR4]" : "tmem[UR4],R8"));
+      EXPECT_EQ(packed.tcgen05_info.transfer_shape, entry.second);
+      EXPECT_TRUE(packed.tcgen05_info.packed_transfer);
+    }
+  }
+}
+
+TEST(SassTimingProjectionTest, NativeImadFmaRoutingAndWideIssueOverrides) {
+  timing_profile profile;
+  profile.integer_latency.fill(4);
+  profile.integer_initiation.fill(2);
+  profile.imad_on_sp = true;
+  profile.imad_wide_initiation = 4;
+  profile.imad_wide_min_issue_interval = 6;
+  profile.imad_wide_result_latency = 9;
+  auto source = official_instruction(0x20, "IMAD.WIDE.U32", "R2,R4,R5,RZ");
+  source.control.stall = 6;
+  timing_instruction wide(source, profile);
+  EXPECT_EQ(wide.op, SP_OP);
+  EXPECT_EQ(wide.oprnd_type, INT_OP);
+  EXPECT_EQ(wide.initiation_interval, 4u);
+  EXPECT_EQ(wide.get_dependency_control().stall_cycles, 6u);
+  EXPECT_EQ(wide.get_native_result_visibility_latency(), 9u);
+  timing_instruction regular(official_instruction(0x30, "IMAD", "R2,R3,R4,R5"), profile);
+  EXPECT_EQ(regular.op, SP_OP);
+  EXPECT_EQ(regular.initiation_interval, 2u);
+  timing_instruction alu(official_instruction(0x40, "IADD3", "R2,R3,R4,R5"), profile);
+  EXPECT_EQ(alu.op, ALU_OP);
+  timing_instruction address(official_instruction(0x50, "IMAD.WIDE.U32", "R2,R4,0x10,R6"), profile);
+  EXPECT_EQ(address.get_native_result_visibility_latency(), 0u);
+  EXPECT_EQ(address.initiation_interval, 2u);
+  profile.imad_on_sp = false;
+  profile.imad_wide_initiation = 0;
+  profile.imad_wide_min_issue_interval = 0;
+  profile.imad_wide_result_latency = 0;
+  timing_instruction legacy(source, profile);
+  EXPECT_EQ(legacy.op, ALU_OP);
+  EXPECT_EQ(legacy.get_dependency_control().stall_cycles, 6u);
+}
+
+
+TEST(SassTimingProjectionTest, QualifiedFp32AuxPathsDoNotRedirectWideConversions) {
+  timing_profile profile;
+  profile.fp32_aux_paths = true;
+  profile.integer_latency[0] = 4;
+  profile.integer_initiation[0] = 2;
+  profile.sfu_latency = 12;
+  profile.sfu_initiation = 8;
+  for (auto pair : {std::make_pair("F2FP.BF16.F32.PACK_AB", "R4,R6,R7"),
+                    std::make_pair("FSETP.GEU.AND", "P0,PT,R4,R5,PT")}) {
+    const auto source = official_instruction(0, pair.first, pair.second);
+    const timing_instruction inst(source, profile), legacy(source);
+    EXPECT_EQ(inst.op, ALU_OP);
+    EXPECT_EQ(inst.oprnd_type, FP_OP);
+    EXPECT_EQ(inst.initiation_interval, 2u);
+    EXPECT_EQ(legacy.op, SP_OP);
+  }
+  for (auto pair : {std::make_pair("I2F.U32.RP", "R0,UR7"),
+                    std::make_pair("F2I.FTZ.U32.TRUNC.NTZ", "R3,R2")}) {
+    const auto source = official_instruction(0, pair.first, pair.second);
+    const timing_instruction inst(source, profile), legacy(source);
+    EXPECT_EQ(inst.op, SFU_OP);
+    EXPECT_TRUE(inst.is_mio_client());
+    EXPECT_EQ(inst.latency, 12u);
+    EXPECT_EQ(inst.initiation_interval, 8u);
+    EXPECT_EQ(legacy.op, SP_OP);
+  }
+  const timing_instruction wide(
+      official_instruction(0, "F2I.U64.TRUNC", "R12,R12"), profile);
+  EXPECT_EQ(wide.op, SP_OP);
+  EXPECT_FALSE(wide.is_mio_client());
+}
+
+
+TEST(SassTimingProjectionTest, ACollectorAndShiftMmaRetainAddressDependencies) {
+  for (const char *op : {"UTCHMMA", "UTCHMMA.ASHIFT", "UTCHMMA.2CTA.ASHIFT",
+                         "UTCQMMA.ASHIFT", "UTCIMMA.2CTA.ASHIFT"})
+    for (const char *suffix : {"", ".A_KEEP", ".A_REUSE", ".A_REUSE.A_KEEP"}) {
+      const auto source = official_instruction(0, op,
+          std::string("tmem[UR2]") + suffix + ",gdesc[UR4],tmem[UR6],tmem[UR12],idesc[UR8],UP0");
+      ASSERT_TRUE(source.operands_structured);
+      const timing_instruction projected(source);
+      std::vector<unsigned> sources;
+      for (unsigned i=0;i<projected.incount;++i) sources.push_back(projected.arch_reg.src[i]);
+      for (unsigned reg : {2u,4u,5u,6u,8u,12u})
+        EXPECT_NE(std::find(sources.begin(),sources.end(),257u+reg),sources.end());
+      EXPECT_EQ(projected.tcgen05_info.operation,inst_t::tcgen05_static_info_t::MMA);
+      EXPECT_EQ(projected.tcgen05_info.cta_group,std::string(op).find("2CTA") == std::string::npos ? 1u : 2u);
+    }
+}
+
+TEST(SassTimingProjectionTest, WidePackedTmemRetainsGeometryAndFullDependencies) {
+  for (const auto *op : {"LDTM.x128.PACK16BIT", "LDTM.16dp128bit.x64.PACK16BIT",
+                         "LDTM.16dp256bit.x32.PACK16BIT", "LDTM.16dp64bit.x128.PACK16BIT"}) {
+    const timing_instruction inst(official_instruction(0, op, "R8,tmem[UR0]"));
+    EXPECT_EQ(inst.tcgen05_info.timing_index, 7u);
+    EXPECT_NE(inst.tcgen05_info.transfer_shape, inst_t::tcgen05_static_info_t::UNQUALIFIED);
+    EXPECT_TRUE(inst.tcgen05_info.packed_transfer);
+    EXPECT_FALSE(inst.tcgen05_info.ordinary_tmem_load);
+    ASSERT_EQ(inst.get_register_file_destination_count(), 128u);
+    EXPECT_EQ(inst.outcount + inst.extra_out.size(), 128u);
+    for (unsigned reg = 0; reg < 128; ++reg)
+      EXPECT_EQ(inst.get_register_file_destination(reg).reg, reg + 8) << op;
+  }
+}
+
+TEST(SassTimingProjectionTest, ExpandedFourRowCopyRetainsGeometryAndAddressDependencies) {
+  for (const char *op : {"UTCCP.T.S.4dp256bit", "UTCCP.T.S.4dp256bit.U4x16P64",
+                         "UTCCP.T.S.2CTA.4dp256bit.U6x16P32"}) {
+    const timing_instruction inst(official_instruction(0, op, "tmem[UR0],gdesc[UR2]"));
+    EXPECT_EQ(inst.tcgen05_info.timing_index, 4u);
+    EXPECT_EQ(inst.tcgen05_info.cta_group, std::string(op).find("2CTA") == std::string::npos ? 1u : 2u);
+    EXPECT_EQ(inst.tcgen05_info.operation, inst_t::tcgen05_static_info_t::COPY);
+    const std::vector<int> sources(inst.arch_reg.src, inst.arch_reg.src + inst.incount);
+    for (int reg : {257, 259, 260})
+      EXPECT_NE(std::find(sources.begin(), sources.end(), reg), sources.end()) << op;
+  }
+}
+
+namespace {
+
+TEST(SassTimingProjectionTest, DistinguishesNonblockingPhaseQuery) {
+  const timing_instruction query(official_instruction(
+      0, "SYNCS.PHASECHK.TRANS64", "P0[R0+URZ],R2"));
+  const timing_instruction wait(official_instruction(
+      0, "SYNCS.PHASECHK.TRANS64.TRYWAIT", "P0[R0+URZ],R2"));
+  EXPECT_EQ(query.get_mbarrier_static_info().operation,
+            inst_t::mbarrier_static_info_t::MBARRIER_TRY_WAIT);
+  EXPECT_TRUE(query.get_mbarrier_static_info().nonblocking_query);
+  EXPECT_FALSE(wait.get_mbarrier_static_info().nonblocking_query);
+}
+
+}  // namespace

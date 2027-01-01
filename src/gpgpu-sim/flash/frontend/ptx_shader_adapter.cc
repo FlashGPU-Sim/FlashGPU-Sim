@@ -35,6 +35,7 @@
 #include "../../gpu-sim.h"
 #include "../../shader.h"
 #include "../../stat-tool.h"
+#include "../tcgen05.h"
 #include "execution_frontend.h"
 
 namespace flash_gpgpu_sim {
@@ -161,7 +162,7 @@ public:
     if (!inst.active(t))
       return;
     if (inst.isatomic())
-      core_.m_warp[inst.warp_id()]->inc_n_atomic();
+      core_.m_warp[inst.warp_id()]->inc_n_atomic(inst.is_async_reduction());
     if (inst.space.is_local() && (inst.is_load() || inst.is_store())) {
       new_addr_type localaddrs[MAX_ACCESSES_PER_INSN_PER_THREAD];
       unsigned num_addrs;
@@ -194,10 +195,19 @@ public:
     return core_.shader_core_ctx::get_cta_warp_id(warp_id);
   }
 
-  bool can_issue(unsigned) override { return true; }
+  bool can_issue(unsigned warp) override {
+    unsigned pc, rpc;
+    core_.m_simt_stack[warp]->get_pdom_stack_top_info(&pc, &rpc);
+    const auto *inst = dynamic_cast<const ptx_instruction *>(fetch(warp, pc));
+    if (!inst || (inst->get_opcode() != TCGEN05_ALLOC_OP &&
+                  inst->get_opcode() != TCGEN05_DEALLOC_OP))
+      return true;
+    auto *thread = core_.m_thread[warp * core_.m_config->warp_size];
+    return thread && tcgen05_allocation_ready(inst, thread);
+  }
   void release_cta(unsigned) override {}
   void reset() override {}
-  void complete_barrier_wait(unsigned) override {}
+  void complete_barrier_wait(unsigned, uint32_t, uint32_t) override {}
   void update_control_flow(unsigned warp, warp_inst_t *inst) override {
     core_.core_t::updateSIMTStack(warp, inst);
   }

@@ -1,4 +1,7 @@
+#include "../../bfloat_arithmetic.h"
+#include "../../bfloat_minmax.h"
 #include "../../fp32_fma.h"
+#include "../../half_sign.h"
 #include "../decode/fp32x2_operand.h"
 #include "../decode/operand_parser.h"
 #include "../decode/scaled_unpack_operand.h"
@@ -36,98 +39,6 @@ step_result execute_mufu_rcp(const instruction &inst, warp_state &state,
     const float result = 1.0f / source;
     state.write_register(lane, inst.operands[0].index, float_bits(result));
   }
-  advance(inst, state);
-  return {step_status::kAdvanced, {}};
-}
-
-// PTX fma.rn.f32.bf16: scalar low BF16 inputs, FP32 accumulator/result.
-step_result execute_fhadd_bfloat(const instruction &inst, warp_state &state,
-                                 execution_context &) {
-  if (inst.operands.size() != 3 ||
-      inst.operands[0].kind != operand_kind::kRegister)
-    return unsupported(inst, "invalid BF16-to-FP32 add operands");
-  operand src;
-  unsigned shift = 0;
-  if (!decode_halfword_source(inst.operands[1], src, shift))
-    return unsupported(inst, "invalid BF16 add source");
-  for (unsigned lane = 0; lane < kWarpLanes; ++lane) {
-    if (!(state.active_mask & (1u << lane)) ||
-        !lane_executes(inst, state, lane))
-      continue;
-    float b;
-    if (!read_f32_operand(inst.operands[2], state, lane, b))
-      return unsupported(inst, "invalid FP32 add source");
-    const float a =
-        bfloat_float((state.read_register(lane, src.index) >> shift) & 0xffff);
-    state.write_register(lane, inst.operands[0].index, float_bits(a + b));
-  }
-  advance(inst, state);
-  return {step_status::kAdvanced, {}};
-}
-
-step_result execute_fhfma_bfloat(const instruction &native, warp_state &state,
-                                 execution_context &) {
-  instruction inst = native;
-  unsigned shifts[2] = {};
-  if (inst.operands.size() != 4 ||
-      inst.operands[0].kind != operand_kind::kRegister)
-    return unsupported(inst, "unsupported BF16-to-FP32 FMA form");
-  for (unsigned i : {1u, 2u}) {
-    operand value;
-    if (!decode_halfword_source(inst.operands[i], value, shifts[i - 1]))
-      return unsupported(inst, "invalid BF16 FMA source");
-    inst.operands[i] = value;
-  }
-  for (unsigned lane = 0; lane < kWarpLanes; ++lane) {
-    if (!(state.active_mask & (1u << lane)) ||
-        !lane_executes(inst, state, lane))
-      continue;
-    float c;
-    if (!read_f32_operand(inst.operands[3], state, lane, c))
-      return unsupported(inst, "invalid FMA accumulator");
-    const float a = bfloat_float(
-        (state.read_register(lane, inst.operands[1].index) >> shifts[0]) &
-        0xffff);
-    const float b = bfloat_float(
-        (state.read_register(lane, inst.operands[2].index) >> shifts[1]) &
-        0xffff);
-    state.write_register(lane, inst.operands[0].index,
-                         float_bits(std::fma(a, b, c)));
-  }
-  advance(inst, state);
-  return {step_status::kAdvanced, {}};
-}
-
-// Numeric warp maximum (including infinities) used by DSV4 KV quantization.
-step_result execute_credux_max(const instruction &inst, warp_state &state,
-                               execution_context &) {
-  if (!has_typed_operands(inst, 2) ||
-      inst.operands[0].kind != operand_kind::kUniformRegister ||
-      inst.operands[1].kind != operand_kind::kRegister)
-    return unsupported(inst, "unsupported CREDUX.MAX.F32 form");
-  float result = -std::numeric_limits<float>::infinity();
-  bool participating = false;
-  for (unsigned lane = 0; lane < kWarpLanes; ++lane) {
-    if (!(state.active_mask & (1u << lane)) ||
-        !lane_executes(inst, state, lane))
-      continue;
-    float value;
-    if (!read_f32_operand(inst.operands[1], state, lane, value))
-      return unsupported(inst, "unsupported CREDUX.MAX.F32 source");
-    if (std::isnan(value)) {
-      std::ostringstream detail;
-      detail << "unqualified CREDUX NaN at lane " << lane << ": bits=0x"
-             << std::hex << float_bits(value);
-      return unsupported(inst, detail.str());
-    }
-    if (result == 0 && value == 0)
-      result = std::signbit(result) && std::signbit(value) ? -0.0f : 0.0f;
-    else
-      result = std::fmax(result, value);
-    participating = true;
-  }
-  if (participating)
-    state.write_uniform_register(inst.operands[0].index, float_bits(result));
   advance(inst, state);
   return {step_status::kAdvanced, {}};
 }
@@ -274,7 +185,8 @@ step_result execute_ffma(const instruction &inst, warp_state &state,
 }
 
 bool read_half2_operand(const operand &source, const warp_state &state,
-                        unsigned lane, float &low, float &high) {
+                        unsigned lane, float &low, float &high,
+                        bool ftz = false) {
   uint32_t packed = 0;
   if (source.kind == operand_kind::kRegister)
     packed = state.read_register(lane, source.index);
@@ -284,16 +196,22 @@ bool read_half2_operand(const operand &source, const warp_state &state,
     packed = static_cast<uint32_t>(source.immediate);
   else
     return false;
-  low = half_float(static_cast<uint16_t>(packed));
-  high = half_float(static_cast<uint16_t>(packed >> 16));
-  if (source.absolute) {
-    low = std::fabs(low);
-    high = std::fabs(high);
-  }
-  if (source.negated) {
-    low = -low;
-    high = -high;
-  }
+  if (source.wide || source.bitwise_complement)
+    return false;
+  auto extract = [&](unsigned half) {
+    const auto selected =
+        source.half_selection == operand_half_selection::kLowReplicate ? 0
+        : source.half_selection == operand_half_selection::kHighReplicate
+            ? 1
+            : half;
+    auto bits = half_sign_bits(packed >> (16 * selected), source.absolute,
+                               source.negated);
+    if (ftz)
+      bits = half_flush_subnormal(bits);
+    return half_float(bits);
+  };
+  low = extract(0);
+  high = extract(1);
   return true;
 }
 
@@ -333,6 +251,7 @@ step_result execute_hadd2(const instruction &inst, warp_state &state,
   if (!has_typed_operands(inst, 3) ||
       inst.operands[0].kind != operand_kind::kRegister)
     return unsupported(inst, "unsupported packed FP16 add operand form");
+  const bool ftz = inst.opcode == "HADD2.FTZ";
   for (unsigned lane = 0; lane < kWarpLanes; ++lane) {
     if ((state.active_mask & (1u << lane)) == 0 ||
         !lane_executes(inst, state, lane))
@@ -341,35 +260,21 @@ step_result execute_hadd2(const instruction &inst, warp_state &state,
     float a_high = 0.0f;
     float b_low = 0.0f;
     float b_high = 0.0f;
-    if (!read_half2_operand(inst.operands[1], state, lane, a_low, a_high) ||
-        !read_half2_operand(inst.operands[2], state, lane, b_low, b_high))
+    if (!read_half2_operand(inst.operands[1], state, lane, a_low, a_high,
+                            ftz) ||
+        !read_half2_operand(inst.operands[2], state, lane, b_low, b_high, ftz))
       return unsupported(inst, "unsupported packed FP16 add source");
-    const uint16_t low = float_half_rn(float_bits(a_low + b_low));
-    const uint16_t high = float_half_rn(float_bits(a_high + b_high));
+    uint16_t low = float_half_rn(float_bits(a_low + b_low));
+    uint16_t high = float_half_rn(float_bits(a_high + b_high));
+    if (ftz) {
+      low = half_flush_subnormal(low);
+      high = half_flush_subnormal(high);
+    }
     state.write_register(lane, inst.operands[0].index,
                          low | (static_cast<uint32_t>(high) << 16));
   }
   advance(inst, state);
   return {step_status::kAdvanced, {}};
-}
-
-// BF16 inputs have exact FP64 products. Correct the rare FP32 midpoint
-// before BF16 rounding so a tiny addend cannot produce double rounding.
-uint16_t bfloat_fma_rn(float a, float b, float c) {
-  float rounded = std::fma(a, b, c);
-  if (std::isfinite(a) && std::isfinite(b) && std::isfinite(c) &&
-      std::isfinite(rounded) && (float_bits(rounded) & 0xffff) == 0x8000) {
-    const double product = double(a) * double(b);
-    const double sum = product + double(c);
-    const double recovered = sum - product;
-    const double residual =
-        (product - (sum - recovered)) + (double(c) - recovered);
-    const double difference = sum - double(rounded);
-    const double direction = difference != 0 ? difference : residual;
-    if (direction != 0)
-      rounded = std::nextafter(rounded, direction > 0 ? INFINITY : -INFINITY);
-  }
-  return float_bfloat_rn(rounded);
 }
 
 step_result execute_bfloat_fma_register(const instruction &inst,
@@ -398,15 +303,12 @@ step_result execute_bfloat_fma_register(const instruction &inst,
             : op.half_selection == operand_half_selection::kHighReplicate
                 ? 1
                 : half;
-        float value = bfloat_float(
-            (state.read_register(lane, op.index) >> (16 * selected)) & 0xffff);
-        if (op.absolute)
-          value = std::fabs(value);
-        if (op.negated)
-          value = -value;
+        const float value = bfloat_float(half_sign_bits(
+            state.read_register(lane, op.index) >> (16 * selected), op.absolute,
+            op.negated));
         values[i] = value;
       }
-      result |= uint32_t(bfloat_fma_rn(values[0], values[1], values[2]))
+      result |= uint32_t(bf16_fma_rn(values[0], values[1], values[2]))
                 << (16 * half);
     }
     state.write_register(lane, inst.operands[0].index, result);
@@ -444,9 +346,9 @@ step_result execute_bfloat_fma_immediate(const instruction &inst,
     const uint32_t a = state.read_register(lane, inst.operands[1].index);
     const uint32_t c = state.read_register(lane, inst.operands[4].index);
     const uint32_t lo =
-        bfloat_fma_rn(bfloat_float(a & 0xffff), low, bfloat_float(c & 0xffff));
+        bf16_fma_rn(bfloat_float(a & 0xffff), low, bfloat_float(c & 0xffff));
     const uint32_t hi =
-        bfloat_fma_rn(bfloat_float(a >> 16), high, bfloat_float(c >> 16));
+        bf16_fma_rn(bfloat_float(a >> 16), high, bfloat_float(c >> 16));
     state.write_register(lane, inst.operands[0].index, lo | (hi << 16));
   }
   advance(inst, state);
@@ -498,12 +400,9 @@ step_result execute_bfloat_minmax2(const instruction &inst, warp_state &state,
             : op.half_selection == operand_half_selection::kHighReplicate
                 ? 1
                 : half;
-        float value = bfloat_float(
-            (state.read_register(lane, op.index) >> (16 * selected)) & 0xffff);
-        if (op.absolute)
-          value = std::fabs(value);
-        if (op.negated)
-          value = -value;
+        const float value = bfloat_float(half_sign_bits(
+            state.read_register(lane, op.index) >> (16 * selected), op.absolute,
+            op.negated));
         if (sources == 3 && std::isnan(value)) {
           std::ostringstream detail;
           detail << "unqualified three-input BF16 NaN at lane " << lane
@@ -513,25 +412,10 @@ step_result execute_bfloat_minmax2(const instruction &inst, warp_state &state,
         }
         values[i] = value;
       }
-      float value = values[0];
-      for (unsigned i = 1; i < sources; ++i) {
-        // CUDA min/max orders -0 below +0 irrespective of operand order.
-        if (value == 0 && values[i] == 0) {
-          const bool negative =
-              minimum ? (std::signbit(value) || std::signbit(values[i]))
-                      : (std::signbit(value) && std::signbit(values[i]));
-          value = negative ? -0.0f : 0.0f;
-        } else {
-          // Host fmin/fmax may propagate signaling NaNs. Native min/max
-          // without .NaN selects the numeric operand for either NaN kind.
-          if (std::isnan(value))
-            value = values[i];
-          else if (!std::isnan(values[i]))
-            value = minimum ? std::fmin(value, values[i])
-                            : std::fmax(value, values[i]);
-        }
-      }
-      result |= uint32_t(float_bfloat_rn(value)) << (half * 16);
+      uint16_t value = float_bfloat_rn(values[0]);
+      for (unsigned i = 1; i < sources; ++i)
+        value = bf16_minmax(value, float_bfloat_rn(values[i]), minimum);
+      result |= uint32_t(value) << (half * 16);
     }
     state.write_register(lane, inst.operands[0].index, result);
   }
@@ -565,15 +449,12 @@ step_result execute_bfloat_mul2(const instruction &inst, warp_state &state,
             : op.half_selection == operand_half_selection::kHighReplicate
                 ? 1
                 : half;
-        float value = bfloat_float(
-            (state.read_register(lane, op.index) >> (16 * selected)) & 0xffff);
-        if (op.absolute)
-          value = std::fabs(value);
-        if (op.negated)
-          value = -value;
+        const float value = bfloat_float(half_sign_bits(
+            state.read_register(lane, op.index) >> (16 * selected), op.absolute,
+            op.negated));
         values[i] = value;
       }
-      result |= uint32_t(float_bfloat_rn(values[0] * values[1])) << (half * 16);
+      result |= uint32_t(bf16_mul_rn(values[0], values[1])) << (half * 16);
     }
     state.write_register(lane, inst.operands[0].index, result);
   }
@@ -606,15 +487,12 @@ step_result execute_bfloat_add2(const instruction &inst, warp_state &state,
             : op.half_selection == operand_half_selection::kHighReplicate
                 ? 1
                 : half;
-        float value = bfloat_float(
-            (state.read_register(lane, op.index) >> (16 * selected)) & 0xffff);
-        if (op.absolute)
-          value = std::fabs(value);
-        if (op.negated)
-          value = -value;
+        const float value = bfloat_float(half_sign_bits(
+            state.read_register(lane, op.index) >> (16 * selected), op.absolute,
+            op.negated));
         values[i] = value;
       }
-      result |= uint32_t(float_bfloat_rn(values[0] + values[1])) << (16 * half);
+      result |= uint32_t(bf16_add_rn(values[0], values[1])) << (16 * half);
     }
     state.write_register(lane, inst.operands[0].index, result);
   }
@@ -1024,10 +902,7 @@ void register_float_semantics(frontend &target) {
 
   target.register_semantics("MUFU.RCP", execute_mufu_rcp);
 
-  target.register_semantics("FHFMA.BF16", execute_fhfma_bfloat);
-  target.register_semantics("FHADD.BF16", execute_fhadd_bfloat);
-
-  target.register_semantics("CREDUX.MAX.F32", execute_credux_max);
+  register_mixed_precision_semantics(target);
 
   target.register_semantics("FCHK", execute_fchk);
   target.register_semantics("FFMA2", execute_fp32x2);
@@ -1039,6 +914,7 @@ void register_float_semantics(frontend &target) {
   target.register_semantics("HFMA2", execute_hfma2);
   target.register_semantics("HFMA2.MMA", execute_hfma2);
   target.register_semantics("HADD2", execute_hadd2);
+  target.register_semantics("HADD2.FTZ", execute_hadd2);
   target.register_semantics("HADD2.BF16_V2", execute_bfloat_add2);
   target.register_semantics("HMUL2.BF16_V2", execute_bfloat_mul2);
   target.register_semantics("HMNMX2.BF16_V2", execute_bfloat_minmax2);

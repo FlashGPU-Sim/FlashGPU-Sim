@@ -1,8 +1,12 @@
+#include "../../shared_address.h"
+#include "../../tma_cluster_targets.h"
 #include "../decode/tma_load_operand.h"
 #include "internal.h"
 
 #include "../../tensormap.h"
 #include "../../tma_gather4.h"
+#include "../../tma_load_convert.h"
+#include "../../tma_packed.h"
 #include "../../tma_reduction.h"
 #include "../runtime/tensor_map.h"
 
@@ -17,6 +21,27 @@ namespace flash_gpgpu_sim {
 namespace sass {
 namespace functional_detail {
 namespace {
+
+bool qualified_global_qualifier(uint64_t value) {
+  return value == 0x1000000000000000ull || value == 0x12f0000000000000ull ||
+         value == 0x14f0000000000000ull;
+}
+
+bool qualified_bulk_address_space(const instruction &inst,
+                                  const warp_state &state) {
+  if (inst.operands.size() == 2)
+    return true;
+  const auto *descriptor =
+      get_operand(inst, 2, operand_kind::kTensorMapDescriptor);
+  if (!descriptor)
+    return false;
+  if (descriptor->descriptor_register == kZeroUniformRegister)
+    return true;
+  if (descriptor->descriptor_register > kUniformRegisters - 2)
+    return false;
+  return qualified_global_qualifier(
+      read_uniform_register_pair(state, descriptor->descriptor_register));
+}
 
 // PTX ISA 9.7.9.26.5: tensor-memory asynchronous copies.
 
@@ -104,16 +129,26 @@ step_result execute_utmaldg(const instruction &inst, warp_state &state,
   const bool gather4 = inst.opcode.rfind("UTMALDG.2D.GATHER4", 0) == 0;
   const bool multicast = inst.opcode.find(".MULTICAST") != std::string::npos;
   const bool paired = inst.opcode.find(".2CTA") != std::string::npos;
-  if (gather4 && (!context.kernel_image ||
-                  (context.kernel_image->arch != architecture::kSm100 &&
-                   context.kernel_image->arch != architecture::kSm103)))
-    return unsupported(inst, "gather4 requires SM100/SM103");
-  const unsigned rank = gather4                       ? 2
-                        : inst.opcode == "UTMALDG.1D" ? 1
-                        : inst.opcode == "UTMALDG.2D" ? 2
-                        : inst.opcode == "UTMALDG.3D" ? 3
-                        : inst.opcode == "UTMALDG.4D" ? 4
-                        : inst.opcode == "UTMALDG.5D" ? 5
+  const bool blackwell = context.kernel_image &&
+                         (context.kernel_image->arch == architecture::kSm100 ||
+                          context.kernel_image->arch == architecture::kSm103);
+  const bool cluster_targets =
+      gather4 || paired || multicast ||
+      (blackwell && context.cluster && context.cluster->ctas.size() > 1);
+  if ((gather4 || paired) &&
+      (!context.kernel_image ||
+       (context.kernel_image->arch != architecture::kSm100 &&
+        context.kernel_image->arch != architecture::kSm103)))
+    return unsupported(inst, "gather4/paired TMA requires SM100/SM103");
+  std::string base_opcode = inst.opcode;
+  const auto modifier = base_opcode.find('.', 8);
+  if (modifier != std::string::npos)
+    base_opcode.resize(modifier);
+  const unsigned rank = base_opcode == "UTMALDG.1D"   ? 1
+                        : base_opcode == "UTMALDG.2D" ? 2
+                        : base_opcode == "UTMALDG.3D" ? 3
+                        : base_opcode == "UTMALDG.4D" ? 4
+                        : base_opcode == "UTMALDG.5D" ? 5
                                                       : 0;
   if (rank == 0)
     return unsupported(inst, "unsupported TMA load rank");
@@ -144,14 +179,14 @@ step_result execute_utmaldg(const instruction &inst, warp_state &state,
   uint16_t destinations = uint16_t(1u << context.cga_cta_id);
   uint32_t completions = 0;
   const unsigned size = context.cluster ? context.cluster->ctas.size() : 1;
-  if (gather4) {
+  if (cluster_targets) {
     // CUDA 13.3 encodes the absolute cluster rank in shared address bits
     // 24..27 (including rank zero), and multicast masks in bits 16..31.
-    unsigned destination = shared_address >> 24;
-    unsigned owner = mbarrier_address >> 24;
+    unsigned destination = shared_cluster_rank(shared_address);
+    unsigned owner = shared_cluster_rank(mbarrier_address);
     if (!size || size > 16 || destination >= size || owner >= size)
       return unsupported(inst,
-                         "gather4 shared address has an invalid cluster rank");
+                         "TMA shared address has an invalid cluster rank");
     if (multicast) {
       uint32_t mask = 0;
       if (!read_u32_operand(inst.operands[extra], state, 0, mask) ||
@@ -160,16 +195,16 @@ step_result execute_utmaldg(const instruction &inst, warp_state &state,
       destinations = uint16_t(mask >> 16);
     } else
       destinations = uint16_t(1u << destination);
-    if (!tma_gather4_completion_targets(size, destinations, owner, paired,
-                                        multicast, completions))
-      return unsupported(inst, "invalid gather4 CTA targets");
-    shared_address &= 0xffffffu;
-    mbarrier_address &= 0xffffffu;
+    if (!tma_completion_targets(size, destinations, owner, paired, multicast,
+                                completions))
+      return unsupported(inst, "invalid TMA CTA targets");
+    shared_address = shared_cluster_offset(shared_address);
+    mbarrier_address = shared_cluster_offset(mbarrier_address);
     for (unsigned rank = 0; rank < size; ++rank)
       if ((destinations | completions | (completions >> 16)) & (1u << rank)) {
         if (context.cluster &&
             (!context.cluster->ctas[rank] || !context.cluster->memories[rank]))
-          return unsupported(inst, "gather4 target CTA is not resident");
+          return unsupported(inst, "TMA target CTA is not resident");
         if (completions & (1u << rank)) {
           execution_context owner_context;
           owner_context.cta = context.cta;
@@ -179,8 +214,7 @@ step_result execute_utmaldg(const instruction &inst, warp_state &state,
             owner_context.memory = context.cluster->memories[rank];
           }
           if (!ensure_mbarrier_imported(mbarrier_address, owner_context))
-            return unsupported(inst,
-                               "gather4 target mbarrier is uninitialized");
+            return unsupported(inst, "TMA target mbarrier is uninitialized");
           // Functional initialization must reach the timing barrier manager
           // too, including when the completion owner is a peer CTA.
           for (auto initial : owner_context.imported_mbarriers) {
@@ -206,9 +240,7 @@ step_result execute_utmaldg(const instruction &inst, warp_state &state,
     // narrow until another address-space form is validated.
     const uint64_t qualifier = read_uniform_register_pair(
         state, address_descriptor->descriptor_register);
-    if (!gather4 && qualifier != 0x1000000000000000ull &&
-        qualifier != 0x12f0000000000000ull &&
-        qualifier != 0x14f0000000000000ull) {
+    if (!gather4 && !qualified_global_qualifier(qualifier)) {
       std::ostringstream detail;
       detail << "unvalidated Hopper TMA address qualifier 0x" << std::hex
              << qualifier;
@@ -227,54 +259,62 @@ step_result execute_utmaldg(const instruction &inst, warp_state &state,
                               raw_words.data(), sizeof(raw_words)))
       return memory_fault(inst, descriptor_space, descriptor_address,
                           sizeof(raw_words));
-    if (rank == 5) {
-      const tensor_map_5d_decode_result decoded =
-          decode_sm120_tensor_map_5d(raw_words);
-      if (!decoded.supported)
-        return unsupported(inst, decoded.detail);
-      tensor_map = load_view(decoded.descriptor);
-    } else if (rank == 4) {
-      std::array<uint64_t, 16> host_words{};
-      std::copy(raw_words.begin(), raw_words.end(), host_words.begin());
-      tensor_map_4d_decode_result decoded =
-          decode_sm120_tensor_map_4d(raw_words);
-      if (!decoded.supported && address_descriptor != nullptr) {
-        if (!context.memory->read(
-                descriptor_space, descriptor_address + sizeof(raw_words),
-                host_words.data() + raw_words.size(), sizeof(raw_words)))
-          return memory_fault(inst, descriptor_space,
-                              descriptor_address + sizeof(raw_words),
-                              sizeof(raw_words));
-        decoded = decode_flashgpu_host_tensor_map_4d(host_words);
-      }
-      if (!decoded.supported)
-        return unsupported(inst, decoded.detail);
-      tensor_map = load_view(decoded.descriptor);
-    } else if (rank == 3) {
-      const tensor_map_3d_decode_result decoded =
-          decode_sm120_tensor_map_3d(raw_words);
-      if (!decoded.supported)
-        return unsupported(inst, decoded.detail);
-      tensor_map = load_view(decoded.descriptor);
-    } else {
-      tensor_map_decode_result decoded =
-          rank == 1 ? decode_sm120_tensor_map_1d(raw_words)
-                    : decode_sm120_tensor_map_2d(raw_words);
-      if (!decoded.supported) {
+    bool driver_map = false;
+    const auto driver_result =
+        read_driver_tensor_map(inst, context, descriptor_address, rank,
+                               raw_words, driver_map, tensor_map);
+    if (driver_result.status != step_status::kAdvanced)
+      return driver_result;
+    if (!driver_map) {
+      if (rank == 5) {
+        const tensor_map_5d_decode_result decoded =
+            decode_sm120_tensor_map_5d(raw_words);
+        if (!decoded.supported)
+          return unsupported(inst, decoded.detail);
+        tensor_map = load_view(decoded.descriptor);
+      } else if (rank == 4) {
         std::array<uint64_t, 16> host_words{};
         std::copy(raw_words.begin(), raw_words.end(), host_words.begin());
-        if (!context.memory->read(
-                descriptor_space, descriptor_address + sizeof(raw_words),
-                host_words.data() + raw_words.size(), sizeof(raw_words)))
-          return memory_fault(inst, descriptor_space,
-                              descriptor_address + sizeof(raw_words),
-                              sizeof(raw_words));
-        decoded = rank == 1 ? decode_flashgpu_host_tensor_map_1d(host_words)
-                            : decode_flashgpu_host_tensor_map_2d(host_words);
+        tensor_map_4d_decode_result decoded =
+            decode_sm120_tensor_map_4d(raw_words);
+        if (!decoded.supported && address_descriptor != nullptr) {
+          if (!context.memory->read(
+                  descriptor_space, descriptor_address + sizeof(raw_words),
+                  host_words.data() + raw_words.size(), sizeof(raw_words)))
+            return memory_fault(inst, descriptor_space,
+                                descriptor_address + sizeof(raw_words),
+                                sizeof(raw_words));
+          decoded = decode_flashgpu_host_tensor_map_4d(host_words);
+        }
+        if (!decoded.supported)
+          return unsupported(inst, decoded.detail);
+        tensor_map = load_view(decoded.descriptor);
+      } else if (rank == 3) {
+        const tensor_map_3d_decode_result decoded =
+            decode_sm120_tensor_map_3d(raw_words);
+        if (!decoded.supported)
+          return unsupported(inst, decoded.detail);
+        tensor_map = load_view(decoded.descriptor);
+      } else {
+        tensor_map_decode_result decoded =
+            rank == 1 ? decode_sm120_tensor_map_1d(raw_words)
+                      : decode_sm120_tensor_map_2d(raw_words);
+        if (!decoded.supported) {
+          std::array<uint64_t, 16> host_words{};
+          std::copy(raw_words.begin(), raw_words.end(), host_words.begin());
+          if (!context.memory->read(
+                  descriptor_space, descriptor_address + sizeof(raw_words),
+                  host_words.data() + raw_words.size(), sizeof(raw_words)))
+            return memory_fault(inst, descriptor_space,
+                                descriptor_address + sizeof(raw_words),
+                                sizeof(raw_words));
+          decoded = rank == 1 ? decode_flashgpu_host_tensor_map_1d(host_words)
+                              : decode_flashgpu_host_tensor_map_2d(host_words);
+        }
+        if (!decoded.supported)
+          return unsupported(inst, decoded.detail);
+        tensor_map = load_view(decoded.descriptor, rank);
       }
-      if (!decoded.supported)
-        return unsupported(inst, decoded.detail);
-      tensor_map = load_view(decoded.descriptor, rank);
     }
   }
   if (tensor_map.swizzle_bytes != 0 && tensor_map.swizzle_bytes != 32 &&
@@ -282,11 +322,16 @@ step_result execute_utmaldg(const instruction &inst, warp_state &state,
     return unsupported(inst, "unsupported shared-memory TMA swizzle");
 
   tensormap_descriptor_t gather_map{};
+  const auto ordinary_map = backend_tensor_map(tensor_map);
+  const bool packed = !gather4 && ordinary_map.is_packed_u4();
+  if (packed && (!tma_packed4_supported(ordinary_map) || coordinates[0] % 16))
+    return unsupported(inst, "unsupported packed U4 tensor geometry");
   if (!gather4 &&
-      ((tensor_map.data_type >= TMA_DTYPE_TF32 &&
+      ((!packed && tensor_map.data_type >= TMA_DTYPE_16U4_ALIGN8B &&
         tensor_map.data_type <= TMA_DTYPE_16U6_ALIGN16B) ||
        (tensor_map.swizzle_mode != UINT32_MAX && tensor_map.swizzle_mode > 3) ||
-       !tensor_map.oob_zero || tensor_map.element_stride[1] != 1))
+       (!tensor_map.oob_zero && !tma_float_conversion(tensor_map.data_type)) ||
+       tensor_map.element_stride[1] != 1))
     return unsupported(
         inst, "extended tensor layouts are qualified for gather4 only");
   if (gather4) {
@@ -311,14 +356,27 @@ step_result execute_utmaldg(const instruction &inst, warp_state &state,
           std::numeric_limits<size_t>::max() / tensor_map.element_bytes)
     return unsupported(inst, "TMA tile byte count overflows host size_t");
   const size_t tile_bytes =
-      static_cast<size_t>(box_elements * tensor_map.element_bytes);
+      packed ? ordinary_map.get_tile_smem_size_bytes()
+             : static_cast<size_t>(box_elements * tensor_map.element_bytes);
+  const uint32_t completion_bytes =
+      gather4  ? 4 * tma_gather4_gmem_row_bytes(gather_map)
+      : packed ? ordinary_map.get_tile_size_bytes()
+               : tile_bytes;
   if (tile_bytes == 0 || tile_bytes > UINT32_MAX ||
       shared_address > std::numeric_limits<uint64_t>::max() - (tile_bytes - 1))
     return unsupported(inst, "invalid TMA shared-memory tile range");
-  if (!gather4 && !ensure_mbarrier_imported(mbarrier_address, context))
+  if (!cluster_targets && !ensure_mbarrier_imported(mbarrier_address, context))
     return unsupported(inst, "TMA references uninitialized mbarrier");
 
   std::vector<uint8_t> tile(tile_bytes, 0);
+  if (packed && !tma_packed4_load(
+                    ordinary_map, gather_coordinates,
+                    [&](uint64_t addr, void *data, size_t bytes) {
+                      return context.memory->read(memory_space::kGlobal, addr,
+                                                  data, bytes);
+                    },
+                    tile))
+    return unsupported(inst, "invalid or unmapped packed U4 tensor payload");
   if (gather4) {
     if (!tma_gather4_load(
             gather_map, gather_coordinates,
@@ -330,7 +388,8 @@ step_result execute_utmaldg(const instruction &inst, warp_state &state,
       return unsupported(inst,
                          "gather4 payload address is invalid or unmapped");
   }
-  for (uint64_t element = 0; !gather4 && element < box_elements; ++element) {
+  for (uint64_t element = 0; !gather4 && !packed && element < box_elements;
+       ++element) {
     uint64_t remaining = element;
     uint64_t global_offset = 0;
     bool in_bounds = true;
@@ -372,8 +431,12 @@ step_result execute_utmaldg(const instruction &inst, warp_state &state,
       global_offset += dimension_offset;
     }
     if (!in_bounds) {
-      if (!tensor_map.oob_zero)
-        return unsupported(inst, "out-of-bounds TMA coordinate");
+      if (!tensor_map.oob_zero) {
+        if (!tma_float_conversion(tensor_map.data_type))
+          return unsupported(inst, "out-of-bounds TMA coordinate");
+        const auto bits = tma_float_oob_bits(tensor_map.data_type);
+        std::memcpy(tile.data() + element * 4, &bits, 4);
+      }
       continue;
     }
     if (tensor_map.global_address >
@@ -387,17 +450,22 @@ step_result execute_utmaldg(const instruction &inst, warp_state &state,
                               tensor_map.element_bytes))
       return memory_fault(inst, memory_space::kGlobal, global_address,
                           tensor_map.element_bytes);
+    convert_tma_load(tensor_map.data_type, tile.data() + tile_offset,
+                     tensor_map.element_bytes);
   }
 
-  if (gather4) {
+  if (gather4 || packed) {
     for (unsigned rank = 0; rank < size; ++rank)
       if (destinations & (1u << rank)) {
-        auto *memory =
-            context.cluster ? context.cluster->memories[rank] : context.memory;
+        auto *memory = cluster_targets && context.cluster
+                           ? context.cluster->memories[rank]
+                           : context.memory;
         for (size_t offset = 0; offset < tile.size(); offset += 8) {
-          const auto addr = shared_address + tma_gather4_shared_offset(
-                                                 offset, shared_address,
-                                                 gather_map.fields.swizzle);
+          const auto addr =
+              shared_address +
+              tma_gather4_shared_offset(offset, shared_address,
+                                        packed ? ordinary_map.fields.swizzle
+                                               : gather_map.fields.swizzle);
           if (!memory->write(memory_space::kShared, addr, tile.data() + offset,
                              8))
             return memory_fault(inst, memory_space::kShared, addr, 8);
@@ -429,19 +497,23 @@ step_result execute_utmaldg(const instruction &inst, warp_state &state,
       }
       shared_data = shared_tile.data();
     }
-    if (!context.memory->write(memory_space::kShared, shared_address,
-                               shared_data, tile.size()))
-      return memory_fault(inst, memory_space::kShared, shared_address,
-                          tile.size());
+    for (unsigned target = 0; target < size; ++target)
+      if (destinations & (1u << target)) {
+        auto *memory = cluster_targets && context.cluster
+                           ? context.cluster->memories[target]
+                           : context.memory;
+        if (!memory->write(memory_space::kShared, shared_address, shared_data,
+                           tile.size()))
+          return memory_fault(inst, memory_space::kShared, shared_address,
+                              tile.size());
+      }
   }
   functional_tma_effect timing_effect;
   timing_effect.destination_address = shared_address;
   timing_effect.source_address = descriptor_address;
-  timing_effect.size_bytes = gather4
-                                 ? 4 * tma_gather4_gmem_row_bytes(gather_map)
-                                 : static_cast<uint32_t>(tile_bytes);
+  timing_effect.size_bytes = completion_bytes;
   timing_effect.mbarrier_address = static_cast<uint32_t>(mbarrier_address);
-  if (gather4) {
+  if (cluster_targets) {
     timing_effect.explicit_cluster_targets = size > 1 || multicast || paired;
     timing_effect.destination_mask = destinations;
     timing_effect.completion_mask = completions;
@@ -455,18 +527,17 @@ step_result execute_utmaldg(const instruction &inst, warp_state &state,
   if (!record_uniform_tma_effect(inst, state, context,
                                  std::move(timing_effect)))
     return unsupported(inst, "executing TMA load has no issuing lane");
-  if (gather4) {
+  if (cluster_targets) {
     for (unsigned bit = 0; bit < 32; ++bit)
       if (completions & (1u << bit)) {
         auto *owner =
             context.cluster ? context.cluster->ctas[bit % 16] : context.cta;
-        if (!owner->complete_mbarrier_transaction(
-                mbarrier_address, 4 * tma_gather4_gmem_row_bytes(gather_map),
-                true))
-          return unsupported(inst, "gather4 completion state changed");
+        if (!owner->complete_mbarrier_transaction(mbarrier_address,
+                                                  completion_bytes, true))
+          return unsupported(inst, "TMA completion state changed");
       }
-  } else if (!context.cta->complete_mbarrier_transaction(mbarrier_address,
-                                                         tile.size(), true))
+  } else if (!context.cta->complete_mbarrier_transaction(
+                 mbarrier_address, completion_bytes, true))
     return unsupported(inst, "mbarrier transaction state changed during TMA");
   advance(inst, state);
   return {step_status::kAdvanced, {}};
@@ -477,30 +548,18 @@ step_result execute_utmastg(const instruction &inst, warp_state &state,
   const bool reduce_add = inst.opcode == "UTMAREDG.2D.ADD";
   const unsigned rank = inst.opcode == "UTMASTG.1D"   ? 1
                         : inst.opcode == "UTMASTG.2D" ? 2
+                        : inst.opcode == "UTMASTG.3D" ? 3
                         : inst.opcode == "UTMASTG.4D" ? 4
                         : inst.opcode == "UTMASTG.5D" ? 5
                         : reduce_add                  ? 2
                                                       : 0;
   if (rank == 0)
     return unsupported(inst, "unsupported TMA store rank");
-  const operand *addresses = get_operand(inst, 0, operand_kind::kMemoryAddress);
-  if (!has_typed_operands(inst, 1) || addresses == nullptr ||
-      addresses->has_prefix || addresses->address_groups.size() != 2)
-    return unsupported(inst, "expected [URbase][URdescriptor] operands");
-
-  const address_expression &state_group = addresses->address_groups[0];
-  const address_expression &descriptor_group = addresses->address_groups[1];
-  if (state_group.terms.size() != 1 || descriptor_group.terms.size() != 1)
-    return unsupported(inst, "TMA addresses must each be one uniform register");
-  const address_term &state_term = state_group.terms[0];
-  const address_term &descriptor_term = descriptor_group.terms[0];
-  if (state_term.kind != address_term_kind::kUniformRegister ||
-      descriptor_term.kind != address_term_kind::kUniformRegister ||
-      state_term.wide || descriptor_term.wide || state_term.negated ||
-      descriptor_term.negated ||
-      state_term.index > kUniformRegisters - (rank + 1) ||
-      descriptor_term.index > kUniformRegisters - 2)
-    return unsupported(inst, "unsupported TMA uniform-register convention");
+  // Stores use the same combined/split address grammar as loads, with one
+  // fewer state register because there is no mbarrier operand.
+  tma_load_operands decoded;
+  if (!decode_tma_load_operands(inst, rank + 1, false, true, decoded))
+    return unsupported(inst, "invalid TMA store state/map spans or qualifier");
   if (!any_lane_executes(inst, state)) {
     advance(inst, state);
     return {step_status::kAdvanced, {}};
@@ -508,16 +567,23 @@ step_result execute_utmastg(const instruction &inst, warp_state &state,
   if (context.memory == nullptr || context.cta == nullptr)
     return unsupported(inst, "UTMASTG requires CTA memory and state");
 
+  if (decoded.cache_descriptor) {
+    const auto qualifier = read_uniform_register_pair(
+        state, decoded.cache_descriptor->descriptor_register);
+    if (!qualified_global_qualifier(qualifier))
+      return unsupported(inst, "unvalidated TMA store address qualifier");
+  }
+
   // Store state has no mbarrier: URbase is the shared source and the following
   // rank uniform registers are the signed tensor coordinates.
-  const unsigned state_base = state_term.index;
+  const unsigned state_base = decoded.state_base;
   const uint64_t shared_address = state.read_uniform_register(state_base);
   std::array<int64_t, 5> coordinates{};
   for (unsigned dimension = 0; dimension < rank; ++dimension)
     coordinates[dimension] = static_cast<int32_t>(
         state.read_uniform_register(state_base + 1 + dimension));
   const uint64_t descriptor_address =
-      read_uniform_register_pair(state, descriptor_term.index);
+      read_uniform_register_pair(state, decoded.map_base);
   functional_tensor_map_view tensor_map;
   const functional_tensor_map_2d *registered_tensor_map =
       rank <= 2 ? context.cta->find_tensor_map_2d(descriptor_address) : nullptr;
@@ -529,59 +595,72 @@ step_result execute_utmastg(const instruction &inst, warp_state &state,
                               raw_words.data(), sizeof(raw_words)))
       return memory_fault(inst, memory_space::kGlobal, descriptor_address,
                           sizeof(raw_words));
-    if (rank == 5) {
-      tensor_map_5d_decode_result decoded =
-          decode_sm120_tensor_map_5d(raw_words);
-      std::array<uint64_t, 16> host_words{};
-      if (!decoded.supported) {
-        std::copy(raw_words.begin(), raw_words.end(), host_words.begin());
-        if (!context.memory->read(
-                memory_space::kGlobal, descriptor_address + sizeof(raw_words),
-                host_words.data() + raw_words.size(), sizeof(raw_words)))
-          return memory_fault(inst, memory_space::kGlobal,
-                              descriptor_address + sizeof(raw_words),
-                              sizeof(raw_words));
-        decoded = decode_flashgpu_host_tensor_map_5d(host_words);
-      }
-      if (!decoded.supported)
-        return unsupported(inst, decoded.detail);
-      tensor_map = load_view(decoded.descriptor);
-    } else if (rank == 4) {
-      tensor_map_4d_decode_result decoded =
-          decode_sm120_tensor_map_4d(raw_words);
-      if (!decoded.supported) {
+    bool driver_map = false;
+    const auto driver_result =
+        read_driver_tensor_map(inst, context, descriptor_address, rank,
+                               raw_words, driver_map, tensor_map);
+    if (driver_result.status != step_status::kAdvanced)
+      return driver_result;
+    if (!driver_map) {
+      if (rank == 5) {
+        tensor_map_5d_decode_result decoded =
+            decode_sm120_tensor_map_5d(raw_words);
         std::array<uint64_t, 16> host_words{};
-        std::copy(raw_words.begin(), raw_words.end(), host_words.begin());
-        if (!context.memory->read(
-                memory_space::kGlobal, descriptor_address + sizeof(raw_words),
-                host_words.data() + raw_words.size(), sizeof(raw_words)))
-          return memory_fault(inst, memory_space::kGlobal,
-                              descriptor_address + sizeof(raw_words),
-                              sizeof(raw_words));
-        decoded = decode_flashgpu_host_tensor_map_4d(host_words);
+        if (!decoded.supported) {
+          std::copy(raw_words.begin(), raw_words.end(), host_words.begin());
+          if (!context.memory->read(
+                  memory_space::kGlobal, descriptor_address + sizeof(raw_words),
+                  host_words.data() + raw_words.size(), sizeof(raw_words)))
+            return memory_fault(inst, memory_space::kGlobal,
+                                descriptor_address + sizeof(raw_words),
+                                sizeof(raw_words));
+          decoded = decode_flashgpu_host_tensor_map_5d(host_words);
+        }
+        if (!decoded.supported)
+          return unsupported(inst, decoded.detail);
+        tensor_map = load_view(decoded.descriptor);
+      } else if (rank == 4) {
+        tensor_map_4d_decode_result decoded =
+            decode_sm120_tensor_map_4d(raw_words);
+        if (!decoded.supported) {
+          std::array<uint64_t, 16> host_words{};
+          std::copy(raw_words.begin(), raw_words.end(), host_words.begin());
+          if (!context.memory->read(
+                  memory_space::kGlobal, descriptor_address + sizeof(raw_words),
+                  host_words.data() + raw_words.size(), sizeof(raw_words)))
+            return memory_fault(inst, memory_space::kGlobal,
+                                descriptor_address + sizeof(raw_words),
+                                sizeof(raw_words));
+          decoded = decode_flashgpu_host_tensor_map_4d(host_words);
+        }
+        if (!decoded.supported)
+          return unsupported(inst, decoded.detail);
+        tensor_map = load_view(decoded.descriptor);
+      } else if (rank == 3) {
+        const auto decoded = decode_sm120_tensor_map_3d(raw_words);
+        if (!decoded.supported)
+          return unsupported(inst, decoded.detail);
+        tensor_map = load_view(decoded.descriptor);
+      } else {
+        tensor_map_decode_result decoded =
+            rank == 1 ? decode_sm120_tensor_map_1d(raw_words)
+                      : decode_sm120_tensor_map_2d(raw_words);
+        if (!decoded.supported) {
+          std::array<uint64_t, 16> host_words{};
+          std::copy(raw_words.begin(), raw_words.end(), host_words.begin());
+          if (!context.memory->read(
+                  memory_space::kGlobal, descriptor_address + sizeof(raw_words),
+                  host_words.data() + raw_words.size(), sizeof(raw_words)))
+            return memory_fault(inst, memory_space::kGlobal,
+                                descriptor_address + sizeof(raw_words),
+                                sizeof(raw_words));
+          decoded = rank == 1 ? decode_flashgpu_host_tensor_map_1d(host_words)
+                              : decode_flashgpu_host_tensor_map_2d(host_words);
+        }
+        if (!decoded.supported)
+          return unsupported(inst, decoded.detail);
+        tensor_map = load_view(decoded.descriptor, rank);
       }
-      if (!decoded.supported)
-        return unsupported(inst, decoded.detail);
-      tensor_map = load_view(decoded.descriptor);
-    } else {
-      tensor_map_decode_result decoded =
-          rank == 1 ? decode_sm120_tensor_map_1d(raw_words)
-                    : decode_sm120_tensor_map_2d(raw_words);
-      if (!decoded.supported) {
-        std::array<uint64_t, 16> host_words{};
-        std::copy(raw_words.begin(), raw_words.end(), host_words.begin());
-        if (!context.memory->read(
-                memory_space::kGlobal, descriptor_address + sizeof(raw_words),
-                host_words.data() + raw_words.size(), sizeof(raw_words)))
-          return memory_fault(inst, memory_space::kGlobal,
-                              descriptor_address + sizeof(raw_words),
-                              sizeof(raw_words));
-        decoded = rank == 1 ? decode_flashgpu_host_tensor_map_1d(host_words)
-                            : decode_flashgpu_host_tensor_map_2d(host_words);
-      }
-      if (!decoded.supported)
-        return unsupported(inst, decoded.detail);
-      tensor_map = load_view(decoded.descriptor, rank);
     }
   }
   if ((tensor_map.data_type >= TMA_DTYPE_TF32 &&
@@ -745,8 +824,9 @@ step_result execute_ublkcp_global_shared(const instruction &inst,
                                          execution_context &context) {
   const operand *addresses = get_operand(inst, 0, operand_kind::kMemoryAddress);
   const operand *size = get_operand(inst, 1, operand_kind::kUniformRegister);
-  if (!has_typed_operands(inst, 2) || addresses == nullptr || size == nullptr ||
-      addresses->has_prefix || addresses->address_groups.size() != 2)
+  if ((!has_typed_operands(inst, 2) && !has_typed_operands(inst, 3)) ||
+      addresses == nullptr || size == nullptr || addresses->has_prefix ||
+      addresses->address_groups.size() != 2)
     return unsupported(inst, "expected [URglobal][URshared], URsize operands");
   const address_expression &global_group = addresses->address_groups[0];
   const address_expression &shared_group = addresses->address_groups[1];
@@ -763,6 +843,8 @@ step_result execute_ublkcp_global_shared(const instruction &inst,
     advance(inst, state);
     return {step_status::kAdvanced, {}};
   }
+  if (!qualified_bulk_address_space(inst, state))
+    return unsupported(inst, "unqualified bulk-copy address-space descriptor");
   if (context.memory == nullptr)
     return unsupported(inst, "UBLKCP requires functional memory");
 
@@ -831,9 +913,7 @@ step_result execute_ublkred_global_shared_add_f32(const instruction &inst,
 
   const uint64_t qualifier = read_uniform_register_pair(
       state, address_descriptor->descriptor_register);
-  if (qualifier != 0x1000000000000000ull &&
-      qualifier != 0x12f0000000000000ull &&
-      qualifier != 0x14f0000000000000ull) {
+  if (!qualified_global_qualifier(qualifier)) {
     std::ostringstream detail;
     detail << "unvalidated Hopper bulk-reduction address qualifier 0x"
            << std::hex << qualifier;
@@ -891,8 +971,9 @@ step_result execute_ublkcp_shared_global(const instruction &inst,
                                          execution_context &context) {
   const operand *addresses = get_operand(inst, 0, operand_kind::kMemoryAddress);
   const operand *size = get_operand(inst, 1, operand_kind::kUniformRegister);
-  if (!has_typed_operands(inst, 2) || addresses == nullptr || size == nullptr ||
-      addresses->has_prefix || addresses->address_groups.size() != 2)
+  if ((!has_typed_operands(inst, 2) && !has_typed_operands(inst, 3)) ||
+      addresses == nullptr || size == nullptr || addresses->has_prefix ||
+      addresses->address_groups.size() != 2)
     return unsupported(inst, "expected [URstate][URglobal], URsize operands");
   const address_expression &state_group = addresses->address_groups[0];
   const address_expression &global_group = addresses->address_groups[1];
@@ -910,11 +991,13 @@ step_result execute_ublkcp_shared_global(const instruction &inst,
     advance(inst, state);
     return {step_status::kAdvanced, {}};
   }
+  if (!qualified_bulk_address_space(inst, state))
+    return unsupported(inst, "unqualified bulk-copy address-space descriptor");
   if (context.memory == nullptr || context.cta == nullptr)
     return unsupported(inst, "UBLKCP.S.G requires CTA memory and state");
 
-  const uint64_t shared_address = state.read_uniform_register(state_term.index);
-  const uint64_t mbarrier_address =
+  const uint64_t encoded_shared = state.read_uniform_register(state_term.index);
+  const uint64_t encoded_barrier =
       state.read_uniform_register(state_term.index + 1);
   const uint64_t global_address =
       read_uniform_register_pair(state, global_term.index);
@@ -922,29 +1005,64 @@ step_result execute_ublkcp_shared_global(const instruction &inst,
   if (size_units == 0 || size_units > std::numeric_limits<size_t>::max() / 16)
     return unsupported(inst, "invalid UBLKCP transfer size");
   const size_t bytes = static_cast<size_t>(size_units * 16);
+  uint64_t shared_address = encoded_shared, mbarrier_address = encoded_barrier;
+  functional_memory *destination_memory = context.memory;
+  functional_memory *barrier_memory = context.memory;
+  cta_execution_state *barrier_cta = context.cta;
+  unsigned destination_rank = 0, barrier_rank = 0;
+  if (context.cluster) {
+    const unsigned count = context.cluster->ctas.size();
+    destination_rank = shared_cluster_rank(encoded_shared);
+    barrier_rank = shared_cluster_rank(encoded_barrier);
+    if (!count || count > 16 || context.cluster->memories.size() != count ||
+        destination_rank >= count || barrier_rank >= count ||
+        !context.cluster->memories[destination_rank] ||
+        !context.cluster->memories[barrier_rank] ||
+        !context.cluster->ctas[barrier_rank])
+      return unsupported(inst, "bulk load target CTA is not resident");
+    shared_address = shared_cluster_offset(encoded_shared);
+    mbarrier_address = shared_cluster_offset(encoded_barrier);
+    destination_memory = context.cluster->memories[destination_rank];
+    barrier_memory = context.cluster->memories[barrier_rank];
+    barrier_cta = context.cluster->ctas[barrier_rank];
+  }
   if ((global_address % 16) != 0 || (shared_address % 16) != 0)
     return unsupported(inst, "UBLKCP addresses must be 16-byte aligned");
-  if (!ensure_mbarrier_imported(mbarrier_address, context))
+  execution_context owner_context{barrier_memory};
+  owner_context.cta = barrier_cta;
+  if (!ensure_mbarrier_imported(mbarrier_address, owner_context))
     return unsupported(inst, "UBLKCP references uninitialized mbarrier");
+  for (auto initial : owner_context.imported_mbarriers) {
+    if (context.cluster)
+      initial.address |= barrier_rank << 24;
+    context.imported_mbarriers.push_back(initial);
+  }
 
   std::vector<uint8_t> payload(bytes);
   if (!context.memory->read(memory_space::kGlobal, global_address,
                             payload.data(), payload.size()))
     return memory_fault(inst, memory_space::kGlobal, global_address,
                         payload.size());
-  if (!context.memory->write(memory_space::kShared, shared_address,
-                             payload.data(), payload.size()))
+  if (!destination_memory->write(memory_space::kShared, shared_address,
+                                 payload.data(), payload.size()))
     return memory_fault(inst, memory_space::kShared, shared_address,
                         payload.size());
   functional_tma_effect timing_effect;
-  timing_effect.destination_address = shared_address;
+  // Keep destination identity in the linear transaction, even when two CTAs
+  // use the same offset and notify the same completion owner.
+  timing_effect.destination_address = encoded_shared;
   timing_effect.source_address = global_address;
   timing_effect.size_bytes = static_cast<uint32_t>(bytes);
   timing_effect.mbarrier_address = static_cast<uint32_t>(mbarrier_address);
+  if (context.cluster) {
+    timing_effect.explicit_cluster_targets = true;
+    timing_effect.destination_mask = uint16_t(1u << destination_rank);
+    timing_effect.completion_mask = uint32_t(1u << barrier_rank);
+  }
   if (!record_uniform_tma_effect(inst, state, context,
                                  std::move(timing_effect)))
     return unsupported(inst, "executing uniform bulk load has no issuing lane");
-  if (!context.cta->complete_mbarrier_transaction(mbarrier_address, bytes,
+  if (!barrier_cta->complete_mbarrier_transaction(mbarrier_address, bytes,
                                                   true))
     return unsupported(inst, "mbarrier state changed during UBLKCP");
   advance(inst, state);
@@ -971,8 +1089,13 @@ void register_tma_semantics(frontend &target) {
   target.register_semantics("UTMALDG.3D", execute_utmaldg);
   target.register_semantics("UTMALDG.4D", execute_utmaldg);
   target.register_semantics("UTMALDG.5D", execute_utmaldg);
+  for (unsigned rank = 1; rank <= 5; ++rank)
+    for (const std::string suffix : {".2CTA", ".MULTICAST", ".MULTICAST.2CTA"})
+      target.register_semantics(
+          "UTMALDG." + std::to_string(rank) + "D" + suffix, execute_utmaldg);
   target.register_semantics("UTMASTG.1D", execute_utmastg);
   target.register_semantics("UTMASTG.2D", execute_utmastg);
+  target.register_semantics("UTMASTG.3D", execute_utmastg);
   target.register_semantics("UTMASTG.4D", execute_utmastg);
   target.register_semantics("UTMASTG.5D", execute_utmastg);
   target.register_semantics("UTMAREDG.2D.ADD", execute_utmastg);

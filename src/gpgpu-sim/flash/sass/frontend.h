@@ -1,19 +1,24 @@
 #ifndef FLASH_GPGPU_SIM_SASS_FRONTEND_H_
 #define FLASH_GPGPU_SIM_SASS_FRONTEND_H_
 
+#include "../tcgen05/timing_metadata.h"
 #include <array>
 #include <bitset>
 #include <cstddef>
 #include <cstdint>
 #include <functional>
+#include <memory>
 #include <string>
 #include <unordered_map>
 #include <vector>
 
+#include "../cta_reduction.h"
 #include "decode/decoder.h"
 
 namespace flash_gpgpu_sim {
 namespace sass {
+
+struct functional_tcgen_state;
 
 constexpr unsigned kWarpLanes = 32;
 constexpr unsigned kVectorRegisters = 256;
@@ -61,6 +66,10 @@ enum class mbarrier_try_wait_state : uint8_t {
 struct warp_state {
   uint64_t pc = 0;
   uint32_t active_mask = 0xffffffffu;
+  // ptxas may predicate ELECT on one logical issuer but leave the following
+  // native TCGen05 instruction uniform across the reconverged warp.
+  uint64_t last_elect_pc = UINT64_MAX;
+  unsigned last_elect_lane = kWarpLanes;
   std::array<std::array<uint32_t, kVectorRegisters>, kWarpLanes> registers{};
   std::array<std::bitset<kPredicateRegisters>, kWarpLanes> predicates{};
   std::array<uint32_t, kUniformRegisters> uniform_registers{};
@@ -71,6 +80,10 @@ struct warp_state {
   std::vector<reconvergence_path> independent_paths;
   std::vector<collective_return_path> collective_waiting;
   std::vector<collective_return_path> collective_returns;
+  // Live arms suspended by an explicit YIELD, separate from collective joins.
+  std::vector<collective_return_path> yielded_paths;
+  // WARPSYNC waiters retain arm-local BSSY state until their rendezvous.
+  std::vector<collective_return_path> warp_sync_waiting;
   uint32_t collective_executing_mask = 0;
   uint64_t collective_return_pc = 0;
   bool waiting_at_cta_barrier = false;
@@ -100,7 +113,11 @@ struct warp_state {
   bool read_uniform_predicate(unsigned pred) const;
   void write_uniform_predicate(unsigned pred, bool value);
   void record_mbarrier_try_wait(unsigned pred, uint32_t pending_lane_mask);
-  mbarrier_try_wait_state complete_mbarrier_try_wait();
+  // A nonzero queried mask supplies authoritative timing results, including
+  // false results when functional asynchronous work completed eagerly.
+  mbarrier_try_wait_state
+  complete_mbarrier_try_wait(uint32_t queried_mask = 0,
+                             uint32_t completed_mask = 0);
 };
 
 enum class step_status {
@@ -204,6 +221,20 @@ struct functional_mbarrier_effect {
   bool parity = false;
   // Used by stored-state imports; UINT32_MAX denotes the issuing CTA.
   uint32_t target_cta_rank = UINT32_MAX;
+  uint16_t multicast_mask = 0;
+};
+
+using functional_tcgen_shared_read = tcgen05_shared_read;
+
+struct functional_tcgen_mma_effect {
+  bool valid = false;
+  bool mixed = false;
+  unsigned m = 0, n = 0, k = 0, cta_group = 1;
+  bool mxf4 = false;
+  bool ws = false, tmem_a = false;
+  unsigned shared_operand_bytes = 0;
+  std::vector<functional_tcgen_shared_read> shared_reads;
+  tcgen05_mma_metadata timing;
 };
 
 struct functional_named_barrier_effect {
@@ -218,6 +249,7 @@ struct functional_named_barrier_effect {
 // live here.
 class cta_execution_state {
 public:
+  std::shared_ptr<functional_tcgen_state> tcgen;
   explicit cta_execution_state(unsigned warp_count);
 
   unsigned warp_count() const { return warp_count_; }
@@ -226,6 +258,12 @@ public:
               unsigned expected_warp_count = 0);
   void retire_warp(unsigned warp_id);
   bool released(unsigned barrier_id, uint64_t generation) const;
+  bool can_record_barrier_reduction(unsigned id, uint64_t generation,
+                                    unsigned warp, cta_reduction_op op) const;
+  void record_barrier_reduction(unsigned id, uint64_t generation, unsigned warp,
+                                uint32_t value, cta_reduction_op op);
+  bool read_barrier_reduction(unsigned warp, uint32_t &value,
+                              cta_reduction_op &op) const;
   bool initialize_mbarrier(uint64_t address, uint32_t expected_arrivals,
                            bool initial_parity = false);
   bool mbarrier_initialized(uint64_t address) const;
@@ -262,6 +300,22 @@ private:
     uint64_t early_completed_bytes = 0;
   };
 
+  void publish_barrier_reduction(unsigned id);
+  struct reduction_state {
+    uint64_t generation = UINT64_MAX;
+    uint32_t warps = 0;
+    bool published = false;
+    cta_reduction_op op = cta_reduction_op::bit_or;
+    cta_reduction_accumulator accumulator;
+  };
+  struct reduction_result {
+    bool ready = false;
+    uint32_t value = 0;
+    cta_reduction_op op = cta_reduction_op::bit_or;
+  };
+  std::array<reduction_state, kCtaBarrierSlots> reductions_{};
+  std::array<reduction_result, kMaxCtaWarps> reduction_results_{};
+
   unsigned warp_count_ = 0;
   uint32_t expected_warps_ = 0;
   std::array<barrier_state, kCtaBarrierSlots> barriers_{};
@@ -290,6 +344,11 @@ bool deferred_cta_barriers_released(warp_state &warp,
 struct functional_cluster_state {
   std::vector<cta_execution_state *> ctas;
   std::vector<functional_memory *> memories;
+};
+
+struct functional_clc_effect {
+  bool valid = false, broadcast = false;
+  uint32_t response_address = 0, barrier_address = 0;
 };
 
 struct execution_context {
@@ -329,6 +388,9 @@ struct execution_context {
   std::array<functional_mbarrier_effect, kWarpLanes> mbarrier_effects{};
   std::vector<functional_mbarrier_effect> imported_mbarriers;
   functional_named_barrier_effect named_barrier_effect;
+  functional_tcgen_mma_effect tcgen_mma_effect;
+  functional_clc_effect clc_effect;
+  bool clc_service_available = false;
 
   void clear_instruction_effects();
   bool decode_local_memory_offset(unsigned lane, uint64_t address,

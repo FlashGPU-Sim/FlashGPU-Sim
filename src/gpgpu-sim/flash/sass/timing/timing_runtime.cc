@@ -1,6 +1,7 @@
 #include "timing_runtime.h"
 #include "../../panic.h"
 #include "../runtime/tensor_map.h"
+#include "../tcgen_owner.h"
 
 #include "../runtime/launch_geometry.h"
 
@@ -19,9 +20,11 @@
 #include "../../../../kernel_info.h"
 #include "../../async_proxy_timing.h"
 #include "../../instruction_fetch_timing.h"
+#include "../../lane_issue_delay.h"
 #include "../../tensormap.h"
 #include "../decode/sassir_decoder.h"
 #include "../functional/functional.h"
+#include "../functional/tmem.h"
 #include "../runtime/runtime_adapter.h"
 
 namespace flash_gpgpu_sim {
@@ -93,6 +96,14 @@ timing_profile profile_from_config(const core_config *config) {
   const shader_core_config *shader_config =
       dynamic_cast<const shader_core_config *>(config);
   if (shader_config != nullptr) {
+    profile.imad_on_sp = shader_config->gpgpu_native_imad_on_sp;
+    profile.fp32_aux_paths = shader_config->gpgpu_native_fp32_aux_paths;
+    profile.imad_wide_initiation =
+        shader_config->gpgpu_native_imad_wide_initiation;
+    profile.imad_wide_min_issue_interval =
+        shader_config->gpgpu_native_imad_wide_min_issue_interval;
+    profile.imad_wide_result_latency =
+        shader_config->gpgpu_native_imad_wide_result_latency;
     profile.async_proxy_fence_extra_stall =
         shader_config->gpgpu_async_proxy_fence_extra_stall;
     profile.async_proxy_fence_dirty_extra_stall =
@@ -155,6 +166,8 @@ public:
       panic("unsupported SASS timing architecture");
 
     for (const instruction &source : image_->instructions) {
+      if (source.opcode == "UTCATOMSWS.2CTA.FIND_AND_SET.ALIGN")
+        uses_paired_allocator_ = true;
       auto projected =
           std::make_unique<timing_instruction>(source, *config, profile_);
       const bool inserted =
@@ -169,6 +182,7 @@ public:
     return found == instructions_.end() ? nullptr : found->second.get();
   }
 
+  bool uses_paired_allocator() const { return uses_paired_allocator_; }
   uint64_t start_pc() const { return image_->instructions.front().pc; }
   architecture arch() const { return image_->arch; }
   uint32_t parameter_base() const { return image_->parameter_base; }
@@ -186,6 +200,7 @@ public:
   }
 
 private:
+  bool uses_paired_allocator_ = false;
   timing_profile profile_;
   frontend frontend_;
   const kernel *image_ = nullptr;
@@ -223,6 +238,7 @@ struct timing_cta_state {
                    unsigned virtual_smid)
       : first_hardware_warp(first_warp), linear_cta_id(linear_id), cta(count),
         warps(count), contexts(count), exited(count, false),
+        yield_delays(count),
         async_proxy(count,
                     {image.profile().async_proxy_fence_extra_stall,
                      image.profile().async_proxy_fence_dirty_extra_stall,
@@ -230,7 +246,14 @@ struct timing_cta_state {
                      image.profile().async_proxy_fence_dirty_initiation_stall}),
         memory(make_runtime_functional_memory(
             launch, global_memory, image.arch(), image.parameter_base(),
-            image.parameter_size(), image.constant_banks())) {
+            image.parameter_size(), image.constant_banks(),
+            launch.is_cluster_launch()
+                ? (cta_id.x % launch.get_cluster_dim().x +
+                   launch.get_cluster_dim().x *
+                       (cta_id.y % launch.get_cluster_dim().y +
+                        launch.get_cluster_dim().y *
+                            (cta_id.z % launch.get_cluster_dim().z)))
+                : UINT32_MAX)) {
     const dim3 block = launch.get_cta_dim();
     const uint64_t threads = launch.threads_per_cta();
     for (unsigned local_warp = 0; local_warp < count; ++local_warp) {
@@ -242,6 +265,7 @@ struct timing_cta_state {
       execution_context &context = contexts[local_warp];
       context.memory = memory.get();
       context.cta = &cta;
+      context.clc_service_available = true;
       context.warp_id = local_warp;
       context.virtual_smid = virtual_smid;
       context.cta_id_x = cta_id.x;
@@ -273,6 +297,7 @@ struct timing_cta_state {
   std::vector<warp_state> warps;
   std::vector<execution_context> contexts;
   std::vector<bool> exited;
+  std::vector<lane_issue_delay> yield_delays;
   // The functional CTA state advances a named-barrier generation as soon as
   // its final arrival executes.  Hopper exposes that completion to deferred
   // BAR.SYNC consumers only after a finite handoff delay, however.  Retain the
@@ -315,7 +340,7 @@ memory_space_t backend_space(memory_space space) {
 uint32_t instruction_execution_mask(const instruction &inst,
                                     const warp_state &warp) {
   if (!inst.has_guard)
-    return warp.active_mask;
+    return tcgen05_elected_mask(inst, warp, warp.active_mask);
   uint32_t result = 0;
   for (unsigned lane = 0; lane < kWarpLanes; ++lane) {
     const uint32_t lane_mask = uint32_t{1} << lane;
@@ -331,7 +356,7 @@ uint32_t instruction_execution_mask(const instruction &inst,
     if (predicate != inst.guard.negated)
       result |= lane_mask;
   }
-  return result;
+  return tcgen05_elected_mask(inst, warp, result);
 }
 
 inst_t::tma_dyn_info_t backend_tma_effect(const functional_tma_effect &effect) {
@@ -377,9 +402,11 @@ public:
       panic("SASS timing runtime requires a core config");
     const shader_core_config *shader_config =
         dynamic_cast<const shader_core_config *>(config_);
-    if (shader_config != nullptr)
+    if (shader_config != nullptr) {
       named_barrier_release_latency_ =
           shader_config->gpgpu_cta_barrier_release_latency;
+      yield_resume_delay_ = shader_config->gpgpu_sass_yield_resume_delay;
+    }
   }
 
   timing_cta_state &cta_for_warp(unsigned hardware_warp) const {
@@ -394,7 +421,9 @@ public:
 
   const core_config *config_ = nullptr;
   unsigned shader_id_ = 0;
+  tcgen05_tmem_manager_t *capacity_ = nullptr;
   unsigned named_barrier_release_latency_ = 0;
+  unsigned yield_resume_delay_ = 0;
   kernel_info_t *launch_ = nullptr;
   unsigned launch_uid_ = 0;
   ::memory_space *global_memory_ = nullptr;
@@ -408,8 +437,14 @@ timing_runtime::timing_runtime(const core_config *config, unsigned shader_id)
 
 timing_runtime::~timing_runtime() { reset(); }
 
-void timing_runtime::bind(kernel_info_t &launch,
-                          ::memory_space *global_memory) {
+bool timing_runtime::uses_paired_allocator() const {
+  return impl_->launch_ && impl_->launch_->is_cluster_launch() &&
+         impl_->image_ && impl_->image_->uses_paired_allocator();
+}
+
+void timing_runtime::bind(kernel_info_t &launch, ::memory_space *global_memory,
+                          tcgen05_tmem_manager_t *capacity) {
+  impl_->capacity_ = capacity;
   if (global_memory == nullptr)
     panic("SASS timing launch has no global memory");
   // The allocator can reuse a destroyed kernel_info_t address for a new
@@ -446,6 +481,9 @@ void timing_runtime::start_cta(unsigned hardware_cta_id,
       *impl_->image_, *impl_->launch_, impl_->global_memory_,
       first_hardware_warp, warp_count, linear_cta_id, cta_id,
       impl_->shader_id_);
+  cta->cta.tcgen = std::make_shared<functional_tcgen_state>();
+  cta->cta.tcgen->capacity = impl_->capacity_;
+  cta->cta.tcgen->scope = {impl_->shader_id_, hardware_cta_id};
   if (impl_->launch_->is_cluster_launch()) {
     const auto shape = impl_->launch_->get_cluster_dim(),
                grid = impl_->launch_->get_grid_dim();
@@ -476,6 +514,10 @@ void timing_runtime::start_cta(unsigned hardware_cta_id,
       context.cga_cta_id = rank;
     }
   }
+  if (uses_paired_allocator()) {
+    const auto rank = cta->contexts[0].cga_cta_id;
+    cta->cta.initialize_mbarrier(0x48, 1, !(rank & 1));
+  }
   for (unsigned local_warp = 0; local_warp < warp_count; ++local_warp) {
     const unsigned hardware_warp = first_hardware_warp + local_warp;
     if (!impl_->warp_to_cta_.emplace(hardware_warp, hardware_cta_id).second)
@@ -483,6 +525,10 @@ void timing_runtime::start_cta(unsigned hardware_cta_id,
   }
   impl_->ctas_.emplace(hardware_cta_id, std::move(cta));
   timing_debug("CTA architectural state is ready");
+}
+
+::memory_space *timing_runtime::shared_memory(unsigned hardware_cta_id) {
+  return runtime_shared_memory(*impl_->ctas_.at(hardware_cta_id)->memory);
 }
 
 void timing_runtime::release_cta(unsigned hardware_cta_id) {
@@ -528,6 +574,16 @@ uint32_t timing_runtime::active_mask(unsigned hardware_warp_id) const {
   return cta.warps[cta.local_warp(hardware_warp_id)].active_mask;
 }
 
+uint32_t timing_runtime::issue_mask(unsigned hardware_warp_id) const {
+  timing_cta_state &cta = impl_->cta_for_warp(hardware_warp_id);
+  const auto &warp = cta.warps[cta.local_warp(hardware_warp_id)];
+  const auto *inst = impl_->image_->functional_frontend().fetch(
+      impl_->image_->name(), warp.pc);
+  return inst && tcgen05_single_thread_instruction(*inst)
+             ? instruction_execution_mask(*inst, warp)
+             : warp.active_mask;
+}
+
 bool timing_runtime::has_warp(unsigned hardware_warp_id) const {
   return impl_->warp_to_cta_.find(hardware_warp_id) !=
          impl_->warp_to_cta_.end();
@@ -542,12 +598,16 @@ unsigned timing_runtime::local_warp_id(unsigned hardware_warp_id) const {
   return cta.local_warp(hardware_warp_id);
 }
 
-bool timing_runtime::deferred_barrier_can_issue(unsigned hardware_warp_id,
-                                                uint64_t architectural_cycle) {
+bool timing_runtime::control_can_issue(unsigned hardware_warp_id,
+                                       uint64_t architectural_cycle) {
   if (impl_->image_ == nullptr)
     panic("SASS timing runtime has no image");
   timing_cta_state &cta = impl_->cta_for_warp(hardware_warp_id);
   warp_state &warp = cta.warps[cta.local_warp(hardware_warp_id)];
+  if (impl_->yield_resume_delay_ &&
+      !cta.yield_delays[cta.local_warp(hardware_warp_id)].ready(
+          warp.active_mask, architectural_cycle))
+    return false;
   const instruction *source = impl_->image_->functional_frontend().fetch(
       impl_->image_->name(), warp.pc);
   if (source == nullptr)
@@ -611,11 +671,17 @@ bool timing_runtime::deferred_barrier_can_issue(unsigned hardware_warp_id,
   return false;
 }
 
-mbarrier_try_wait_state
-timing_runtime::complete_mbarrier_try_wait(unsigned hardware_warp_id) {
+void timing_runtime::complete_clc(unsigned hardware_cta, uint32_t barrier) {
+  auto &cta = *impl_->ctas_.at(hardware_cta);
+  if (!cta.cta.complete_mbarrier_transaction(barrier, 16, true))
+    panic("CLC response has no initialized native barrier");
+}
+
+mbarrier_try_wait_state timing_runtime::complete_mbarrier_try_wait(
+    unsigned hardware_warp_id, uint32_t queried_mask, uint32_t completed_mask) {
   timing_cta_state &cta = impl_->cta_for_warp(hardware_warp_id);
-  return cta.warps[cta.local_warp(hardware_warp_id)]
-      .complete_mbarrier_try_wait();
+  return cta.warps[cta.local_warp(hardware_warp_id)].complete_mbarrier_try_wait(
+      queried_mask, completed_mask);
 }
 
 timing_step_result timing_runtime::step(
@@ -658,8 +724,12 @@ timing_step_result timing_runtime::step(
     }
   }
   result.executed_mask = instruction_execution_mask(*source, warp);
+  if (source->opcode == "YIELD" && impl_->yield_resume_delay_)
+    cta.yield_delays[local_warp].suspend(
+        result.executed_mask, architectural_cycle, impl_->yield_resume_delay_);
   result.frontend_result = impl_->image_->functional_frontend().step(
       impl_->image_->name(), warp, context);
+  result.clc = context.clc_effect;
   if (context.named_barrier_effect.valid) {
     const unsigned id = context.named_barrier_effect.id;
     const uint64_t generation = cta.cta.generation(id);
@@ -690,11 +760,26 @@ timing_step_result timing_runtime::step(
   }
 
   project_mbarrier_effects(context, dynamic_instruction);
+  dynamic_instruction.reset_tcgen05_dyn_info();
+  if (context.tcgen_mma_effect.valid) {
+    const auto &mma = context.tcgen_mma_effect;
+    inst_t::tcgen05_dyn_info_t effect;
+    effect.mma_work =
+        2ull * mma.m * mma.n * mma.k / (mma.timing.sparse ? 2 : 1);
+    effect.mma = mma.timing;
+    tcgen05_account_shared(effect.mma, mma.shared_reads);
+    dynamic_instruction.set_tcgen05_dyn_info(0, effect);
+  }
   dynamic_instruction.reset_tma_dyn_info();
   if (context.named_barrier_effect.valid) {
     dynamic_instruction.set_bar_id(context.named_barrier_effect.id);
     dynamic_instruction.set_bar_count(
         context.named_barrier_effect.participant_count);
+  }
+  if (source->opcode == "UBLKCP.S.G" && context.cluster) {
+    auto info = dynamic_instruction.get_tma_static_info();
+    info.dst_space = inst_t::tma_static_info_t::TMA_SHARED_CLUSTER;
+    dynamic_instruction.set_tma_static_info(info);
   }
   for (unsigned lane = 0; lane < kWarpLanes; ++lane) {
     if (context.tma_effects[lane].valid)
@@ -703,7 +788,7 @@ timing_step_result timing_runtime::step(
   }
   const bool generic_memory = source->opcode.rfind("LD.E", 0) == 0 ||
                               source->opcode.rfind("ST.E", 0) == 0;
-  const bool shared_atomic_proxy = source->opcode == "ATOMS.ADD";
+  const bool shared_atomic_proxy = uses_shared_atomic_timing_proxy(*source);
   bool generic_space_resolved = false;
   if (timing_debug_enabled()) {
     std::fprintf(stderr,
@@ -735,6 +820,9 @@ timing_step_result timing_runtime::step(
   for (unsigned lane = 0; lane < kWarpLanes; ++lane) {
     const auto &accesses = context.memory_accesses[lane];
     if (accesses.empty()) {
+      if (source->opcode == "UMEMSETS.64" ||
+          source->opcode.rfind("UREDGR.", 0) == 0)
+        dynamic_instruction.set_not_active(lane);
       // A false LDGSTS copy-enable predicate zero-fills shared memory without
       // issuing a global-memory request. Keep the lane in the instruction so
       // group accounting still sees the warp-level copy, but suppress its
