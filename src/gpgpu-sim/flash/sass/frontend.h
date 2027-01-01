@@ -71,6 +71,10 @@ struct warp_state {
   std::vector<reconvergence_path> independent_paths;
   std::vector<collective_return_path> collective_waiting;
   std::vector<collective_return_path> collective_returns;
+  // Live arms suspended by an explicit YIELD, separate from collective joins.
+  std::vector<collective_return_path> yielded_paths;
+  // WARPSYNC waiters retain arm-local BSSY state until their rendezvous.
+  std::vector<collective_return_path> warp_sync_waiting;
   uint32_t collective_executing_mask = 0;
   uint64_t collective_return_pc = 0;
   bool waiting_at_cta_barrier = false;
