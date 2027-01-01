@@ -1,0 +1,229 @@
+name: PR Labels
+
+# Like OpenConfig's pr_ball_in_court.yaml, recompute whose turn it is from
+# GitHub metadata. Never check out a PR or consume its code or artifacts.
+on:
+  pull_request_target:
+    branches: [flash]
+    types:
+      - opened
+      - reopened
+      - synchronize
+      - ready_for_review
+      - converted_to_draft
+      - review_requested
+      - review_request_removed
+      - closed
+  workflow_run:
+    workflows: [PR Tests]
+    types: [completed]
+  schedule:
+    - cron: '17 * * * *'
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: Preview label changes without applying them
+        type: boolean
+        default: true
+      number:
+        description: PR number (leave blank for all open PRs)
+        type: string
+        required: false
+
+permissions: {}
+
+jobs:
+  sync:
+    if: >-
+      github.repository == 'FlashGPU-Sim/FlashGPU-Sim' &&
+      github.ref == 'refs/heads/flash' &&
+      (github.event_name != 'workflow_run' || github.event.workflow_run.event == 'pull_request')
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    concurrency:
+      group: pr-labels-${{ github.event.number || github.event.workflow_run.pull_requests[0].number || github.run_id }}
+      cancel-in-progress: false
+    permissions:
+      actions: read
+      issues: read
+      pull-requests: write
+    steps:
+      - name: Update review queue
+        uses: actions/github-script@ed597411d8f924073f98dfc5c65a23a2325f34cd # v8.0.0
+        with:
+          script: |
+            const { repo, eventName, payload } = context;
+            const { actions, issues, pulls, repos } = github.rest;
+            const base = 'flash';
+            const author = 'needs-author';
+            const review = 'needs-review';
+            const stale = 'stale';
+            const managed = [author, review, stale];
+            const preview = eventName === 'workflow_dispatch' && String(payload.inputs?.dry_run) !== 'false';
+
+            const list = (method, params) => github.paginate(method, { ...repo, per_page: 100, ...params });
+            const getPR = async number => (await pulls.get({ ...repo, pull_number: number })).data;
+            const queueLabels = pr => managed.filter(name => pr.labels.some(l => l.name === name));
+            const snapshots = new Map();
+
+            function sameHead(run, pr) {
+              return pr.head.repo && run.head_repository?.id === pr.head.repo.id &&
+                run.head_branch === pr.head.ref && run.head_sha === pr.head.sha;
+            }
+
+            async function targets() {
+              if (eventName === 'pull_request_target') return [payload.number];
+              if (eventName === 'workflow_run') {
+                const run = payload.workflow_run;
+                if (run.pull_requests?.length) return run.pull_requests.map(pr => pr.number);
+
+                // GitHub can omit the linked PR for forks. Match all three head fields.
+                if (!run.head_repository || !run.head_branch) return [];
+                const head = run.head_repository.owner.login + ':' + run.head_branch;
+                const prs = await list(pulls.list, { base, state: 'open', head });
+                return prs.filter(pr => sameHead(run, pr)).map(pr => pr.number);
+              }
+              const input = payload.inputs?.number?.trim();
+              if (input) {
+                if (!/^[1-9][0-9]*$/.test(input) || !Number.isSafeInteger(Number(input))) {
+                  throw new Error('Expected a positive PR number');
+                }
+                return [Number(input)];
+              }
+              // The list already contains the fields needed to evaluate an open PR.
+              for (const pr of await list(pulls.list, { base, state: 'open' })) {
+                snapshots.set(pr.number, pr);
+              }
+              const numbers = new Set(snapshots.keys());
+              if (eventName === 'schedule') {
+                // Recover missed close events without scanning every closed PR.
+                for (const label of managed) {
+                  const closed = await list(issues.listForRepo, { state: 'closed', labels: label });
+                  for (const item of closed) {
+                    if (item.pull_request) numbers.add(item.number);
+                  }
+                }
+              }
+              return numbers;
+            }
+
+            const maintainers = new Map();
+            async function canReview(login) {
+              if (!maintainers.has(login)) {
+                const { data } = await repos.getCollaboratorPermissionLevel({ ...repo, username: login });
+                maintainers.set(login, ['write', 'maintain', 'admin'].includes(data.permission));
+              }
+              return maintainers.get(login);
+            }
+
+            async function awaitingReply(pr) {
+              const reviews = await list(pulls.listReviews, { pull_number: pr.number });
+              const latest = new Map();
+              for (const r of reviews) {
+                if (!r.user || r.user.id === pr.user.id || r.user.type === 'Bot') continue;
+                if (r.state === 'DISMISSED') latest.delete(r.user.id);
+                if (['APPROVED', 'CHANGES_REQUESTED'].includes(r.state)) latest.set(r.user.id, r);
+              }
+              const decisions = [...latest.values()];
+              if (!decisions.some(r => r.state === 'CHANGES_REQUESTED')) return false;
+
+              // A later maintainer decision takes over the queue for the whole PR.
+              decisions.sort((a, b) => b.submitted_at.localeCompare(a.submitted_at));
+              for (const r of decisions) {
+                if (!await canReview(r.user.login)) continue;
+                if (r.state === 'APPROVED') return false;
+                if (pr.requested_reviewers?.some(user => user.id === r.user.id)) return false;
+
+                // Another reviewer or team may have been invited before this round.
+                const { repository } = await github.graphql(`
+                  query($owner: String!, $repo: String!, $number: Int!) {
+                    repository(owner: $owner, name: $repo) {
+                      pullRequest(number: $number) {
+                        timelineItems(last: 1, itemTypes: [REVIEW_REQUESTED_EVENT]) {
+                          nodes { ... on ReviewRequestedEvent { createdAt } }
+                        }
+                      }
+                    }
+                  }`, { ...repo, number: pr.number });
+                const request = repository.pullRequest.timelineItems.nodes[0];
+                return !request || request.createdAt <= r.submitted_at;
+              }
+              return false;
+            }
+
+            async function decide(pr) {
+              if (pr.state === 'closed' || pr.draft) return [null, pr.draft ? 'draft' : 'closed'];
+              if (await awaitingReply(pr)) return [author, 'changes requested'];
+
+              const runs = await list(actions.listWorkflowRuns, {
+                workflow_id: 'pr-tests.yml', event: 'pull_request', head_sha: pr.head.sha,
+              });
+              const run = runs.filter(r => sameHead(r, pr) && r.created_at >= pr.created_at &&
+                (!r.pull_requests?.length || r.pull_requests.some(p => p.number === pr.number)))
+                .sort((a, b) => b.run_number - a.run_number || b.run_attempt - a.run_attempt)[0];
+              if (!run || run.status !== 'completed') {
+                return [queueLabels(pr).includes(author) ? author : review, 'waiting for tests'];
+              }
+              if (run.conclusion === 'action_required') return [review, 'workflow approval needed'];
+              // PR Tests requires verify-status. Only inspect job details for non-green runs.
+              if (run.conclusion === 'success') return [review, 'functional tests passed'];
+
+              // Match step names from pr-tests.yml across all matrix jobs. A failed
+              // verify-status alone can also mean checkout or image preparation failed.
+              const jobs = await list(actions.listJobsForWorkflowRun, { run_id: run.id, filter: 'latest' });
+              const tests = [
+                'Check SASS medium regression gate', // Regression and determinism gate tests.
+                'Run simulation tests in container',
+              ];
+              for (const job of jobs) {
+                const failed = job.steps?.find(s => s.conclusion === 'failure' && tests.includes(s.name));
+                if (failed) return [author, failed.name + ' failed'];
+              }
+              const passed = jobs.some(j => j.name === 'verify-status' && j.conclusion === 'success');
+              return [review, passed ? 'functional tests passed' : 'check workflow run'];
+            }
+
+            async function reconcile(number) {
+              const pr = snapshots.get(number) ?? await getPR(number);
+              if (pr.base.ref !== base) return 'different base branch';
+              const before = queueLabels(pr);
+              const [target, reason] = await decide(pr);
+              const after = target ? [target] : [];
+              // Only PR Stale starts a warning. Keep it during the same author
+              // turn and clear it when the PR leaves that queue.
+              if (target === author && before.includes(author) && before.includes(stale)) {
+                after.push(stale);
+              }
+              const result = `${before.join(', ') || 'none'} → ${after.join(', ') || 'none'} (${reason})`;
+              const remove = before.filter(name => !after.includes(name));
+              const add = target && !before.includes(target);
+              if (preview || (!add && !remove.length)) return result;
+
+              // An event and a sweep may overlap. Discard a stale decision before writing.
+              const current = await getPR(number);
+              if (current.updated_at !== pr.updated_at || current.head.sha !== pr.head.sha ||
+                  current.state !== pr.state || current.draft !== pr.draft || current.base.ref !== base ||
+                  queueLabels(current).join() !== before.join()) return 'changed during sync, deferred';
+
+              const issue = { ...repo, issue_number: number };
+              if (add) await issues.addLabels({ ...issue, labels: [target] });
+              for (const name of remove) {
+                try {
+                  await issues.removeLabel({ ...issue, name });
+                } catch (error) {
+                  if (error.status !== 404) throw error;
+                }
+              }
+              return result;
+            }
+
+            core.summary.addHeading(preview ? 'PR labels (preview)' : 'PR labels', 3);
+            for (const number of await targets()) {
+              try {
+                core.summary.addRaw(`- #${number} ${await reconcile(number)}\n`);
+              } catch (error) {
+                core.setFailed(`PR #${number}: ${error.message}`);
+                core.summary.addRaw(`- #${number} failed, see job log\n`);
+              }
+            }
+            await core.summary.write();
