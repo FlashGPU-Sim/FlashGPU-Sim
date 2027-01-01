@@ -1049,8 +1049,7 @@ step_result execute_exit(const instruction &inst, warp_state &state,
       state.pc = path.pc;
       return {step_status::kAdvanced, {}};
     }
-    if (resume_saved_path(state, state.yielded_paths) ||
-        resume_independent_path(state, frame.participating_mask))
+    if (resume_surviving_sibling(state, frame.participating_mask))
       return {step_status::kAdvanced, {}};
     if (frame.arrived_mask != frame.participating_mask)
       return unsupported(inst, "EXIT is missing a BSSY divergent path");
@@ -1081,7 +1080,7 @@ step_result execute_exit(const instruction &inst, warp_state &state,
       state.pc = path.pc;
       return {step_status::kAdvanced, {}};
     }
-    if (resume_saved_path(state, state.yielded_paths, frame.participating_mask))
+    if (resume_surviving_sibling(state, frame.participating_mask))
       return {step_status::kAdvanced, {}};
     if (frame.arrived_mask != frame.participating_mask)
       return unsupported(inst, "EXIT is missing a WARPSYNC divergent path");
@@ -1092,10 +1091,7 @@ step_result execute_exit(const instruction &inst, warp_state &state,
     }
     state.warp_sync_stack.pop_back();
   }
-  if (state.active_mask == 0 &&
-      (resume_saved_path(state, state.yielded_paths) ||
-       resume_saved_path(state, state.warp_sync_waiting) ||
-       resume_independent_path(state)))
+  if (state.active_mask == 0 && resume_surviving_sibling(state))
     return {step_status::kAdvanced, {}};
   if (state.active_mask == 0)
     return {step_status::kExited, {}};

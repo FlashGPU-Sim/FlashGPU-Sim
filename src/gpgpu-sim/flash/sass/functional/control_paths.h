@@ -78,6 +78,17 @@ inline bool resume_independent_path(warp_state &state,
   return false;
 }
 
+// Retiring a path can make a parked WARPSYNC runnable. Consult every ordinary
+// sibling queue before declaring its enclosing convergence scope incomplete.
+// Keep scope membership and saved BSSY compatibility checks in the same path
+// restoration helpers used by rendezvous; never resume unrelated outer lanes.
+inline bool resume_surviving_sibling(warp_state &state,
+                                     uint32_t participants = 0xffffffffu) {
+  return resume_saved_path(state, state.yielded_paths, participants) ||
+         resume_saved_path(state, state.warp_sync_waiting, participants) ||
+         resume_independent_path(state, participants);
+}
+
 inline step_result yield_to_sibling(const instruction &inst,
                                     warp_state &state) {
   bool participates = false;

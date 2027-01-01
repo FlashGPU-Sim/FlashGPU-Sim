@@ -140,6 +140,54 @@ TEST_F(SassYieldTest, IndependentPathsYieldAndRetire) {
   finish();
 }
 
+TEST_F(SassYieldTest, EarlyExitResumesImplicitWarpSyncWaiter) {
+  load({official_instruction(0x00, "EXIT"),
+        official_instruction(0x10, "WARPSYNC.ALL"),
+        official_instruction(0x20, "ELECT", "P2,URZ,PT"),
+        official_instruction(0x30, "EXIT")});
+  state.active_mask = 0xffffu;
+  flash_gpgpu_sim::sass::reconvergence_state frame;
+  frame.valid = true;
+  frame.target_pc = 0x10;
+  frame.participating_mask = 0xffffffffu;
+  state.warp_sync_stack.push_back(frame);
+  flash_gpgpu_sim::sass::collective_return_path waiting;
+  waiting.pc = 0x10;
+  waiting.active_mask = 0xffff0000u;
+  state.warp_sync_waiting.push_back(waiting);
+  ASSERT_EQ(step().status, step_status::kAdvanced);
+  EXPECT_EQ(state.pc, 0x10u);
+  EXPECT_EQ(state.active_mask, 0xffff0000u);
+  finish();
+  for (unsigned lane = 0; lane < 32; ++lane)
+    EXPECT_EQ(state.read_predicate(lane, 2), lane == 16);
+  EXPECT_TRUE(state.warp_sync_stack.empty());
+  EXPECT_TRUE(state.warp_sync_waiting.empty());
+}
+
+TEST_F(SassYieldTest, EarlyExitDoesNotBorrowUnrelatedWarpSyncWaiter) {
+  load({official_instruction(0x00, "EXIT")});
+  state.active_mask = 0x00ff0000u;
+  flash_gpgpu_sim::sass::reconvergence_state frame;
+  frame.valid = true;
+  frame.target_pc = 0x10;
+  frame.participating_mask = 0xffff0000u;
+  state.warp_sync_stack.push_back(frame);
+  flash_gpgpu_sim::sass::collective_return_path unrelated;
+  unrelated.pc = 0x20;
+  unrelated.active_mask = 0xffffu;
+  state.warp_sync_waiting.push_back(unrelated);
+  // The missing upper-quarter path must still be diagnosed. A parked lower
+  // half outside this implicit frame cannot satisfy its remaining obligation.
+  const auto result = step();
+  EXPECT_EQ(result.status, step_status::kUnsupported);
+  EXPECT_NE(result.detail.find("EXIT is missing a WARPSYNC divergent path"),
+            std::string::npos);
+  EXPECT_EQ(state.active_mask, 0u);
+  ASSERT_EQ(state.warp_sync_waiting.size(), 1u);
+  EXPECT_EQ(state.warp_sync_waiting.front().active_mask, 0xffffu);
+}
+
 TEST_F(SassYieldTest, ImplicitWarpSyncPathsYield) {
   load({official_instruction(0, "YIELD"), official_instruction(0x20, "YIELD")});
   state.active_mask = 0xffff;
@@ -438,7 +486,75 @@ class SassPathContextTest : public SassYieldTest,
     EXPECT_TRUE(state.independent_paths.empty());
     EXPECT_TRUE(state.warp_sync_waiting.empty());
   }
+  void check_surviving_election(uint64_t pc, uint32_t survivors,
+                                unsigned leader) {
+    unsigned elections = 0;
+    bool exited = false;
+    for (unsigned n = 0; n < 128; ++n) {
+      if (state.pc == pc) {
+        ++elections;
+        EXPECT_EQ(state.active_mask, survivors);
+      }
+      auto result = step();
+      ASSERT_TRUE(result.status == step_status::kAdvanced ||
+                  result.status == step_status::kExited) << result.detail;
+      if ((exited = result.status == step_status::kExited)) break;
+    }
+    EXPECT_TRUE(exited);
+    EXPECT_EQ(elections, 1u);
+    for (unsigned lane = 0; lane < 32; ++lane)
+      EXPECT_EQ(state.read_predicate(lane, 2), lane == leader) << lane;
+    EXPECT_EQ(state.active_mask, 0u);
+    EXPECT_TRUE(state.reconvergence_stack.empty());
+    EXPECT_TRUE(state.warp_sync_stack.empty());
+    EXPECT_TRUE(state.yielded_paths.empty());
+    EXPECT_TRUE(state.independent_paths.empty());
+    EXPECT_TRUE(state.warp_sync_waiting.empty());
+  }
 };
+
+TEST_P(SassPathContextTest, EarlyExitRestoresWarpSyncSiblingLocalBssy) {
+  load({official_instruction(0x00, "BSSY", "B0,0x90"),
+        official_instruction(0x10, "BRA", "0x40", "@P0"),
+        hint(0x20), official_instruction(0x30, "EXIT"),
+        official_instruction(0x40, "BSSY", "B1,0x80"),
+        official_instruction(0x50, "WARPSYNC.ALL"),
+        official_instruction(0x60, "ELECT", "P2,URZ,PT"),
+        official_instruction(0x70, "BSYNC", "B1"),
+        official_instruction(0x80, "BSYNC", "B0"),
+        official_instruction(0x90, "EXIT")}, std::get<0>(GetParam()));
+  check_surviving_election(0x60, 0xffff0000u, 16);
+}
+
+TEST_P(SassPathContextTest, EarlyExitRestoresNestedWarpSyncSiblingLocalBssy) {
+  load({official_instruction(0x00, "BSSY", "B0,0xb0"),
+        official_instruction(0x10, "BRA", "0x40", "@P0"),
+        hint(0x20), official_instruction(0x30, "EXIT"),
+        official_instruction(0x40, "BSSY", "B1,0xa0"),
+        official_instruction(0x50, "BSSY", "B2,0x90"),
+        official_instruction(0x60, "WARPSYNC.ALL"),
+        official_instruction(0x70, "ELECT", "P2,URZ,PT"),
+        official_instruction(0x80, "BSYNC", "B2"),
+        official_instruction(0x90, "BSYNC", "B1"),
+        official_instruction(0xa0, "BSYNC", "B0"),
+        official_instruction(0xb0, "EXIT")}, std::get<0>(GetParam()));
+  check_surviving_election(0x70, 0xffff0000u, 16);
+}
+
+TEST_P(SassPathContextTest, EarlyExitPreservesLowerHalfWarpSyncSibling) {
+  load({official_instruction(0x00, "BSSY", "B0,0x90"),
+        official_instruction(0x10, "BRA", "0x40", "@P0"),
+        hint(0x20), official_instruction(0x30, "EXIT"),
+        official_instruction(0x40, "BSSY", "B1,0x80"),
+        official_instruction(0x50, "WARPSYNC.ALL"),
+        official_instruction(0x60, "ELECT", "P2,URZ,PT"),
+        official_instruction(0x70, "BSYNC", "B1"),
+        official_instruction(0x80, "BSYNC", "B0"),
+        official_instruction(0x90, "EXIT")}, std::get<0>(GetParam()));
+  for (unsigned lane = 0; lane < 32; ++lane)
+    state.write_predicate(lane, 0, lane < 16);
+  check_surviving_election(0x60, 0xffffu, 0);
+}
 
 TEST_P(SassPathContextTest, WarpSyncIncludesYieldedRootOutsideLocalBssy) {
   load({official_instruction(0x00, "BRA", "0x30", "@P0"),
