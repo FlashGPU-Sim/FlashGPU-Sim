@@ -54,6 +54,7 @@ class ptx_recognizer;
 #include <map>
 #include <sstream>
 #include <string>
+#include <type_traits>
 #include "../abstract_hardware_model.h"
 #include "../gpgpu-sim/gpu-sim.h"
 #include "../gpgpu-sim/shader.h"
@@ -2336,15 +2337,14 @@ void mma_impl(const ptx_instruction *pI, core_t *core, warp_inst_t inst) {
         mma_trace.append("\n");
       });
       ptx_reg_t nw_v[16];
-      int hex_val;
 
       if (!((operand_num == 3) && (type2 == F32_TYPE))) {
+        static_assert(std::is_trivially_copyable_v<half> &&
+                      sizeof(half) == sizeof(uint16_t));
         for (k = 0; k < 2 * nelem; k++) {
-          if (k % 2 == 1)
-            hex_val = (v[k / 2].s64 & 0xffff);
-          else
-            hex_val = ((v[k / 2].s64 & 0xffff0000) >> 16);
-          nw_v[k].f16 = *(reinterpret_cast<half *>(hex_val));
+          // Match the high-half-first packing used by wmma.load.
+          const uint16_t bits = v[k / 2].u32 >> (k % 2 == 0 ? 16 : 0);
+          memcpy(static_cast<void *>(&nw_v[k].f16), &bits, sizeof(bits));
         }
       }
       if (!((operand_num == 3) && (type2 == F32_TYPE))) {
