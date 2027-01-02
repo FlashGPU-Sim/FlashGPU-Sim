@@ -2297,6 +2297,12 @@ void mapping(int thread, int wmma_type, int wmma_layout, int type, int index,
   }
 }
 
+// An FP16 accumulator is four registers per lane, low half first.
+// A/B fragments retain their existing high-half-first representation.
+static ptx_reg_t pack_wmma_f16(const ptx_reg_t &low, const ptx_reg_t &high) {
+  return ptx_reg_t(low.u16 | (static_cast<uint32_t>(high.u16) << 16));
+}
+
 void mma_impl(const ptx_instruction *pI, core_t *core, warp_inst_t inst) {
   int i, j, k, thrd;
   int row, col, offset;
@@ -2319,7 +2325,6 @@ void mma_impl(const ptx_instruction *pI, core_t *core, warp_inst_t inst) {
   else
     tid = inst.warp_id() * core->get_warp_size();
   float temp;
-  half temp2;
 
   for (thrd = 0; thrd < core->get_warp_size(); thrd++) {
     thread = core->get_thread_info()[tid + thrd];
@@ -2342,12 +2347,12 @@ void mma_impl(const ptx_instruction *pI, core_t *core, warp_inst_t inst) {
         static_assert(std::is_trivially_copyable_v<half> &&
                       sizeof(half) == sizeof(uint16_t));
         for (k = 0; k < 2 * nelem; k++) {
-          // Match the high-half-first packing used by wmma.load.
-          const uint16_t bits = v[k / 2].u32 >> (k % 2 == 0 ? 16 : 0);
+          // A/B use high half first. C must match the low-first D fragment
+          // so that an MMA result can be reused directly as the next C.
+          const bool high = operand_num == 3 ? k % 2 == 1 : k % 2 == 0;
+          const uint16_t bits = v[k / 2].u32 >> (high ? 16 : 0);
           memcpy(static_cast<void *>(&nw_v[k].f16), &bits, sizeof(bits));
         }
-      }
-      if (!((operand_num == 3) && (type2 == F32_TYPE))) {
         MMA_TRACE_LANE(core, inst, thrd, {
           mma_trace.append("lane=%d operand=%d unpacked: ", thrd, operand_num);
           for (k = 0; k < 2 * nelem; k++) {
@@ -2433,33 +2438,21 @@ void mma_impl(const ptx_instruction *pI, core_t *core, warp_inst_t inst) {
       mma_trace.append("\n");
     }
   });
+  // PTX requires at least FP32 products, and FP32 accumulation if either
+  // C or D is FP32. Round only the final result when writing an FP16 D.
   for (i = 0; i < 16; i++) {
     for (j = 0; j < 16; j++) {
-      matrix_d[i][j].f16 = 0;
-    }
-  }
-
-  for (i = 0; i < 16; i++) {
-    for (j = 0; j < 16; j++) {
+      float sum = 0.0f;
       for (k = 0; k < 16; k++) {
-        matrix_d[i][j].f16 =
-            matrix_d[i][j].f16 + matrix_a[i][k].f16 * matrix_b[k][j].f16;
+        sum += static_cast<float>(matrix_a[i][k].f16) *
+               static_cast<float>(matrix_b[k][j].f16);
       }
-      if ((type == F16_TYPE) && (type2 == F16_TYPE))
-        matrix_d[i][j].f16 += matrix_c[i][j].f16;
-      else if ((type == F32_TYPE) && (type2 == F16_TYPE)) {
-        temp2 = matrix_d[i][j].f16 + matrix_c[i][j].f16;
-        temp = temp2;
-        matrix_d[i][j].f32 = temp;
-      } else if ((type == F16_TYPE) && (type2 == F32_TYPE)) {
-        temp = matrix_d[i][j].f16;
-        temp += matrix_c[i][j].f32;
-        matrix_d[i][j].f16 = half(temp);
-      } else {
-        temp = matrix_d[i][j].f16;
-        temp += matrix_c[i][j].f32;
-        matrix_d[i][j].f32 = temp;
-      }
+      sum += type2 == F16_TYPE ? static_cast<float>(matrix_c[i][j].f16)
+                               : matrix_c[i][j].f32;
+      if (type == F16_TYPE)
+        matrix_d[i][j].f16 = half(sum);
+      else
+        matrix_d[i][j].f32 = sum;
     }
   }
   MMA_TRACE(core, inst, {
@@ -2516,22 +2509,17 @@ void mma_impl(const ptx_instruction *pI, core_t *core, warp_inst_t inst) {
         }
         mma_trace.append("\n");
       });
-      ptx_reg_t nw_data1, nw_data2, nw_data3, nw_data4;
-      nw_data1.s64 = ((matrix_d[row_t[0]][col_t[0]].s64 & 0xffff)) |
-                     ((matrix_d[row_t[1]][col_t[1]].s64 & 0xffff) << 16);
-      nw_data2.s64 = ((matrix_d[row_t[2]][col_t[2]].s64 & 0xffff)) |
-                     ((matrix_d[row_t[3]][col_t[3]].s64 & 0xffff) << 16);
-      nw_data3.s64 = ((matrix_d[row_t[4]][col_t[4]].s64 & 0xffff)) |
-                     ((matrix_d[row_t[5]][col_t[5]].s64 & 0xffff) << 16);
-      nw_data4.s64 = ((matrix_d[row_t[6]][col_t[6]].s64 & 0xffff)) |
-                     ((matrix_d[row_t[7]][col_t[7]].s64 & 0xffff) << 16);
-      thread->set_vector_operand_values(dst, nw_data1, nw_data2, nw_data3,
-                                        nw_data4);
+      ptx_reg_t packed[4];
+      for (k = 0; k < 8; k += 2) {
+        packed[k / 2] = pack_wmma_f16(matrix_d[row_t[k]][col_t[k]],
+                                      matrix_d[row_t[k + 1]][col_t[k + 1]]);
+      }
+      thread->set_vector_operand_values(dst, packed[0], packed[1], packed[2],
+                                        packed[3]);
       MMA_TRACE_LANE(core, inst, thrd, {
-        mma_trace.append("thread%d=%llx,%llx,%llx,%llx", thrd, nw_data1.s64,
-                         nw_data2.s64, nw_data3.s64, nw_data4.s64);
+        mma_trace.append("thread%d=%llx,%llx,%llx,%llx", thrd, packed[0].u64,
+                         packed[1].u64, packed[2].u64, packed[3].u64);
       });
-
     } else {
       printf("wmma:mma:wrong type\n");
       abort();
@@ -4061,21 +4049,26 @@ void ldu_impl(const ptx_instruction *pI, ptx_thread_info *thread) {
   ld_exec(pI, thread);
 }
 
+static int wmma_stride(const ptx_instruction *pI, ptx_thread_info *thread,
+                       const operand_info &fragment) {
+  // Every leading dimension of m16n16k16 is 16 elements.
+  if (pI->get_num_operands() == 2) return 16;
+  return thread->get_operand_value(pI->src2(), fragment, U32_TYPE, thread, 1)
+      .u32;
+}
+
 void mma_st_impl(const ptx_instruction *pI, core_t *core, warp_inst_t &inst) {
   size_t size;
-  unsigned smid;
   int t;
   int thrd, k;
   ptx_thread_info *thread;
 
   const operand_info &src = pI->operand_lookup(1);
   const operand_info &src1 = pI->operand_lookup(0);
-  const operand_info &src2 = pI->operand_lookup(2);
   int tid;
   unsigned type = pI->get_type();
   unsigned wmma_type = pI->get_wmma_type();
   unsigned wmma_layout = pI->get_wmma_layout(0);
-  int stride;
 
   if (core->get_gpu()->is_functional_sim())
     tid = inst.warp_id_func() * core->get_warp_size();
@@ -4087,36 +4080,25 @@ void mma_st_impl(const ptx_instruction *pI, core_t *core, warp_inst_t &inst) {
   for (thrd = 0; thrd < core->get_warp_size(); thrd++) {
     thread = core->get_thread_info()[tid + thrd];
     ptx_reg_t addr_reg = thread->get_operand_value(src1, src, type, thread, 1);
-    ptx_reg_t src2_data = thread->get_operand_value(src2, src, type, thread, 1);
+    const int stride = wmma_stride(pI, thread, src);
     const operand_info &src_a = pI->operand_lookup(1);
     unsigned nelem = src_a.get_vect_nelem();
     ptx_reg_t *v = new ptx_reg_t[8];
     thread->get_vector_operand_values(src_a, v, nelem);
-    stride = src2_data.u32;
 
     memory_space_t space = pI->get_space();
 
     memory_space *mem = NULL;
-    // CRITICAL: Use 64-bit address (u64) for MMA store operations
-    // MMA instructions can access shared memory with generic addressing, and
-    // with large SM counts (e.g., 170 SMs), the generic address window exceeds
-    // 32-bit.
     addr_t addr = addr_reg.u64;
-
     new_addr_type mem_txn_addr[MAX_ACCESSES_PER_INSN_PER_THREAD];
     int num_mem_txn = 0;
 
-    smid = thread->get_hw_sid();
-    if (whichspace(addr) == shared_space) {
-      addr = generic_to_shared(smid, addr);
-      space = shared_space;
-    }
     decode_space(space, thread, src1, mem, addr);
 
     type_info_key::type_decode(type, size, t);
     MMA_TRACE_LANE(core, inst, thrd, {
       mma_trace.append("mma_st: thrd=%d, addr=%x, fp(size=%zu), stride=%d\n",
-                       thrd, addr_reg.u32, size, src2_data.u32);
+                       thrd, addr_reg.u32, size, stride);
     });
     addr_t new_addr =
         addr + thread_group_offset(thrd, wmma_type, wmma_layout, type, stride) *
@@ -4188,16 +4170,14 @@ void mma_st_impl(const ptx_instruction *pI, core_t *core, warp_inst_t &inst) {
 void mma_ld_impl(const ptx_instruction *pI, core_t *core, warp_inst_t &inst) {
   size_t size;
   int t, i;
-  unsigned smid;
   const operand_info &dst = pI->dst();
   const operand_info &src1 = pI->src1();
-  const operand_info &src2 = pI->src2();
 
   unsigned type = pI->get_type();
   unsigned wmma_type = pI->get_wmma_type();
   unsigned wmma_layout = pI->get_wmma_layout(0);
   int tid;
-  int thrd, stride;
+  int thrd;
   ptx_thread_info *thread;
 
   if (core->get_gpu()->is_functional_sim())
@@ -4212,30 +4192,18 @@ void mma_ld_impl(const ptx_instruction *pI, core_t *core, warp_inst_t &inst) {
     thread = core->get_thread_info()[tid + thrd];
     ptx_reg_t src1_data =
         thread->get_operand_value(src1, dst, U32_TYPE, thread, 1);
-    ptx_reg_t src2_data =
-        thread->get_operand_value(src2, dst, U32_TYPE, thread, 1);
-    stride = src2_data.u32;
+    const int stride = wmma_stride(pI, thread, dst);
     memory_space_t space = pI->get_space();
 
     memory_space *mem = NULL;
-    // CRITICAL: Use 64-bit address (u64) for MMA load operations
-    // MMA instructions can access shared memory with generic addressing, and
-    // with large SM counts (e.g., 170 SMs), the generic address window exceeds
-    // 32-bit.
     addr_t addr = src1_data.u64;
-    smid = thread->get_hw_sid();
-    if (whichspace(addr) == shared_space) {
-      addr = generic_to_shared(smid, addr);
-      space = shared_space;
-    }
-
     decode_space(space, thread, src1, mem, addr);
     type_info_key::type_decode(type, size, t);
 
     ptx_reg_t data[16];
     MMA_TRACE_LANE(core, inst, thrd, {
       mma_trace.append("mma_ld: thrd=%d,addr=%x, fpsize=%zu, stride=%d\n", thrd,
-                       src1_data.u32, size, src2_data.u32);
+                       src1_data.u32, size, stride);
     });
 
     addr_t new_addr =
@@ -4357,8 +4325,10 @@ void mma_ld_impl(const ptx_instruction *pI, core_t *core, warp_inst_t &inst) {
         num_reg = 8;
 
       for (i = 0; i < num_reg; i++) {
-        nw_data[i].s64 = ((data[2 * i].s64 & 0xffff) << 16) |
-                         ((data[2 * i + 1].s64 & 0xffff));
+        const auto &first = data[2 * i];
+        const auto &second = data[2 * i + 1];
+        nw_data[i] = wmma_type == LOAD_C ? pack_wmma_f16(first, second)
+                                         : pack_wmma_f16(second, first);
       }
 
       if (wmma_type == LOAD_C)

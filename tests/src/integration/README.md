@@ -10,7 +10,7 @@ behavior across the architectures selected by the test runner.
 | `vector_add_test.cu` | Allocation, kernel launch and memory copies |
 | `shared_memory_optin_test.cu` | Dynamic shared-memory opt-in |
 | `ldst_matrix_test.cu` | `ldmatrix`/`stmatrix` variants |
-| `wmma_fp16_test.cu` | PTX WMMA with packed FP16 inputs and FP16 or FP32 accumulators |
+| `wmma_fp16_test.cu` | [PTX WMMA](../../../docs/ptx-wmma-fp16.md) with chained and mixed-precision accumulators, shared memory and default stride |
 | `ldst_multi_sector_test.cu` | Loads and stores spanning multiple memory sectors |
 | `cp_async_src_size_test.cu` | `cp.async` source-size forms |
 | `shared_atomic_address_test.cu` | Explicit shared addresses for atomic and ordinary accesses |

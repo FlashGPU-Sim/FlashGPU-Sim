@@ -1438,9 +1438,14 @@ ptx_instruction::ptx_instruction(
         m_wmma_layout[rr++] = last_ptx_inst_option;
         break;
       case M16N16K16:
+        break;
       case M32N8K16:
       case M8N32K16:
-        break;
+        fprintf(stderr, "%s:%u: unsupported WMMA shape %s (only m16n16k16 "
+                        "is supported)\n",
+                file ? file : "<unknown>", line,
+                last_ptx_inst_option == M32N8K16 ? "m32n8k16" : "m8n32k16");
+        exit(1);
       default:
         printf("Error: Unsupported WMMA option (0x%x) for opcode %s\n",
                last_ptx_inst_option, g_opcode_string[opcode]);
@@ -1827,7 +1832,8 @@ ptx_instruction::ptx_instruction(
 
   m_space_spec = space_spec;
   m_space_spec2 = space_spec2;
-  if ((opcode == ST_OP || opcode == LD_OP || opcode == LDU_OP) &&
+  if ((opcode == ST_OP || opcode == LD_OP || opcode == LDU_OP ||
+       opcode == MMA_LD_OP || opcode == MMA_ST_OP) &&
       (space_spec == undefined_space)) {
     m_space_spec = generic_space;
   }
